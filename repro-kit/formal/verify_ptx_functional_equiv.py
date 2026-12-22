@@ -37,6 +37,13 @@ Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
       across `M <= 65_536, N <= 262_144, K <= 65_536, R <= 64` (`M * N` up to
       `17.18e9 > 2^32` elements / `34.36 GB`), plus exact early-exit (`r >= R ||
       m >= M`, `m >= M`), `n < N`, and `beta == 0.0f` no-read guards.
+  - PTX-EQ-7 (`tans_bf16_gemv.cu` / `tans_bf16_dequant_bf16` + `tans_bf16_gemv_bf16`):
+      Lifts real `sm_121a` PTX of `bf16_join_exp_sm(exp, sm)` proving bit-exact
+      equivalence across all `65,536` `(exp: u8, sm: u8)` pairs (and arbitrary
+      24-bit upper LUT bits) plus exact bijection inverse to `bf16_split_exp_sm`,
+      AND lifts 64-bit `mul.wide.u32` addressing (`tile_idx`, `(r_start+r)*K + k_base`,
+      `out_bf16` 2-byte scaling up to `34.36 GB > 2^32`, `A_row`, `sm_r0`) and
+      exact boundary guards (`r_start + r < N`, `k_base + 7 < K`).
 """
 
 from __future__ import annotations
@@ -82,6 +89,7 @@ BOUND_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "PTX-EQ-5": ("kernels/gb10/common/transpose_u8.cu",),
     "PTX-EQ-6": ("kernels/gb10/common/eym_spike_gemm.cu",),
+    "PTX-EQ-7": ("kernels/gb10/common/tans_bf16_gemv.cu",),
 }
 
 SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
@@ -124,6 +132,15 @@ SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
         "tmp_r[static_cast<unsigned long long>(m) * R + r]",
         "U + static_cast<unsigned long long>(n) * R",
         "static_cast<unsigned long long>(m) * N + n",
+    ),
+    "kernels/gb10/common/tans_bf16_gemv.cu": (
+        "tans_bf16_dequant_bf16",
+        "tans_bf16_gemv_bf16",
+        "bf16_join_exp_sm",
+        "((static_cast<uint32_t>(sm) & 0x80u) << 8)",
+        "static_cast<unsigned long long>(r_start + r) * K_ull + k_base",
+        "static_cast<unsigned long long>(m) * K",
+        "static_cast<unsigned long long>(r_start) * K_ull",
     ),
 }
 
@@ -569,6 +586,189 @@ $L__BB1_24:
 	ret;
 }
 """,
+    "tans_bf16_gemv": """
+.visible .entry tans_bf16_dequant_bf16(
+	.param .u64 .ptr .align 1 tans_bf16_dequant_bf16_param_0,
+	.param .u64 .ptr .align 1 tans_bf16_dequant_bf16_param_1,
+	.param .u64 .ptr .align 1 tans_bf16_dequant_bf16_param_2,
+	.param .u64 .ptr .align 1 tans_bf16_dequant_bf16_param_3,
+	.param .u64 .ptr .align 1 tans_bf16_dequant_bf16_param_4,
+	.param .u32 tans_bf16_dequant_bf16_param_5,
+	.param .u32 tans_bf16_dequant_bf16_param_6
+)
+{
+	.reg .pred 	%p<25>;
+	.reg .b16 	%rs<3>;
+	.reg .b32 	%r<434>;
+	.reg .b64 	%rd<92>;
+	.shared .align 16 .b8 _ZZ22tans_bf16_dequant_bf16E6s_tans[8192];
+	ld.param.u64 	%rd38, [tans_bf16_dequant_bf16_param_0];
+	ld.param.u64 	%rd39, [tans_bf16_dequant_bf16_param_1];
+	ld.param.u64 	%rd40, [tans_bf16_dequant_bf16_param_2];
+	ld.param.u64 	%rd41, [tans_bf16_dequant_bf16_param_3];
+	ld.param.u64 	%rd42, [tans_bf16_dequant_bf16_param_4];
+	ld.param.u32 	%r132, [tans_bf16_dequant_bf16_param_5];
+	ld.param.u32 	%r133, [tans_bf16_dequant_bf16_param_6];
+	cvta.to.global.u64 	%rd1, %rd42;
+	setp.eq.s32 	%p1, %r132, 0;
+	setp.eq.s32 	%p2, %r133, 0;
+	or.pred  	%p3, %p1, %p2;
+	and.b32  	%r134, %r133, 31;
+	setp.ne.s32 	%p4, %r134, 0;
+	or.pred  	%p5, %p3, %p4;
+	@%p5 bra 	$L__BB0_33;
+	add.s32 	%r135, %r133, 2047;
+	shr.u32 	%r1, %r135, 11;
+	mov.u32 	%r2, %ctaid.y;
+	setp.ge.u32 	%p6, %r2, %r1;
+	@%p6 bra 	$L__BB0_33;
+	mov.u32 	%r136, %tid.x;
+	add.s32 	%r137, %r132, 3;
+	shr.u32 	%r138, %r137, 2;
+	cvta.to.global.u64 	%rd43, %rd41;
+	mul.wide.u32 	%rd44, %r136, 4;
+	add.s64 	%rd45, %rd43, %rd44;
+	ld.global.nc.u32 	%r139, [%rd45];
+	shl.b32 	%r140, %r136, 2;
+	mov.u32 	%r141, _ZZ22tans_bf16_dequant_bf16E6s_tans;
+	add.s32 	%r142, %r141, %r140;
+	st.shared.u32 	[%r142], %r139;
+	ld.global.nc.u32 	%r143, [%rd45+1024];
+	st.shared.u32 	[%r142+1024], %r143;
+	ld.global.nc.u32 	%r144, [%rd45+2048];
+	st.shared.u32 	[%r142+2048], %r144;
+	ld.global.nc.u32 	%r145, [%rd45+3072];
+	st.shared.u32 	[%r142+3072], %r145;
+	ld.global.nc.u32 	%r146, [%rd45+4096];
+	st.shared.u32 	[%r142+4096], %r146;
+	ld.global.nc.u32 	%r147, [%rd45+5120];
+	st.shared.u32 	[%r142+5120], %r147;
+	ld.global.nc.u32 	%r148, [%rd45+6144];
+	st.shared.u32 	[%r142+6144], %r148;
+	ld.global.nc.u32 	%r149, [%rd45+7168];
+	st.shared.u32 	[%r142+7168], %r149;
+	bar.sync 	0;
+	shr.u32 	%r150, %r136, 5;
+	and.b32  	%r3, %r136, 31;
+	mov.u32 	%r151, %ctaid.x;
+	shl.b32 	%r152, %r151, 3;
+	add.s32 	%r4, %r152, %r150;
+	setp.ge.u32 	%p7, %r4, %r138;
+	@%p7 bra 	$L__BB0_33;
+	shl.b32 	%r5, %r4, 2;
+	sub.s32 	%r6, %r132, %r5;
+	min.u32 	%r7, %r6, 4;
+	shl.b32 	%r8, %r2, 11;
+	sub.s32 	%r153, %r133, %r8;
+	min.u32 	%r9, %r153, 2048;
+	shr.u32 	%r154, %r9, 5;
+	and.b32  	%r10, %r154, 7;
+	mul.wide.u32 	%rd46, %r1, %r4;
+	cvt.u64.u32 	%rd47, %r2;
+	add.s64 	%rd48, %rd46, %rd47;
+	cvta.to.global.u64 	%rd49, %rd40;
+	shl.b64 	%rd50, %rd48, 3;
+	add.s64 	%rd51, %rd49, %rd50;
+	ld.global.nc.u64 	%rd52, [%rd51];
+$L__BB0_7:
+	add.s32 	%r172, %r5, %r384;
+	mul.wide.u32 	%rd65, %r172, %r133;
+	shl.b32 	%r173, %r3, 3;
+	add.s32 	%r174, %r173, %r8;
+	shl.b32 	%r175, %r379, 8;
+	add.s32 	%r176, %r174, %r175;
+	cvt.u64.u32 	%rd66, %r176;
+	add.s64 	%rd9, %rd65, %rd66;
+	add.s64 	%rd64, %rd38, %rd9;
+	shl.b64 	%rd67, %rd9, 1;
+	add.s64 	%rd68, %rd1, %rd67;
+$L__BB0_31:
+	cvt.u64.u32 	%rd73, %r133;
+	cvt.u32.u16 	%r367, %rs1;
+	shl.b16 	%rs2, %rs1, 8;
+	cvt.u32.u16 	%r368, %rs2;
+	and.b32  	%r369, %r368, 32768;
+	shl.b32 	%r370, %r118, 7;
+	and.b32  	%r371, %r370, 32640;
+	or.b32  	%r372, %r371, %r369;
+	and.b32  	%r373, %r367, 127;
+	or.b32  	%r374, %r372, %r373;
+	st.global.u16 	[%rd88], %r374;
+$L__BB0_33:
+	ret;
+}
+.visible .entry tans_bf16_gemv_bf16(
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_0,
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_1,
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_2,
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_3,
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_4,
+	.param .u64 .ptr .align 1 tans_bf16_gemv_bf16_param_5,
+	.param .u32 tans_bf16_gemv_bf16_param_6,
+	.param .u32 tans_bf16_gemv_bf16_param_7,
+	.param .u32 tans_bf16_gemv_bf16_param_8
+)
+{
+	.reg .pred 	%p<158>;
+	.reg .b16 	%rs<31>;
+	.reg .b32 	%r<2542>;
+	.reg .b32 	%f<324>;
+	.reg .b64 	%rd<384>;
+	.shared .align 16 .b8 _ZZN16tans_bf16_detail19tans_bf16_gemv_implI13__nv_bfloat16EEvPKS1_PKhS5_PKyPKjPT_jjjE6s_tans[8192];
+	.shared .align 16 .b8 _ZZN16tans_bf16_detail19tans_bf16_gemv_implI13__nv_bfloat16EEvPKS1_PKhS5_PKyPKjPT_jjjE7s_tiles[7680];
+	ld.param.u64 	%rd176, [tans_bf16_gemv_bf16_param_0];
+	ld.param.u64 	%rd177, [tans_bf16_gemv_bf16_param_1];
+	ld.param.u64 	%rd181, [tans_bf16_gemv_bf16_param_3];
+	ld.param.u64 	%rd179, [tans_bf16_gemv_bf16_param_4];
+	ld.param.u32 	%r631, [tans_bf16_gemv_bf16_param_6];
+	ld.param.u32 	%r629, [tans_bf16_gemv_bf16_param_7];
+	ld.param.u32 	%r630, [tans_bf16_gemv_bf16_param_8];
+	cvta.to.global.u64 	%rd1, %rd177;
+	cvta.to.global.u64 	%rd2, %rd181;
+	mov.u32 	%r1, %ctaid.y;
+	setp.ge.u32 	%p1, %r1, %r631;
+	setp.eq.s32 	%p2, %r629, 0;
+	or.pred  	%p3, %p1, %p2;
+	setp.eq.s32 	%p4, %r630, 0;
+	and.b32  	%r632, %r630, 31;
+	setp.ne.s32 	%p5, %r632, 0;
+	or.pred  	%p6, %p4, %p5;
+	or.pred  	%p7, %p3, %p6;
+	@%p7 bra 	$L__BB1_192;
+	bar.sync 	0;
+	shr.u32 	%r2, %r633, 5;
+	and.b32  	%r3, %r633, 31;
+	add.s32 	%r669, %r629, 3;
+	shr.u32 	%r670, %r669, 2;
+	add.s32 	%r4, %r630, 2047;
+	shr.u32 	%r5, %r4, 11;
+	mov.u32 	%r671, %ctaid.x;
+	shl.b32 	%r672, %r671, 1;
+	add.s32 	%r6, %r672, %r2;
+	setp.ge.u32 	%p8, %r6, %r670;
+	@%p8 bra 	$L__BB1_192;
+	shl.b32 	%r7, %r6, 2;
+	sub.s32 	%r8, %r629, %r7;
+	setp.lt.u32 	%p9, %r8, 4;
+	mul.wide.u32 	%rd185, %r630, %r1;
+	cvta.to.global.u64 	%rd186, %rd176;
+	shl.b64 	%rd187, %rd185, 1;
+	add.s64 	%rd3, %rd186, %rd187;
+	add.s64 	%rd4, %rd176, %rd187;
+	mul.wide.u32 	%rd5, %r5, %r6;
+	mov.u32 	%r673, _ZZN16tans_bf16_detail19tans_bf16_gemv_implI13__nv_bfloat16EEvPKS1_PKhS5_PKyPKjPT_jjjE7s_tiles;
+	mad.lo.s32 	%r9, %r2, 3840, %r673;
+	mul.wide.u32 	%rd188, %r2, 3840;
+	cvt.u64.u32 	%rd189, %r673;
+	cvta.shared.u64 	%rd190, %rd189;
+	add.s64 	%rd6, %rd190, %rd188;
+	@%p9 bra 	$L__BB1_101;
+	cvt.u64.u32 	%rd7, %r7;
+	mul.wide.u32 	%rd8, %r630, %r7;
+$L__BB1_192:
+	ret;
+}
+""",
 }
 
 
@@ -664,7 +864,7 @@ def _compile_ptx(
 
 
 def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
-    """Compile all 6 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    """Compile all 7 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
     topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
     topk_driver.write_text(
         '#include "sampler_topk_candidates.cu"\n'
@@ -718,6 +918,12 @@ def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
             tmp_dir / "eym_spike_gemm.ptx",
             FAST_MATH_FLAGS,
             (),
+        ),
+        "tans_bf16_gemv": (
+            common_dir / "tans_bf16_gemv.cu",
+            tmp_dir / "tans_bf16_gemv.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
         ),
     }
 
@@ -2149,6 +2355,693 @@ def verify_ptx_eq_6_eym_spike_64bit_addr(ptx_text: str) -> TheoremProofResult:
 
 
 # ---------------------------------------------------------------------------
+# Theorem PTX-EQ-7: `tans_bf16_gemv.cu` Bit-Exact Join & 64-Bit Addressing
+# ---------------------------------------------------------------------------
+
+
+def _extract_tans_dequant_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    dict[str, str],
+]:
+    """Structurally extract prologue, 64-bit vec addressing, out scaling & `bf16_join_exp_sm` from `tans_bf16_dequant_bf16`."""
+    instrs = fn.instrs
+    if len(fn.params) != 7:
+        raise RuntimeError(f"Expected 7 params in tans_bf16_dequant_bf16, got {len(fn.params)}")
+
+    sm_param = fn.params[0].name
+    out_param = fn.params[4].name
+    n_param = fn.params[5].name
+    k_param = fn.params[6].name
+
+    sm_param_reg = ""
+    out_param_reg = ""
+    out_global_reg = ""
+    n_reg = ""
+    k_reg = ""
+    for ins in instrs[:30]:
+        if ins.label is not None:
+            break
+        if ins.opcode == "ld.param.u64" and sm_param in ins.operands[1]:
+            sm_param_reg = ins.operands[0]
+        elif ins.opcode == "ld.param.u64" and out_param in ins.operands[1]:
+            out_param_reg = ins.operands[0]
+        elif ins.opcode == "ld.param.u32" and n_param in ins.operands[1]:
+            n_reg = ins.operands[0]
+        elif ins.opcode == "ld.param.u32" and k_param in ins.operands[1]:
+            k_reg = ins.operands[0]
+        elif ins.opcode == "cvta.to.global.u64" and out_param_reg and ins.operands[1] == out_param_reg:
+            out_global_reg = ins.operands[0]
+    if not (sm_param_reg and out_global_reg and n_reg and k_reg):
+        raise RuntimeError("Could not locate parameter registers in tans_bf16_dequant_bf16")
+
+    # 1. Prologue: index 0 through `ld.global.nc.u64` loading `tile_offsets[tile_idx]`.
+    tile_ld_idx = None
+    guard_preds: list[str] = []
+    guard_rt_bra_idx = None
+    bar_idx = None
+    for i, ins in enumerate(instrs):
+        if ins.label is not None:
+            continue
+        if ins.base_op == "bar":
+            bar_idx = i
+        if ins.base_op == "bra" and ins.guard_pred is not None and len(guard_preds) < 3:
+            guard_preds.append(ins.guard_pred)
+            if len(guard_preds) == 3:
+                guard_rt_bra_idx = i
+        if ins.opcode in ("ld.global.nc.u64", "ld.global.u64"):
+            tile_ld_idx = i
+            break
+    if tile_ld_idx is None or len(guard_preds) != 3 or guard_rt_bra_idx is None or bar_idx is None:
+        raise RuntimeError("Could not locate guards & tile_offsets load in tans_bf16_dequant_bf16")
+
+    lane_reg = ""
+    for i in range(bar_idx + 1, guard_rt_bra_idx):
+        ins = instrs[i]
+        if ins.opcode == "and.b32" and ins.operands[2] == "31":
+            lane_reg = ins.operands[0]
+            break
+
+    r_start_reg = ""
+    r_len_reg = ""
+    k_start_reg = ""
+    k_len_reg = ""
+    for i in range(guard_rt_bra_idx + 1, tile_ld_idx):
+        ins = instrs[i]
+        if ins.opcode == "shl.b32" and ins.operands[2] == "2" and not r_start_reg:
+            r_start_reg = ins.operands[0]
+        elif ins.opcode == "min.u32" and ins.operands[2] == "4" and not r_len_reg:
+            r_len_reg = ins.operands[0]
+        elif ins.opcode == "shl.b32" and ins.operands[2] == "11" and not k_start_reg:
+            k_start_reg = ins.operands[0]
+        elif ins.opcode == "min.u32" and ins.operands[2] == "2048" and not k_len_reg:
+            k_len_reg = ins.operands[0]
+    if not (lane_reg and r_start_reg and r_len_reg and k_start_reg and k_len_reg):
+        raise RuntimeError("Could not locate tile geometry registers in tans_bf16_dequant_bf16")
+
+    pro_slice = lifter.slice_ptx_function(fn, 0, tile_ld_idx + 1, name="tans_bf16_dequant_prologue")
+
+    # 2. Vectorized 64-bit `(r_start + r) * K + k_base` addressing for `sm_bytes` and `out_bf16`.
+    vec_start = None
+    vec_end = None
+    r_loop_reg = ""
+    iter_loop_reg = ""
+    k_base_reg = ""
+    elem_off_reg = ""
+    sm_ptr_reg = ""
+    for i in range(tile_ld_idx + 1, len(instrs) - 7):
+        ins = instrs[i]
+        if (
+            ins.label is None
+            and ins.opcode == "mul.wide.u32"
+            and k_reg in ins.operands[1:]
+            and i > 0
+            and instrs[i - 1].opcode == "add.s32"
+            and r_start_reg in instrs[i - 1].operands[1:]
+        ):
+            add_ins = instrs[i - 1]
+            r_loop_reg = add_ins.operands[2] if add_ins.operands[1] == r_start_reg else add_ins.operands[1]
+            mul_dst = ins.operands[0]
+            vec_start = i - 1
+            for j in range(i + 1, min(len(instrs), i + 12)):
+                jins = instrs[j]
+                if jins.label is not None:
+                    break
+                if jins.opcode == "shl.b32" and jins.operands[2] == "8":
+                    iter_loop_reg = jins.operands[1]
+                elif jins.opcode == "cvt.u64.u32":
+                    k_base_reg = jins.operands[1]
+                elif jins.opcode == "add.s64" and mul_dst in jins.operands[1:]:
+                    elem_off_reg = jins.operands[0]
+                elif jins.opcode == "add.s64" and elem_off_reg and sm_param_reg in jins.operands[1:]:
+                    sm_ptr_reg = jins.operands[0]
+                    vec_end = j + 1
+                    break
+            if vec_end is not None:
+                break
+    if vec_start is None or vec_end is None or not (r_loop_reg and iter_loop_reg and k_base_reg and elem_off_reg and sm_ptr_reg):
+        raise RuntimeError("Could not locate vectorized 64-bit `elem_off` addressing in tans_bf16_dequant_bf16")
+    vec_sm_slice = lifter.slice_ptx_function(fn, vec_start, vec_end, name="tans_bf16_dequant_vec_addr")
+
+    # Locate `shl.b64 <out_byte_off>, <elem_off_reg>, 1` + `add.s64 <out_ptr>, <out_global_reg>, <out_byte_off>`.
+    vec_out_start = None
+    out_ptr_reg = ""
+    for i in range(vec_end, len(instrs) - 1):
+        ins = instrs[i]
+        nxt = instrs[i + 1]
+        if (
+            ins.label is None
+            and ins.opcode == "shl.b64"
+            and ins.operands[1] == elem_off_reg
+            and ins.operands[2] == "1"
+            and nxt.label is None
+            and nxt.opcode == "add.s64"
+            and out_global_reg in nxt.operands[1:]
+            and ins.operands[0] in nxt.operands[1:]
+        ):
+            vec_out_start = i
+            out_ptr_reg = nxt.operands[0]
+            break
+    if vec_out_start is None or not out_ptr_reg:
+        raise RuntimeError("Could not locate 64-bit `out_bf16` 2-byte scaling in tans_bf16_dequant_bf16")
+    vec_out_slice = lifter.slice_ptx_function(
+        fn, vec_out_start, vec_out_start + 2, name="tans_bf16_dequant_vec_out_addr"
+    )
+
+    # 3. Scalar `bf16_join_exp_sm(exp, sm)` + `st.global.u16`.
+    st16_idx = None
+    for i in range(len(instrs) - 1, vec_out_start, -1):
+        if instrs[i].label is None and instrs[i].opcode == "st.global.u16":
+            st16_idx = i
+            break
+    if st16_idx is None:
+        raise RuntimeError("Could not locate `st.global.u16` in tans_bf16_dequant_bf16")
+
+    sm_in_reg = ""
+    lut_in_reg = ""
+    join_start = None
+    for i in range(st16_idx - 1, max(-1, st16_idx - 15), -1):
+        ins = instrs[i]
+        if ins.label is not None:
+            break
+        if ins.opcode == "shl.b16" and ins.operands[2] == "8":
+            sm_in_reg = ins.operands[1]
+        elif ins.opcode == "shl.b32" and ins.operands[2] == "7":
+            lut_in_reg = ins.operands[1]
+        if ins.opcode == "cvt.u32.u16" and sm_in_reg and ins.operands[1] == sm_in_reg:
+            join_start = i
+            break
+    if join_start is None or not (sm_in_reg and lut_in_reg):
+        raise RuntimeError("Could not locate `bf16_join_exp_sm` PTX sequence in tans_bf16_dequant_bf16")
+    join_out_mem = instrs[st16_idx].operands[0].strip()
+    if not (join_out_mem.startswith("[") and join_out_mem.endswith("]")):
+        raise RuntimeError(f"Unexpected st.global.u16 memory operand: {join_out_mem!r}")
+    join_out_ptr_reg = join_out_mem[1:-1].strip()
+    join_slice = lifter.slice_ptx_function(fn, join_start, st16_idx + 1, name="tans_bf16_join_exp_sm")
+
+    meta = {
+        "guard_dims_pred": guard_preds[0],
+        "guard_kt_pred": guard_preds[1],
+        "guard_rt_pred": guard_preds[2],
+        "r_start_reg": r_start_reg,
+        "r_len_reg": r_len_reg,
+        "k_start_reg": k_start_reg,
+        "k_len_reg": k_len_reg,
+        "r_loop_reg": r_loop_reg,
+        "iter_loop_reg": iter_loop_reg,
+        "k_base_reg": k_base_reg,
+        "elem_off_reg": elem_off_reg,
+        "sm_ptr_reg": sm_ptr_reg,
+        "out_ptr_reg": out_ptr_reg,
+        "sm_in_reg": sm_in_reg,
+        "lut_in_reg": lut_in_reg,
+        "join_out_ptr_reg": join_out_ptr_reg,
+    }
+    return pro_slice, vec_sm_slice, vec_out_slice, join_slice, meta
+
+
+def _extract_tans_gemv_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, dict[str, str]]:
+    """Structurally extract early-exit guard & 64-bit `A_row`/`rt_tile_base`/`sm_r0` addressing from `tans_bf16_gemv_bf16`."""
+    instrs = fn.instrs
+    if len(fn.params) != 9:
+        raise RuntimeError(f"Expected 9 params in tans_bf16_gemv_bf16, got {len(fn.params)}")
+
+    # 1. Early-exit guard slice: index 0 through first guarded `bra` (`m >= M || N == 0 || K == 0 || (K & 31) != 0`).
+    guard_end = None
+    guard_dims_pred = ""
+    for i, ins in enumerate(instrs):
+        if ins.label is not None:
+            break
+        if ins.base_op == "bra" and ins.guard_pred is not None:
+            guard_dims_pred = ins.guard_pred
+            guard_end = i + 1
+            break
+    if guard_end is None or not guard_dims_pred:
+        raise RuntimeError("Could not locate early-exit guard in tans_bf16_gemv_bf16")
+    guard_slice = lifter.slice_ptx_function(fn, 0, guard_end, name="tans_bf16_gemv_guard")
+
+    # 2. Post-barrier addressing slice: immediately after `bar.sync 0` through `mul.wide.u32` for `r_start * K`.
+    bar_idx = None
+    for i in range(guard_end, len(instrs)):
+        if instrs[i].label is None and instrs[i].base_op == "bar":
+            bar_idx = i
+            break
+    if bar_idx is None:
+        raise RuntimeError("Could not locate `bar.sync 0` in tans_bf16_gemv_bf16")
+
+    addr_start = bar_idx + 1
+    tid_reg = ""
+    guard_rt_pred = ""
+    a_row_reg = ""
+    rt_tile_base_reg = ""
+    sm_r0_off_reg = ""
+    wide_muls: list[int] = []
+    addr_end = None
+    for i in range(addr_start, min(len(instrs), addr_start + 45)):
+        ins = instrs[i]
+        if ins.label is not None:
+            break
+        if not tid_reg and ins.opcode == "shr.u32" and ins.operands[2] == "5":
+            tid_reg = ins.operands[1]
+        if not guard_rt_pred and ins.base_op == "bra" and ins.guard_pred is not None:
+            guard_rt_pred = ins.guard_pred
+        if ins.opcode == "mul.wide.u32":
+            wide_muls.append(i)
+            if len(wide_muls) == 2:
+                rt_tile_base_reg = ins.operands[0]
+            elif len(wide_muls) == 4:
+                sm_r0_off_reg = ins.operands[0]
+                addr_end = i + 1
+                break
+    if addr_end is None or len(wide_muls) != 4 or not (tid_reg and guard_rt_pred and rt_tile_base_reg and sm_r0_off_reg):
+        raise RuntimeError("Could not locate 64-bit addressing block after bar.sync in tans_bf16_gemv_bf16")
+
+    # Trace `A_row` from `wide_muls[0]` (`m * K`) -> `shl.b64 ..., 1` -> `add.s64 <a_row_reg>, ...`
+    mk_dst = instrs[wide_muls[0]].operands[0]
+    shl_dst = ""
+    for j in range(wide_muls[0] + 1, wide_muls[1]):
+        jins = instrs[j]
+        if jins.opcode == "shl.b64" and jins.operands[1] == mk_dst and jins.operands[2] == "1":
+            shl_dst = jins.operands[0]
+        elif shl_dst and jins.opcode == "add.s64" and shl_dst in jins.operands[1:]:
+            a_row_reg = jins.operands[0]
+            break
+    if not a_row_reg:
+        raise RuntimeError("Could not trace `A_row` pointer in tans_bf16_gemv_bf16")
+
+    addr_slice = lifter.slice_ptx_function(fn, addr_start, addr_end, name="tans_bf16_gemv_64bit_addr")
+    meta = {
+        "guard_dims_pred": guard_dims_pred,
+        "guard_rt_pred": guard_rt_pred,
+        "tid_reg": tid_reg,
+        "a_row_reg": a_row_reg,
+        "rt_tile_base_reg": rt_tile_base_reg,
+        "sm_r0_off_reg": sm_r0_off_reg,
+    }
+    return guard_slice, addr_slice, meta
+
+
+def verify_ptx_eq_7_tans_bf16_bijection_and_64bit_addr(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    dq_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "tans_bf16_dequant_bf16"))
+    gv_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "tans_bf16_gemv_bf16"))
+
+    dq_pro, dq_vec_sm, dq_vec_out, dq_join, dq_meta = _extract_tans_dequant_slices(dq_fn)
+    gv_guard, gv_addr, gv_meta = _extract_tans_gemv_slices(gv_fn)
+
+    # Confirm actual 64-bit `mul.wide.u32` emissions across all lifted addressing slices:
+    #   dq_pro: 2 (tid*4, rt*num_k_tiles), dq_vec_sm: 1 ((r_start+r)*K),
+    #   gv_addr: 4 (m*K, rt*num_k_tiles, wid*3840, r_start*K) => 7 total.
+    wide_counts = [
+        sum(1 for ins in sl.instrs if ins.label is None and ins.opcode == "mul.wide.u32")
+        for sl in (dq_pro, dq_vec_sm, gv_addr)
+    ]
+    if wide_counts != [2, 1, 4]:
+        raise AssertionError(
+            f"Expected [2, 1, 4] `mul.wide.u32` emissions across tANS-BF16 slices, got {wide_counts}"
+        )
+
+    BV16 = z3.BitVecVal
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    # --- Part 1: Lift real compiled `sm_121a` PTX of `bf16_join_exp_sm(exp, sm)` ---
+    exp8 = z3.BitVec("tans_exp8", 8)
+    sm8 = z3.BitVec("tans_sm8", 8)
+    lut_hi24 = z3.BitVec("tans_lut_hi24", 24)
+    orig_bf16 = z3.BitVec("tans_orig_bf16", 16)
+    join_out_ptr = BV64(0x20000, 64)
+
+    def _lift_join(
+        target_join: lifter.PtxFunction,
+        e_in: z3.BitVecRef,
+        s_in: z3.BitVecRef,
+        hi24: z3.BitVecRef,
+    ) -> tuple[z3.BitVecRef, int]:
+        res = lifter.PtxSymbolicExecutor(
+            target_join,
+            init_regs={
+                dq_meta["sm_in_reg"]: z3.ZeroExt(8, s_in),
+                dq_meta["lut_in_reg"]: z3.Concat(hi24, e_in),
+                dq_meta["join_out_ptr_reg"]: join_out_ptr,
+            },
+        ).execute()
+        stores = [a for a in res.global_accesses if a.kind == "store"]
+        if len(stores) != 1 or stores[0].value is None or stores[0].width_bytes != 2:
+            raise RuntimeError(
+                f"Expected 1 16-bit global store in tans_bf16_join_exp_sm, got {len(stores)}"
+            )
+        if str(z3.simplify(stores[0].addr == join_out_ptr)) != "True":
+            raise AssertionError(f"Unexpected store target in tans_bf16_join_exp_sm: {stores[0].addr}")
+        return stores[0].value, res.instructions_lifted
+
+    lifted_join_es, n_join = _lift_join(dq_join, exp8, sm8, lut_hi24)
+    split_exp = z3.Extract(7, 0, z3.LShR(orig_bf16, 7) & BV16(0x00FF, 16))
+    split_sm = z3.Extract(7, 0, (z3.LShR(orig_bf16, 8) & BV16(0x0080, 16)) | (orig_bf16 & BV16(0x007F, 16)))
+    lifted_roundtrip_bf16, _ = _lift_join(dq_join, split_exp, split_sm, lut_hi24)
+
+    spec_join_es = (
+        ((z3.ZeroExt(8, sm8) & BV16(0x0080, 16)) << BV16(8, 16))
+        | (z3.ZeroExt(8, exp8) << BV16(7, 16))
+        | (z3.ZeroExt(8, sm8) & BV16(0x007F, 16))
+    )
+    split_lifted_exp = z3.Extract(7, 0, z3.LShR(lifted_join_es, 7) & BV16(0x00FF, 16))
+    split_lifted_sm = z3.Extract(
+        7, 0, (z3.LShR(lifted_join_es, 8) & BV16(0x0080, 16)) | (lifted_join_es & BV16(0x007F, 16))
+    )
+
+    # --- Part 2: Lift 64-bit addressing & boundary guards across `dequant` and `gemv` ---
+    a_base = z3.BitVec("A_base", 64)
+    sm_base = z3.BitVec("sm_bytes_base", 64)
+    exp_base = z3.BitVec("exp_blob_base", 64)
+    toff_base = z3.BitVec("tile_offsets_base", 64)
+    lut_base = z3.BitVec("d_tans_table_base", 64)
+    out_base = z3.BitVec("out_bf16_base", 64)
+    c_base = z3.BitVec("C_base", 64)
+
+    M = z3.BitVec("tans_M", 32)
+    N = z3.BitVec("tans_N", 32)
+    K = z3.BitVec("tans_K", 32)
+
+    dq_ctaid_x = z3.BitVec("dq_ctaid_x", 32)
+    dq_ctaid_y = z3.BitVec("dq_ctaid_y", 32)
+    dq_tid_x = z3.BitVec("dq_tid_x", 32)
+    dq_r_idx = z3.BitVec("dq_r_idx", 32)
+    dq_iter_idx = z3.BitVec("dq_iter_idx", 32)
+
+    gv_ctaid_x = z3.BitVec("gv_ctaid_x", 32)
+    gv_ctaid_y = z3.BitVec("gv_ctaid_y", 32)
+    gv_tid_x = z3.BitVec("gv_tid_x", 32)
+
+    premises = [
+        z3.ULE(M, BV32(65_536, 32)),
+        z3.ULE(N, BV32(262_144, 32)),
+        z3.ULE(K, BV32(65_536, 32)),
+        z3.ULT(dq_tid_x, BV32(256, 32)),
+        z3.ULE(dq_ctaid_x, BV32(8_192, 32)),  # ceil(262144 / (4 * 8)) = 8192
+        z3.ULE(dq_ctaid_y, BV32(32, 32)),  # ceil(65536 / 2048) = 32
+        z3.ULT(gv_tid_x, BV32(64, 32)),
+        z3.ULE(gv_ctaid_x, BV32(32_768, 32)),  # ceil(262144 / (4 * 2)) = 32768
+        z3.ULE(gv_ctaid_y, BV32(65_536, 32)),
+    ]
+
+    dq_pnames = [p.name for p in dq_fn.params]
+    res_dq_pro = lifter.PtxSymbolicExecutor(
+        dq_pro,
+        params={
+            dq_pnames[0]: sm_base,
+            dq_pnames[1]: exp_base,
+            dq_pnames[2]: toff_base,
+            dq_pnames[3]: lut_base,
+            dq_pnames[4]: out_base,
+            dq_pnames[5]: N,
+            dq_pnames[6]: K,
+        },
+        special_regs={
+            "%ctaid.x": dq_ctaid_x,
+            "%ctaid.y": dq_ctaid_y,
+            "%tid.x": dq_tid_x,
+        },
+    ).execute()
+    toff_loads = [a for a in res_dq_pro.global_accesses if a.kind == "load" and a.width_bytes == 8]
+    if len(toff_loads) != 1:
+        raise RuntimeError(
+            f"Expected 1 64-bit tile_offsets load in tans_bf16_dequant_bf16 prologue, got {len(toff_loads)}"
+        )
+
+    def _lift_dq_vec_addr(
+        target_vec_sm: lifter.PtxFunction,
+    ) -> tuple[dict[str, z3.ExprRef], dict[str, z3.ExprRef], int]:
+        init_v = dict(res_dq_pro.exit_state.regs)
+        init_v[dq_meta["r_loop_reg"]] = dq_r_idx
+        init_v[dq_meta["iter_loop_reg"]] = dq_iter_idx
+        res_sm = lifter.PtxSymbolicExecutor(target_vec_sm, init_regs=init_v).execute()
+        res_out = lifter.PtxSymbolicExecutor(
+            dq_vec_out, init_regs=dict(res_sm.exit_state.regs)
+        ).execute()
+        return (
+            res_sm.exit_state.regs,
+            res_out.exit_state.regs,
+            res_sm.instructions_lifted + res_out.instructions_lifted,
+        )
+
+    dq_sm_regs, dq_out_regs, n_dq_vec = _lift_dq_vec_addr(dq_vec_sm)
+
+    gv_pnames = [p.name for p in gv_fn.params]
+    res_gv_guard = lifter.PtxSymbolicExecutor(
+        gv_guard,
+        params={
+            gv_pnames[0]: a_base,
+            gv_pnames[1]: sm_base,
+            gv_pnames[2]: exp_base,
+            gv_pnames[3]: toff_base,
+            gv_pnames[4]: lut_base,
+            gv_pnames[5]: c_base,
+            gv_pnames[6]: M,
+            gv_pnames[7]: N,
+            gv_pnames[8]: K,
+        },
+        special_regs={"%ctaid.y": gv_ctaid_y},
+    ).execute()
+    gv_init = dict(res_gv_guard.exit_state.regs)
+    gv_init[gv_meta["tid_reg"]] = gv_tid_x
+    res_gv_addr = lifter.PtxSymbolicExecutor(
+        gv_addr,
+        init_regs=gv_init,
+        special_regs={"%ctaid.x": gv_ctaid_x, "%ctaid.y": gv_ctaid_y, "%tid.x": gv_tid_x},
+    ).execute()
+
+    n_lifted = (
+        n_join
+        + res_dq_pro.instructions_lifted
+        + n_dq_vec
+        + res_gv_guard.instructions_lifted
+        + res_gv_addr.instructions_lifted
+    )
+
+    # Exact mathematical specifications for dequant & gemv guards + 64-bit addressing
+    zero32 = BV32(0, 32)
+    num_row_tiles = z3.LShR(N + BV32(3, 32), 2)
+    num_k_tiles = z3.LShR(K + BV32(2047, 32), 11)
+
+    spec_dq_bad_dims = z3.Or(N == zero32, K == zero32, (K & BV32(31, 32)) != zero32)
+    dq_kt = dq_ctaid_y
+    dq_wid = z3.LShR(dq_tid_x, 5)
+    dq_lane = dq_tid_x & BV32(31, 32)
+    dq_rt = (dq_ctaid_x << BV32(3, 32)) + dq_wid
+    spec_dq_kt_oob = z3.UGE(dq_kt, num_k_tiles)
+    spec_dq_rt_oob = z3.UGE(dq_rt, num_row_tiles)
+    spec_dq_active = z3.And(z3.Not(spec_dq_bad_dims), z3.Not(spec_dq_kt_oob), z3.Not(spec_dq_rt_oob))
+
+    dq_r_start = dq_rt << BV32(2, 32)
+    dq_r_rem = N - dq_r_start
+    dq_r_len = z3.If(z3.ULT(dq_r_rem, BV32(4, 32)), dq_r_rem, BV32(4, 32))
+    dq_k_start = dq_kt << BV32(11, 32)
+    dq_k_rem = K - dq_k_start
+    dq_k_len = z3.If(z3.ULT(dq_k_rem, BV32(2048, 32)), dq_k_rem, BV32(2048, 32))
+    dq_full_iters = z3.LShR(dq_k_len, 8)
+    dq_in_vec_loop = z3.And(spec_dq_active, z3.ULT(dq_r_idx, dq_r_len), z3.ULT(dq_iter_idx, dq_full_iters))
+
+    K64 = z3.ZeroExt(32, K)
+    spec_tile_idx = z3.ZeroExt(32, dq_rt) * z3.ZeroExt(32, num_k_tiles) + z3.ZeroExt(32, dq_kt)
+    spec_dq_row = dq_r_start + dq_r_idx
+    spec_dq_k_base = dq_k_start + (dq_iter_idx << BV32(8, 32)) + (dq_lane << BV32(3, 32))
+    spec_dq_elem_off = z3.ZeroExt(32, spec_dq_row) * K64 + z3.ZeroExt(32, spec_dq_k_base)
+    spec_dq_out_off = spec_dq_elem_off * BV64(2, 64)
+
+    gv_m = gv_ctaid_y
+    gv_wid = z3.LShR(gv_tid_x, 5)
+    gv_rt = (gv_ctaid_x << BV32(1, 32)) + gv_wid
+    gv_r_start = gv_rt << BV32(2, 32)
+    spec_gv_bad = z3.Or(z3.UGE(gv_m, M), N == zero32, K == zero32, (K & BV32(31, 32)) != zero32)
+    spec_gv_rt_oob = z3.UGE(gv_rt, num_row_tiles)
+    spec_gv_active = z3.And(z3.Not(spec_gv_bad), z3.Not(spec_gv_rt_oob))
+    spec_gv_full_row = z3.And(spec_gv_active, z3.UGE(N - gv_r_start, BV32(4, 32)))
+    spec_a_row_off = (z3.ZeroExt(32, gv_m) * K64) * BV64(2, 64)
+    spec_gv_rt_tile_base = z3.ZeroExt(32, gv_rt) * z3.ZeroExt(32, num_k_tiles)
+    spec_gv_sm_r0_off = z3.ZeroExt(32, gv_r_start) * K64
+
+    # Stage-3 Anti-Vacuity: concrete witness simultaneously exercising >2^32 element/byte offsets
+    # (34.36 GB BF16 regime!) + non-trivial negative BF16 bijection + active GEMV full-row tile.
+    over_4g_witness = z3.And(
+        dq_in_vec_loop,
+        spec_gv_full_row,
+        z3.UGE(spec_dq_elem_off, BV64(1 << 32, 64)),
+        z3.UGE(spec_dq_out_off, BV64(1 << 33, 64)),
+        z3.UGE(spec_gv_sm_r0_off, BV64(1 << 32, 64)),
+        orig_bf16 == BV16(0xBF81, 16),
+        lut_hi24 == z3.BitVecVal(0x0B05A3, 24),
+    )
+    witness = _check_anti_vacuity(
+        "PTX-EQ-7",
+        [*premises, over_4g_witness],
+        lambda m: (
+            f"bf16=0x{m.eval(orig_bf16, model_completion=True).as_long():04X}"
+            f"->rt=0x{m.eval(lifted_roundtrip_bf16, model_completion=True).as_long():04X}, "
+            f"N={m.eval(N, model_completion=True).as_long()}, "
+            f"K={m.eval(K, model_completion=True).as_long()}, "
+            f"row={m.eval(spec_dq_row, model_completion=True).as_long()}, "
+            f"elem_off={m.eval(spec_dq_elem_off, model_completion=True).as_long()} (>2^32), "
+            f"out_bytes={m.eval(spec_dq_out_off, model_completion=True).as_long()} (>2^33)"
+        ),
+    )
+
+    # 7a: Bit-exact compiled `bf16_join_exp_sm(exp, sm)` PTX equivalence & strict bijection
+    # across ALL 65,536 (exp, sm) pairs x 2^24 LUT upper bits and ALL 65,536 BF16 bit patterns!
+    prop_join_bijection = z3.And(
+        lifted_join_es == spec_join_es,
+        split_lifted_exp == exp8,
+        split_lifted_sm == sm8,
+        lifted_roundtrip_bf16 == orig_bf16,
+    )
+    _prove_unsat("PTX-EQ-7", [], z3.Not(prop_join_bijection))
+
+    # 7b: Exact guards, boundary safety (`r_start+r < N`, `k_base+7 < K`) & 64-bit `mul.wide.u32` addressing
+    prop_dq_addr = z3.And(
+        res_dq_pro.exit_state.regs[dq_meta["guard_dims_pred"]] == spec_dq_bad_dims,
+        z3.Implies(
+            z3.Not(spec_dq_bad_dims),
+            res_dq_pro.exit_state.regs[dq_meta["guard_kt_pred"]] == spec_dq_kt_oob,
+        ),
+        z3.Implies(
+            z3.And(z3.Not(spec_dq_bad_dims), z3.Not(spec_dq_kt_oob)),
+            res_dq_pro.exit_state.regs[dq_meta["guard_rt_pred"]] == spec_dq_rt_oob,
+        ),
+        toff_loads[0].path_cond == spec_dq_active,
+        z3.Implies(
+            spec_dq_active,
+            z3.And(
+                toff_loads[0].addr == toff_base + (spec_tile_idx << BV64(3, 64)),
+                res_dq_pro.exit_state.regs[dq_meta["r_start_reg"]] == dq_r_start,
+                res_dq_pro.exit_state.regs[dq_meta["r_len_reg"]] == dq_r_len,
+                res_dq_pro.exit_state.regs[dq_meta["k_start_reg"]] == dq_k_start,
+                res_dq_pro.exit_state.regs[dq_meta["k_len_reg"]] == dq_k_len,
+            ),
+        ),
+        z3.Implies(
+            dq_in_vec_loop,
+            z3.And(
+                z3.ULT(spec_dq_row, N),
+                z3.ULT(spec_dq_k_base, K),
+                z3.ULT(spec_dq_k_base + BV32(7, 32), K),
+                dq_sm_regs[dq_meta["k_base_reg"]] == spec_dq_k_base,
+                dq_sm_regs[dq_meta["elem_off_reg"]] == spec_dq_elem_off,
+                dq_sm_regs[dq_meta["sm_ptr_reg"]] == sm_base + spec_dq_elem_off,
+                dq_out_regs[dq_meta["out_ptr_reg"]] == out_base + spec_dq_out_off,
+                # Zero 64-bit wrap: BF16 matrix fits strictly < 2^35 = 34.36 GB (top 29 bits == 0)
+                z3.Extract(63, 35, spec_dq_out_off) == z3.BitVecVal(0, 29),
+            ),
+        ),
+    )
+    prop_gv_addr = z3.And(
+        res_gv_guard.exit_state.regs[gv_meta["guard_dims_pred"]] == spec_gv_bad,
+        z3.Implies(
+            z3.Not(spec_gv_bad),
+            res_gv_addr.exit_state.regs[gv_meta["guard_rt_pred"]] == spec_gv_rt_oob,
+        ),
+        z3.Implies(
+            spec_gv_active,
+            z3.And(
+                res_gv_addr.exit_state.regs[gv_meta["a_row_reg"]] == a_base + spec_a_row_off,
+                res_gv_addr.exit_state.regs[gv_meta["rt_tile_base_reg"]] == spec_gv_rt_tile_base,
+                z3.Extract(63, 33, spec_a_row_off) == z3.BitVecVal(0, 31),
+            ),
+        ),
+        z3.Implies(
+            spec_gv_full_row,
+            z3.And(
+                res_gv_addr.exit_state.regs[gv_meta["sm_r0_off_reg"]] == spec_gv_sm_r0_off,
+                z3.Extract(63, 34, spec_gv_sm_r0_off) == z3.BitVecVal(0, 30),
+            ),
+        ),
+    )
+    _prove_unsat("PTX-EQ-7", premises, z3.Not(z3.And(prop_dq_addr, prop_gv_addr)))
+
+    # 7c: Decidable Tarski real-closed field (`nlsat`) proof of strict mathematical bounds up to 34.36 GB
+    rr_r, rk_r, N_r, K_r = z3.Reals("tans_rr_r tans_rk_r tans_N_r tans_K_r")
+    _prove_unsat(
+        "PTX-EQ-7",
+        [
+            1 <= N_r,
+            N_r <= 262_144,
+            32 <= K_r,
+            K_r <= 65_536,
+            0 <= rr_r,
+            rr_r <= N_r - 1,
+            0 <= rk_r,
+            rk_r <= K_r - 1,
+        ],
+        z3.Not(
+            z3.And(
+                0 <= rr_r * K_r + rk_r,
+                rr_r * K_r + rk_r < N_r * K_r,
+                N_r * K_r * 2 <= (1 << 35),
+            )
+        ),
+    )
+
+    # Stage-3 PTX-Level Mutations (verify BOTH join shift immediate AND 64-bit mul.wide demotion!).
+    mut_join_fn, mut_join_desc = lifter.mutate_replace_imm(dq_join, "shl.b32", "7", "8", occurrence=0)
+    m_join_val, _ = _lift_join(mut_join_fn, exp8, sm8, lut_hi24)
+    mut_join_ce = _check_mutation_sat(
+        "PTX-EQ-7",
+        [],
+        m_join_val != spec_join_es,
+        lambda m: (
+            f"exp=0x{m.eval(exp8, model_completion=True).as_long():02X}, "
+            f"sm=0x{m.eval(sm8, model_completion=True).as_long():02X} -> "
+            f"mutated bf16=0x{m.eval(m_join_val, model_completion=True).as_long():04X} "
+            f"vs expected 0x{m.eval(spec_join_es, model_completion=True).as_long():04X}"
+        ),
+    )
+
+    mut_vec_fn, mut_vec_desc = lifter.mutate_demote_mul_wide_to_lo(dq_vec_sm, occurrence=0)
+    _m_sm_regs, m_out_regs, _ = _lift_dq_vec_addr(mut_vec_fn)
+    mut_addr_ce = _check_mutation_sat(
+        "PTX-EQ-7",
+        [*premises, dq_in_vec_loop],
+        m_out_regs[dq_meta["out_ptr_reg"]] != out_base + spec_dq_out_off,
+        lambda m: (
+            f"N={m.eval(N, model_completion=True).as_long()}, "
+            f"K={m.eval(K, model_completion=True).as_long()}, "
+            f"row={m.eval(spec_dq_row, model_completion=True).as_long()}, "
+            f"k_base={m.eval(spec_dq_k_base, model_completion=True).as_long()} -> "
+            f"mutated out_bf16 byte offset="
+            f"{m.eval(m_out_regs[dq_meta['out_ptr_reg']] - out_base, model_completion=True).as_long()} "
+            f"vs true 64-bit byte offset={m.eval(spec_dq_out_off, model_completion=True).as_long()} "
+            f"(32-bit row*K wrap!)"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-7",
+        kernel_source="kernels/gb10/common/tans_bf16_gemv.cu",
+        ptx_entry="tans_bf16_dequant_bf16 + tans_bf16_gemv_bf16",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_join_desc} || {mut_vec_desc}",
+        mutation_counterexample=f"[join] {mut_join_ce} || [addr] {mut_addr_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_bf16_join_exp_sm_bit_exact_all_65536_pairs_and_24bit_lut_upper_invariance",
+            "strict_bijection_inverse_to_bf16_split_exp_sm_all_65536_bf16_patterns",
+            "confirmed_7_mul_wide_u32_emissions_and_zero_wrap_up_to_34_36GB_with_exact_bounds",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Suite Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -2168,6 +3061,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_topk_ieee = OFFLINE_PTX_FIXTURES["topk_cand_key_f32_ieee"]
         ptx_transpose = OFFLINE_PTX_FIXTURES["transpose_u8"]
         ptx_eym_spike = OFFLINE_PTX_FIXTURES["eym_spike_gemm"]
+        ptx_tans_bf16 = OFFLINE_PTX_FIXTURES["tans_bf16_gemv"]
     else:
         nvcc_version = _detect_nvcc_version()
         if nvcc_version is None:
@@ -2187,6 +3081,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_topk_ieee = bundle["topk_ieee"]
         ptx_transpose = bundle["transpose_u8"]
         ptx_eym_spike = bundle["eym_spike_gemm"]
+        ptx_tans_bf16 = bundle["tans_bf16_gemv"]
 
     proofs = [
         verify_ptx_eq_1_fq15_5trit(ptx_fq15),
@@ -2195,6 +3090,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         verify_ptx_eq_4_selection_key(ptx_topk_fast, ptx_topk_ieee),
         verify_ptx_eq_5_transpose_64bit_addr(ptx_transpose),
         verify_ptx_eq_6_eym_spike_64bit_addr(ptx_eym_spike),
+        verify_ptx_eq_7_tans_bf16_bijection_and_64bit_addr(ptx_tans_bf16),
     ]
 
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)

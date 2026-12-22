@@ -16,7 +16,15 @@ LIFTER_SCRIPT = ROOT / "repro-kit" / "formal" / "ptx_z3_lifter.py"
 VERIFIER_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_ptx_functional_equiv.py"
 NVCC_BIN = Path(shutil.which("nvcc") or "/usr/local/cuda/bin/nvcc")
 
-EXPECTED_THEOREMS = ("PTX-EQ-1", "PTX-EQ-2", "PTX-EQ-3", "PTX-EQ-4", "PTX-EQ-5", "PTX-EQ-6")
+EXPECTED_THEOREMS = (
+    "PTX-EQ-1",
+    "PTX-EQ-2",
+    "PTX-EQ-3",
+    "PTX-EQ-4",
+    "PTX-EQ-5",
+    "PTX-EQ-6",
+    "PTX-EQ-7",
+)
 EXPECTED_SOURCES = (
     "kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu",
     "kernels/gb10/common/dense_gemv_fp8w.cu",
@@ -25,6 +33,7 @@ EXPECTED_SOURCES = (
     "crates/spark-runtime/src/sampler/device_topk.rs",
     "kernels/gb10/common/transpose_u8.cu",
     "kernels/gb10/common/eym_spike_gemm.cu",
+    "kernels/gb10/common/tans_bf16_gemv.cu",
 )
 
 
@@ -33,12 +42,12 @@ class PtxFunctionalEquivTests(unittest.TestCase):
         self.assertEqual(payload["suite"], "sm121a-ptx-z3-functional-equivalence")
         self.assertEqual(payload["mode"], expected_mode)
         self.assertEqual(payload["arch"], "sm_121a")
-        self.assertEqual(payload["theorems_proved"], 6)
-        self.assertEqual(payload["theorems_total"], 6)
+        self.assertEqual(payload["theorems_proved"], 7)
+        self.assertEqual(payload["theorems_total"], 7)
         self.assertTrue(payload["all_non_vacuous"])
         self.assertTrue(payload["all_proved"])
         self.assertTrue(payload["all_mutations_caught"])
-        self.assertGreaterEqual(int(payload["total_ptx_instructions_lifted"]), 270)
+        self.assertGreaterEqual(int(payload["total_ptx_instructions_lifted"]), 400)
 
         proofs = payload["proofs"]
         assert isinstance(proofs, list)
@@ -162,7 +171,7 @@ print("OK")
         )
         self.assertEqual(proc.stdout.strip(), "OK")
 
-    def test_offline_selftest_proves_all_six_theorems_and_json_attestation(self) -> None:
+    def test_offline_selftest_proves_all_seven_theorems_and_json_attestation(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(VERIFIER_SCRIPT), "--offline-selftest", "--json"],
             capture_output=True,
@@ -179,7 +188,7 @@ print("OK")
         self._assert_attestation_valid(payload, expected_mode="offline-selftest")
 
     @unittest.skipUnless(NVCC_BIN.is_file(), "CUDA nvcc not available on host")
-    def test_live_nvcc_sm121a_proves_all_six_theorems(self) -> None:
+    def test_live_nvcc_sm121a_proves_all_seven_theorems(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(VERIFIER_SCRIPT), "--json"],
             capture_output=True,

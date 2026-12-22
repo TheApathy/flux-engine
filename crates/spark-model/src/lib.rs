@@ -16,6 +16,8 @@
 // HF safetensors index tuples are wide on purpose.
 #![allow(clippy::type_complexity)]
 
+pub use atlas_quant;
+
 mod device_allocations;
 pub mod dflash_sampling;
 pub mod direction_vector;

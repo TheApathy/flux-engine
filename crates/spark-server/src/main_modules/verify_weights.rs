@@ -2,13 +2,17 @@
 
 //! `flux-cli verify-weights`: proof-carrying checkpoint verification and Merkle attestation.
 
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::fs;
-use std::path::PathBuf;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
+use spark_model::atlas_quant::progressive_bf16::ProgressiveBf16Matrix;
+use spark_model::atlas_quant::tans_bf16::TansBf16Matrix;
 use spark_runtime::weights::weight_cert::{
     DEFAULT_DEFLATE_RANK, EymExtractOptions, EymSidecarReport, VerifyWeightsOptions,
     WeightAttestationCertificate, extract_eym_sidecar, verify_checkpoint_weights,
@@ -20,6 +24,8 @@ const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
 const DEFAULT_EYM_RANK: usize = 1;
 const DEFAULT_MIN_REL_FROB: f64 = 1e-4;
+const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
+const PROGRESSIVE_ESCALATION_RATE_10PCT: f64 = 0.10;
 
 /// CLI arguments for `flux-cli verify-weights`.
 #[derive(clap::Args, Debug, Clone, PartialEq)]
@@ -72,6 +78,51 @@ pub struct VerifyWeightsArgs {
     /// Minimum relative Frobenius drift required to include a module in `--extract-eym-sidecar`.
     #[arg(long, default_value_t = DEFAULT_MIN_REL_FROB, value_name = "F64")]
     pub min_rel_frob: f64,
+
+    /// Benchmark bit-exact lossless `tANS-BF16` and `Progressive-BF16` compression on 2D BF16 weights.
+    #[arg(long, default_value_t = false, conflicts_with = "verify_cert")]
+    pub benchmark_lossless: bool,
+}
+
+/// Summary report emitted by `--benchmark-lossless` across 2D `BF16` checkpoint weights.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct LosslessBenchmarkReport {
+    /// Number of 2D `BF16` tensors (`K % 32 == 0`) compressed and bit-exact verified with `tANS-BF16`.
+    pub tans_tensors_tested: usize,
+    /// Total `BF16` elements benchmarked with `tANS-BF16`.
+    pub tans_total_elements: u64,
+    /// Total uncompressed raw `BF16` bytes (`2 B/element`) across `tANS-BF16` tensors.
+    pub tans_raw_bytes: u64,
+    /// Total compressed `tANS-BF16` bytes across tested tensors.
+    pub tans_compressed_bytes: u64,
+    /// Aggregate `tANS-BF16` compressed rate in bits per weight.
+    pub tans_bits_per_weight: f64,
+    /// Aggregate `tANS-BF16` compression ratio (`raw_bytes / compressed_bytes`).
+    pub tans_compression_ratio: f64,
+    /// Total differing bits observed during `tANS-BF16` round-trip verification (must be `0`).
+    pub tans_bit_diffs: u64,
+    /// Number of 2D `BF16` tensors (`K % 16 == 0`) encoded and bit-exact verified with `Progressive-BF16`.
+    pub progressive_tensors_tested: usize,
+    /// Total `BF16` elements benchmarked with `Progressive-BF16`.
+    pub progressive_total_elements: u64,
+    /// Total `Progressive-BF16` Plane 0 (`NVFP4`) bytes across tested tensors.
+    pub progressive_plane0_bytes: u64,
+    /// Total `Progressive-BF16` Plane 1 (`tANS` residual) bytes across tested tensors.
+    pub progressive_plane1_bytes: u64,
+    /// Combined `Progressive-BF16` Plane 0 + Plane 1 bytes across tested tensors.
+    pub progressive_total_bytes: u64,
+    /// Aggregate `Progressive-BF16` Plane 0 rate in bits per weight.
+    pub progressive_plane0_bpw: f64,
+    /// Aggregate `Progressive-BF16` Plane 1 rate in bits per weight.
+    pub progressive_plane1_bpw: f64,
+    /// Aggregate `Progressive-BF16` total rate in bits per weight (`Plane0 + Plane1`).
+    pub progressive_total_bpw: f64,
+    /// Effective `Progressive-BF16` bits per weight at 10% Plane-1 escalation rate.
+    pub progressive_effective_bpw_10pct: f64,
+    /// Total differing bits observed during `Progressive-BF16` round-trip verification (must be `0`).
+    pub progressive_bit_diffs: u64,
+    /// Number of checkpoint tensors skipped (non-BF16, non-2D, or `K % 16 != 0`).
+    pub tensors_skipped: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -85,6 +136,8 @@ struct VerifyWeightsJsonOutput {
     certificate: WeightAttestationCertificate,
     #[serde(skip_serializing_if = "Option::is_none")]
     eym_sidecar: Option<EymSidecarReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    lossless_benchmark: Option<LosslessBenchmarkReport>,
 }
 
 /// CLI arguments for `flux-cli verify-receipt`.
@@ -202,12 +255,15 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         let elapsed_secs = start.elapsed().as_secs_f64();
         let throughput = throughput_gb_per_sec(cert.total_bytes, elapsed_secs);
         emit_output(
-            "verify",
-            &cert,
-            None,
-            elapsed_secs,
-            throughput,
-            None,
+            OutputPayload {
+                mode: "verify",
+                cert: &cert,
+                eym_sidecar: None,
+                lossless_benchmark: None,
+                elapsed_secs,
+                throughput,
+                output_path: None,
+            },
             args.json,
         )?;
         return Ok(());
@@ -240,6 +296,16 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         None
     };
 
+    let lossless_benchmark = if args.benchmark_lossless {
+        let shard_names: Vec<&str> = cert.shards.iter().map(|s| s.shard_name.as_str()).collect();
+        Some(benchmark_lossless_checkpoint(
+            &args.model_dir,
+            &shard_names,
+        )?)
+    } else {
+        None
+    };
+
     let elapsed_secs = start.elapsed().as_secs_f64();
     let throughput = throughput_gb_per_sec(cert.total_bytes, elapsed_secs);
 
@@ -254,54 +320,286 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
     };
 
     emit_output(
-        "attest",
-        &cert,
-        eym_sidecar,
-        elapsed_secs,
-        throughput,
-        output_path_str,
+        OutputPayload {
+            mode: "attest",
+            cert: &cert,
+            eym_sidecar,
+            lossless_benchmark,
+            elapsed_secs,
+            throughput,
+            output_path: output_path_str,
+        },
         args.json,
     )
 }
 
-fn emit_output(
+struct OutputPayload<'a> {
     mode: &'static str,
-    cert: &WeightAttestationCertificate,
+    cert: &'a WeightAttestationCertificate,
     eym_sidecar: Option<EymSidecarReport>,
+    lossless_benchmark: Option<LosslessBenchmarkReport>,
     elapsed_secs: f64,
     throughput: f64,
     output_path: Option<String>,
-    json: bool,
-) -> Result<()> {
+}
+
+fn emit_output(payload: OutputPayload<'_>, json: bool) -> Result<()> {
     if json {
-        let payload = VerifyWeightsJsonOutput {
-            mode,
+        let json_payload = VerifyWeightsJsonOutput {
+            mode: payload.mode,
             verified: true,
-            elapsed_secs,
-            throughput_gb_per_sec: throughput,
-            output_path,
-            certificate: cert.clone(),
-            eym_sidecar,
+            elapsed_secs: payload.elapsed_secs,
+            throughput_gb_per_sec: payload.throughput,
+            output_path: payload.output_path,
+            certificate: payload.cert.clone(),
+            eym_sidecar: payload.eym_sidecar,
+            lossless_benchmark: payload.lossless_benchmark,
         };
         println!(
             "{}",
-            serde_json::to_string_pretty(&payload)
+            serde_json::to_string_pretty(&json_payload)
                 .context("failed to serialize verify-weights JSON output")?
         );
     } else {
         print!(
             "{}",
             format_human_summary(
-                mode,
-                cert,
-                eym_sidecar.as_ref(),
-                elapsed_secs,
-                throughput,
-                output_path.as_deref(),
+                payload.mode,
+                payload.cert,
+                payload.eym_sidecar.as_ref(),
+                payload.lossless_benchmark.as_ref(),
+                payload.elapsed_secs,
+                payload.throughput,
+                payload.output_path.as_deref(),
             )
         );
     }
     Ok(())
+}
+
+fn validate_single_component_shard(model_dir: &Path, shard_name: &str) -> Result<PathBuf> {
+    let mut comps = Path::new(shard_name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => {}
+        _ => bail!("invalid shard filename {shard_name:?}: must be a single path component"),
+    }
+    let path = model_dir.join(shard_name);
+    let meta = fs::symlink_metadata(&path)
+        .with_context(|| format!("failed to inspect shard {}", path.display()))?;
+    ensure!(
+        meta.file_type().is_file(),
+        "shard {} must be a regular file (symlinks rejected)",
+        path.display()
+    );
+    Ok(path)
+}
+
+#[derive(serde::Deserialize)]
+struct SafetensorEntry {
+    dtype: String,
+    shape: Vec<usize>,
+    data_offsets: [u64; 2],
+}
+
+fn count_u16_bit_diffs(a: &[u16], b: &[u16]) -> u64 {
+    a.iter()
+        .zip(b)
+        .map(|(&x, &y)| u64::from((x ^ y).count_ones()))
+        .sum()
+}
+
+/// Scan verified checkpoint shards and benchmark bit-exact lossless `tANS-BF16` and
+/// `Progressive-BF16` compression across all 2D `BF16` weight tensors.
+pub(crate) fn benchmark_lossless_checkpoint(
+    model_dir: &Path,
+    shard_names: &[&str],
+) -> Result<LosslessBenchmarkReport> {
+    let mut tans_tensors_tested = 0usize;
+    let mut tans_total_elements = 0u64;
+    let mut tans_raw_bytes = 0u64;
+    let mut tans_compressed_bytes = 0u64;
+    let mut tans_bit_diffs = 0u64;
+
+    let mut progressive_tensors_tested = 0usize;
+    let mut progressive_total_elements = 0u64;
+    let mut progressive_plane0_bytes = 0u64;
+    let mut progressive_plane1_bytes = 0u64;
+    let mut progressive_total_bytes = 0u64;
+    let mut progressive_bit_diffs = 0u64;
+    let mut tensors_skipped = 0usize;
+
+    for &shard_name in shard_names {
+        let shard_path = validate_single_component_shard(model_dir, shard_name)?;
+        let mut file = File::open(&shard_path)
+            .with_context(|| format!("failed to open shard {}", shard_path.display()))?;
+        let file_len = file
+            .metadata()
+            .with_context(|| format!("failed to stat shard {}", shard_path.display()))?
+            .len();
+
+        let mut len_buf = [0u8; 8];
+        file.read_exact(&mut len_buf)
+            .with_context(|| format!("failed to read safetensors header length in {shard_name}"))?;
+        let header_len = u64::from_le_bytes(len_buf);
+        ensure!(
+            header_len > 0 && header_len <= MAX_SAFETENSORS_HEADER_BYTES,
+            "invalid safetensors header length {header_len} in {shard_name}"
+        );
+        let data_base = 8u64
+            .checked_add(header_len)
+            .context("safetensors data base overflow")?;
+        ensure!(
+            data_base <= file_len,
+            "safetensors header exceeds file length in {shard_name}"
+        );
+
+        let header_len_usize =
+            usize::try_from(header_len).context("safetensors header length exceeds usize")?;
+        let mut header_bytes = vec![0u8; header_len_usize];
+        file.read_exact(&mut header_bytes)
+            .with_context(|| format!("failed to read safetensors header in {shard_name}"))?;
+        let header_map: BTreeMap<String, serde_json::Value> = serde_json::from_slice(&header_bytes)
+            .with_context(|| format!("failed to parse safetensors header JSON in {shard_name}"))?;
+
+        for (tensor_name, raw_meta) in header_map {
+            if tensor_name == "__metadata__" {
+                continue;
+            }
+            let entry: SafetensorEntry = serde_json::from_value(raw_meta).with_context(|| {
+                format!("malformed safetensors metadata for {tensor_name} in {shard_name}")
+            })?;
+            if entry.dtype != "BF16" || entry.shape.len() != 2 {
+                tensors_skipped += 1;
+                continue;
+            }
+            let rows = entry.shape[0];
+            let cols = entry.shape[1];
+            if rows == 0 || cols == 0 || !cols.is_multiple_of(16) {
+                tensors_skipped += 1;
+                continue;
+            }
+
+            let num_elems = rows
+                .checked_mul(cols)
+                .with_context(|| format!("shape overflow for {tensor_name}: [{rows}, {cols}]"))?;
+            let expected_bytes = num_elems
+                .checked_mul(2)
+                .with_context(|| format!("byte size overflow for {tensor_name}"))?;
+            let [start, end] = entry.data_offsets;
+            ensure!(
+                start <= end && end - start == expected_bytes as u64,
+                "invalid BF16 data_offsets [{start}, {end}] for {tensor_name} (expected {expected_bytes} bytes)"
+            );
+            let abs_start = data_base
+                .checked_add(start)
+                .context("tensor start offset overflow")?;
+            let abs_end = data_base
+                .checked_add(end)
+                .context("tensor end offset overflow")?;
+            ensure!(
+                abs_end <= file_len,
+                "tensor {tensor_name} extends past EOF in {shard_name}"
+            );
+
+            file.seek(SeekFrom::Start(abs_start))
+                .with_context(|| format!("failed to seek to {tensor_name} in {shard_name}"))?;
+            let mut raw_bytes = vec![0u8; expected_bytes];
+            file.read_exact(&mut raw_bytes)
+                .with_context(|| format!("failed to read {tensor_name} in {shard_name}"))?;
+
+            let mut bf16_bits = Vec::with_capacity(num_elems);
+            for chunk in raw_bytes.chunks_exact(2) {
+                bf16_bits.push(u16::from_le_bytes([chunk[0], chunk[1]]));
+            }
+
+            if cols.is_multiple_of(32) {
+                let mat = TansBf16Matrix::compress_bf16_bits(&bf16_bits, rows, cols)
+                    .with_context(|| format!("tANS-BF16 compression failed for {tensor_name}"))?;
+                let decoded = mat
+                    .decompress_bf16_bits()
+                    .with_context(|| format!("tANS-BF16 decompression failed for {tensor_name}"))?;
+                ensure!(
+                    decoded.len() == bf16_bits.len(),
+                    "tANS-BF16 decoded length mismatch for {tensor_name}"
+                );
+                let diffs = count_u16_bit_diffs(&bf16_bits, &decoded);
+                ensure!(
+                    diffs == 0,
+                    "tANS-BF16 bit-exactness violation on {tensor_name}: {diffs} differing bit(s)"
+                );
+                tans_tensors_tested += 1;
+                tans_total_elements += num_elems as u64;
+                tans_raw_bytes += expected_bytes as u64;
+                tans_compressed_bytes += mat.compressed_bytes() as u64;
+                tans_bit_diffs += diffs;
+            }
+
+            let prog = ProgressiveBf16Matrix::encode_bf16_bits(&bf16_bits, rows, cols)
+                .with_context(|| format!("Progressive-BF16 encode failed for {tensor_name}"))?;
+            let recon = prog.reconstruct_exact_bf16_bits().with_context(|| {
+                format!("Progressive-BF16 reconstruct failed for {tensor_name}")
+            })?;
+            ensure!(
+                recon.len() == bf16_bits.len(),
+                "Progressive-BF16 reconstructed length mismatch for {tensor_name}"
+            );
+            let prog_diffs = count_u16_bit_diffs(&bf16_bits, &recon);
+            ensure!(
+                prog_diffs == 0,
+                "Progressive-BF16 bit-exactness violation on {tensor_name}: {prog_diffs} differing bit(s)"
+            );
+            progressive_tensors_tested += 1;
+            progressive_total_elements += num_elems as u64;
+            progressive_plane0_bytes += prog.plane0_bytes() as u64;
+            progressive_plane1_bytes += prog.plane1_bytes() as u64;
+            progressive_total_bytes += prog.total_bytes() as u64;
+            progressive_bit_diffs += prog_diffs;
+        }
+    }
+
+    let tans_bits_per_weight = if tans_total_elements > 0 {
+        (tans_compressed_bytes as f64 * 8.0) / (tans_total_elements as f64)
+    } else {
+        0.0
+    };
+    let tans_compression_ratio = if tans_compressed_bytes > 0 {
+        (tans_raw_bytes as f64) / (tans_compressed_bytes as f64)
+    } else {
+        1.0
+    };
+
+    let (progressive_plane0_bpw, progressive_plane1_bpw, progressive_total_bpw) =
+        if progressive_total_elements > 0 {
+            let elems = progressive_total_elements as f64;
+            let p0 = (progressive_plane0_bytes as f64 * 8.0) / elems;
+            let p1 = (progressive_plane1_bytes as f64 * 8.0) / elems;
+            (p0, p1, p0 + p1)
+        } else {
+            (0.0, 0.0, 0.0)
+        };
+    let progressive_effective_bpw_10pct =
+        progressive_plane0_bpw + PROGRESSIVE_ESCALATION_RATE_10PCT * progressive_plane1_bpw;
+
+    Ok(LosslessBenchmarkReport {
+        tans_tensors_tested,
+        tans_total_elements,
+        tans_raw_bytes,
+        tans_compressed_bytes,
+        tans_bits_per_weight,
+        tans_compression_ratio,
+        tans_bit_diffs,
+        progressive_tensors_tested,
+        progressive_total_elements,
+        progressive_plane0_bytes,
+        progressive_plane1_bytes,
+        progressive_total_bytes,
+        progressive_plane0_bpw,
+        progressive_plane1_bpw,
+        progressive_total_bpw,
+        progressive_effective_bpw_10pct,
+        progressive_bit_diffs,
+        tensors_skipped,
+    })
 }
 
 fn throughput_gb_per_sec(total_bytes: u64, elapsed_secs: f64) -> f64 {
@@ -332,6 +630,7 @@ pub(crate) fn format_human_summary(
     mode: &str,
     cert: &WeightAttestationCertificate,
     eym_sidecar: Option<&EymSidecarReport>,
+    lossless_benchmark: Option<&LosslessBenchmarkReport>,
     elapsed_secs: f64,
     throughput_gb_s: f64,
     output_path: Option<&str>,
@@ -480,6 +779,41 @@ pub(crate) fn format_human_summary(
             let _ = writeln!(out, "  Max Ortho Complement Leak:  {leak:.6e}");
         }
     }
+    if let Some(bench) = lossless_benchmark {
+        let _ = writeln!(out, "Lossless BF16 Benchmark:");
+        let _ = writeln!(
+            out,
+            "  Tensors Tested:             {} tANS-BF16 / {} Progressive-BF16 ({} skipped)",
+            bench.tans_tensors_tested, bench.progressive_tensors_tested, bench.tensors_skipped
+        );
+        let _ = writeln!(
+            out,
+            "  Raw BF16 Size:              {:.6} GiB ({} elements)",
+            bench.tans_raw_bytes as f64 / BYTES_PER_GIB,
+            bench.tans_total_elements
+        );
+        let _ = writeln!(
+            out,
+            "  tANS-BF16 Compressed:       {:.6} GiB ({:.3} bpw, {:.3}x, {} bit diffs verified)",
+            bench.tans_compressed_bytes as f64 / BYTES_PER_GIB,
+            bench.tans_bits_per_weight,
+            bench.tans_compression_ratio,
+            bench.tans_bit_diffs
+        );
+        let _ = writeln!(
+            out,
+            "  Progressive-BF16:           Plane0 {:.3} bpw + Plane1 {:.3} bpw = {:.3} bpw ({} bit diffs verified)",
+            bench.progressive_plane0_bpw,
+            bench.progressive_plane1_bpw,
+            bench.progressive_total_bpw,
+            bench.progressive_bit_diffs
+        );
+        let _ = writeln!(
+            out,
+            "  Progressive Eff (10% esc):  {:.3} bpw",
+            bench.progressive_effective_bpw_10pct
+        );
+    }
     out
 }
 
@@ -561,6 +895,7 @@ mod tests {
             "--orthogonal-project",
             "--min-rel-frob",
             "0.005",
+            "--benchmark-lossless",
         ])
         .unwrap();
         let EntryCommand::VerifyWeights(args) = parsed.command else {
@@ -580,8 +915,9 @@ mod tests {
         assert_eq!(args.eym_rank, 2);
         assert!(args.orthogonal_project);
         assert!((args.min_rel_frob - 0.005).abs() < 1e-12);
+        assert!(args.benchmark_lossless);
 
-        // Verify defaults when EYM flags are omitted.
+        // Verify defaults when optional flags are omitted.
         let minimal =
             EntryCli::try_parse_from(["flux-cli", "verify-weights", "/tmp/ckpt"]).unwrap();
         let EntryCommand::VerifyWeights(min_args) = minimal.command else {
@@ -591,6 +927,20 @@ mod tests {
         assert_eq!(min_args.eym_rank, 1);
         assert!(!min_args.orthogonal_project);
         assert!((min_args.min_rel_frob - 1e-4).abs() < 1e-12);
+        assert!(!min_args.benchmark_lossless);
+
+        // --benchmark-lossless conflicts with --verify-cert.
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/ckpt",
+                "--benchmark-lossless",
+                "--verify-cert",
+                "/tmp/in.json",
+            ])
+            .is_err()
+        );
 
         // --extract-eym-sidecar requires --reference.
         assert!(
@@ -639,6 +989,7 @@ mod tests {
             eym_rank: DEFAULT_EYM_RANK,
             orthogonal_project: false,
             min_rel_frob: DEFAULT_MIN_REL_FROB,
+            benchmark_lossless: false,
         })
         .unwrap();
         assert!(cert_path.is_file());
@@ -656,6 +1007,7 @@ mod tests {
             eym_rank: DEFAULT_EYM_RANK,
             orthogonal_project: false,
             min_rel_frob: DEFAULT_MIN_REL_FROB,
+            benchmark_lossless: false,
         })
         .unwrap();
 
@@ -679,6 +1031,7 @@ mod tests {
                 eym_rank: DEFAULT_EYM_RANK,
                 orthogonal_project: false,
                 min_rel_frob: DEFAULT_MIN_REL_FROB,
+                benchmark_lossless: false,
             })
             .is_err()
         );
@@ -766,6 +1119,7 @@ mod tests {
             eym_rank: 1,
             orthogonal_project: true,
             min_rel_frob: 1e-4,
+            benchmark_lossless: false,
         })
         .unwrap();
 
@@ -794,11 +1148,139 @@ mod tests {
             },
         )
         .unwrap();
-        let summary = format_human_summary("attest", &cert, Some(&sidecar_report), 0.1, 1.0, None);
+        let summary =
+            format_human_summary("attest", &cert, Some(&sidecar_report), None, 0.1, 1.0, None);
         assert!(summary.contains("NVFP4 Scale Audit:"));
         assert!(summary.contains("Saturated 448.0 Scales:"));
         assert!(summary.contains("EYM Sidecar:"));
         assert!(summary.contains("Max Ortho Complement Leak:"));
+    }
+
+    #[test]
+    fn end_to_end_benchmark_lossless_bf16_checkpoint_zero_bit_diffs() {
+        use spark_model::atlas_quant::progressive_bf16::f32_to_bf16_rne;
+
+        let dir = TempDir::new("e2e-lossless-bf16");
+
+        // Deterministic PRNG generating Gaussian-like BF16 weights centered around ~0.02.
+        let mut state: u64 = 0x7A45_BF16_CAFE_1234;
+        let mut next_bf16 = || -> u16 {
+            let mut sum = 0.0_f64;
+            for _ in 0..6 {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                let u = ((z ^ (z >> 31)) >> 11) as f64 * (1.0 / ((1u64 << 53) as f64));
+                sum += u - 0.5;
+            }
+            f32_to_bf16_rne((sum * 0.03) as f32)
+        };
+
+        let w0: Vec<u16> = (0..(128 * 256)).map(|_| next_bf16()).collect();
+        let w1: Vec<u16> = (0..(7 * 288)).map(|_| next_bf16()).collect();
+        let w_prog_only: Vec<u16> = (0..(4 * 48)).map(|_| next_bf16()).collect();
+        let norm_1d: Vec<u16> = vec![0x3F80; 64];
+
+        let mut header = Map::new();
+        let mut data = Vec::new();
+        let entries: &[(&str, &[usize], &[u16])] = &[
+            ("layers.0.mlp.gate_proj.weight", &[128, 256], &w0),
+            ("layers.0.self_attn.o_proj.weight", &[7, 288], &w1),
+            ("layers.0.proj_k48.weight", &[4, 48], &w_prog_only),
+            ("layers.0.input_layernorm.weight", &[64], &norm_1d),
+        ];
+        for &(name, shape, vals) in entries {
+            let start = data.len();
+            for &v in vals {
+                data.extend_from_slice(&v.to_le_bytes());
+            }
+            header.insert(
+                name.to_owned(),
+                json!({
+                    "dtype": "BF16",
+                    "shape": shape,
+                    "data_offsets": [start, data.len()]
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        while !header_bytes.len().is_multiple_of(8) {
+            header_bytes.push(b' ');
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        fs::write(dir.path().join("model.safetensors"), out).unwrap();
+
+        // Direct benchmark report verification.
+        let report = benchmark_lossless_checkpoint(dir.path(), &["model.safetensors"]).unwrap();
+        assert_eq!(report.tans_tensors_tested, 2);
+        assert_eq!(report.tans_total_elements, (128 * 256 + 7 * 288) as u64);
+        assert_eq!(report.tans_raw_bytes, report.tans_total_elements * 2);
+        assert_eq!(report.tans_bit_diffs, 0);
+        assert!(report.tans_bits_per_weight > 8.0 && report.tans_bits_per_weight < 16.0);
+        assert!(report.tans_compression_ratio > 1.0);
+
+        assert_eq!(report.progressive_tensors_tested, 3);
+        assert_eq!(
+            report.progressive_total_elements,
+            (128 * 256 + 7 * 288 + 4 * 48) as u64
+        );
+        assert_eq!(report.progressive_bit_diffs, 0);
+        assert!(report.progressive_plane0_bpw > 4.4 && report.progressive_plane0_bpw < 4.7);
+        assert!(report.progressive_effective_bpw_10pct < report.progressive_total_bpw);
+        assert_eq!(report.tensors_skipped, 1);
+
+        // Full CLI `run()` path in both human and JSON modes.
+        run(VerifyWeightsArgs {
+            model_dir: dir.path().to_path_buf(),
+            output: None,
+            verify_cert: None,
+            reference: None,
+            deflate_rank: DEFAULT_DEFLATE_RANK,
+            json: false,
+            fail_on_ftz_risk: false,
+            extract_eym_sidecar: None,
+            eym_rank: DEFAULT_EYM_RANK,
+            orthogonal_project: false,
+            min_rel_frob: DEFAULT_MIN_REL_FROB,
+            benchmark_lossless: true,
+        })
+        .unwrap();
+
+        run(VerifyWeightsArgs {
+            model_dir: dir.path().to_path_buf(),
+            output: None,
+            verify_cert: None,
+            reference: None,
+            deflate_rank: DEFAULT_DEFLATE_RANK,
+            json: true,
+            fail_on_ftz_risk: false,
+            extract_eym_sidecar: None,
+            eym_rank: DEFAULT_EYM_RANK,
+            orthogonal_project: false,
+            min_rel_frob: DEFAULT_MIN_REL_FROB,
+            benchmark_lossless: true,
+        })
+        .unwrap();
+
+        let cert = verify_checkpoint_weights(
+            dir.path(),
+            &VerifyWeightsOptions {
+                reference_dir: None,
+                deflate_rank: DEFAULT_DEFLATE_RANK,
+                fail_on_ftz_risk: false,
+            },
+        )
+        .unwrap();
+        let summary = format_human_summary("attest", &cert, None, Some(&report), 0.1, 1.0, None);
+        assert!(summary.contains("Lossless BF16 Benchmark:"));
+        assert!(summary.contains("tANS-BF16 Compressed:"));
+        assert!(summary.contains("0 bit diffs verified"));
+        assert!(summary.contains("Progressive-BF16:"));
+        assert!(summary.contains("Progressive Eff (10% esc):"));
     }
 
     #[test]

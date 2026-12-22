@@ -1516,6 +1516,256 @@ def build_k23_eym_zero_requant_loss_orthogonal_preservation(
     return premises, [z3.Not(z3.And(prop_orth_exact, prop_proj_zero_leak))]
 
 
+def build_k24_lossless_tans_bf16_and_progressive_bijections(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K24: Bit-exact `tANS-BF16` Exp/SM bijection, `u16` tile-header non-overflow, & `Progressive-BF16` ordered-i16/ZigZag residual reconstruction."""
+    BV16 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    # --- Part A: Bit-exact `tANS-BF16` `(exp, sm)` bijection across all 65,536 BF16 bit patterns ---
+    bits = z3.BitVec("tans_bf16_bits", 16)
+    e_in = z3.BitVec("tans_exp_in", 8)
+    s_in = z3.BitVec("tans_sm_in", 8)
+
+    def split_exp_sm(b: z3.BitVecRef) -> tuple[z3.BitVecRef, z3.BitVecRef]:
+        exp8 = z3.Extract(7, 0, z3.LShR(b, 7) & BV16(0x00FF, 16))
+        sm8 = z3.Extract(7, 0, (z3.LShR(b, 8) & BV16(0x0080, 16)) | (b & BV16(0x007F, 16)))
+        return exp8, sm8
+
+    # Production (`tans_bf16.rs:95-97`, `tans_bf16_gemv.cu:61-67`): shift `exp` by 7.
+    # Mutation bug: shift `exp` by 8 instead of 7 -> corrupts bit 15 sign & shifts exponent off by 1.
+    exp_shift = 8 if mutated else 7
+
+    def join_exp_sm_fields(
+        exp8: z3.BitVecRef, sm8: z3.BitVecRef
+    ) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]:
+        e16 = z3.ZeroExt(8, exp8)
+        s16 = z3.ZeroExt(8, sm8)
+        sign_part = (s16 & BV16(0x0080, 16)) << BV16(8, 16)
+        exp_part = e16 << BV16(exp_shift, 16)
+        mant_part = s16 & BV16(0x007F, 16)
+        return sign_part, exp_part, mant_part
+
+    exp_b, sm_b = split_exp_sm(bits)
+    sp1, ep1, mp1 = join_exp_sm_fields(exp_b, sm_b)
+    rejoined = sp1 | ep1 | mp1
+
+    sp2, ep2, mp2 = join_exp_sm_fields(e_in, s_in)
+    joined_es = sp2 | ep2 | mp2
+    e_rt, s_rt = split_exp_sm(joined_es)
+
+    # --- Part B: Tile header `u16` `lane_byte_offsets[32]` non-overflow across ALL `(N, K)` ---
+    BV32 = z3.BitVecVal
+    n_rows = z3.BitVec("tans_n_rows", 32)
+    k_cols = z3.BitVec("tans_k_cols", 32)
+    rt = z3.BitVec("tans_rt", 32)
+    kt = z3.BitVec("tans_kt", 32)
+    lane_idx = z3.BitVec("tans_lane_idx", 32)
+    prog_total = z3.BitVec("prog_total_elems", 64)
+    prog_tile_i = z3.BitVec("prog_tile_i", 64)
+
+    premises: list[z3.BoolRef] = [
+        z3.UGE(n_rows, BV32(1, 32)),
+        z3.ULE(n_rows, BV32((1 << 31) - 1, 32)),
+        z3.UGE(k_cols, BV32(32, 32)),
+        z3.ULE(k_cols, BV32((1 << 31) - 32, 32)),
+        (k_cols & BV32(31, 32)) == BV32(0, 32),
+        z3.ULE(rt, BV32(1 << 29, 32)),
+        z3.ULT(rt << BV32(2, 32), n_rows),
+        z3.ULE(kt, BV32(1 << 20, 32)),
+        z3.ULT(kt << BV32(11, 32), k_cols),
+        z3.ULT(lane_idx, BV32(32, 32)),
+        z3.UGE(prog_total, BV64(1, 64)),
+        z3.ULE(prog_total, BV64(1 << 40, 64)),
+        z3.ULE(prog_tile_i, BV64(1 << 26, 64)),
+        z3.ULT(prog_tile_i << BV64(15, 64), prog_total),
+    ]
+
+    r_rem = n_rows - (rt << BV32(2, 32))
+    r_len = z3.If(z3.ULT(r_rem, BV32(4, 32)), r_rem, BV32(4, 32))
+    k_rem = k_cols - (kt << BV32(11, 32))
+    k_len = z3.If(z3.ULT(k_rem, BV32(2048, 32)), k_rem, BV32(2048, 32))
+    full_iters = z3.LShR(k_len, 8)
+    tail_steps = z3.LShR(k_len & BV32(255, 32), 5)
+    k_groups = (full_iters << BV32(3, 32)) + tail_steps
+    # Full 32-bit multiplication (zero narrowing before overflow check!).
+    syms_per_lane = r_len * k_groups
+    # Worst-case `nb_bits = TANS_LOG2_TABLE = 11`: `ceil(syms * 11 / 8) + 2` bytes per lane.
+    max_lane_bits = (syms_per_lane << BV32(3, 32)) + (syms_per_lane << BV32(1, 32)) + syms_per_lane
+    max_lane_bytes = z3.LShR(max_lane_bits + BV32(7, 32), 3) + BV32(2, 32)
+    max_tile_payload = max_lane_bytes << BV32(5, 32)  # 32 * max_lane_bytes
+    max_lane_offset = lane_idx * max_lane_bytes
+
+    # Progressive-BF16 residual tile (`PROGRESSIVE_TANS_TILE_ELEMS = 32_768` -> <= 1024 syms/lane).
+    prog_rem = prog_total - (prog_tile_i << BV64(15, 64))
+    prog_tile_len = z3.Extract(
+        31, 0, z3.If(z3.ULT(prog_rem, BV64(32_768, 64)), prog_rem, BV64(32_768, 64))
+    )
+    prog_lane_syms = z3.LShR(prog_tile_len + BV32(31, 32), 5)
+    prog_lane_bits = (prog_lane_syms << BV32(3, 32)) + (prog_lane_syms << BV32(1, 32)) + prog_lane_syms
+    prog_lane_bytes = z3.LShR(prog_lane_bits + BV32(7, 32), 3) + BV32(2, 32)
+    prog_tile_payload = prog_lane_bytes << BV32(5, 32)  # 32 * prog_lane_bytes
+
+    # --- Part C: Bit-exact `Progressive-BF16` Ordered-`i16` + ZigZag Residual Reconstruction ---
+    orig_bf16 = z3.BitVec("prog_orig_bf16", 16)
+    plane0_bf16 = z3.BitVec("prog_plane0_bf16", 16)
+    delta_sym = z3.BitVec("prog_delta_i16", 16)
+
+    def bf16_to_ordered_i16(b: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((b & BV16(0x8000, 16)) != BV16(0, 16), b ^ BV16(0x7FFF, 16), b)
+
+    def ordered_i16_to_bf16(o: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((o & BV16(0x8000, 16)) != BV16(0, 16), o ^ BV16(0x7FFF, 16), o)
+
+    def zigzag_encode_i16(d: z3.BitVecRef) -> z3.BitVecRef:
+        # Arithmetic right shift `d >> 15` matches Rust `i16 >> 15`.
+        return (d << BV16(1, 16)) ^ (d >> BV16(15, 16))
+
+    def zigzag_decode_u16(zz: z3.BitVecRef) -> z3.BitVecRef:
+        # Logical right shift `LShR(zz, 1)` matches Rust `u16 >> 1`.
+        return z3.LShR(zz, 1) ^ -(zz & BV16(1, 16))
+
+    ord_orig = bf16_to_ordered_i16(orig_bf16)
+    ord_p0 = bf16_to_ordered_i16(plane0_bf16)
+    delta_16 = ord_orig - ord_p0  # exact two's-complement wrapping_sub
+    zz_enc = zigzag_encode_i16(delta_16)
+    # Exact byte-plane split & join (`zz_lo`, `zz_hi` streams in `ProgressiveBf16Matrix`)
+    zz_rejoined = z3.Concat(z3.Extract(15, 8, zz_enc), z3.Extract(7, 0, zz_enc))
+    recon_bf16 = ordered_i16_to_bf16(ord_p0 + zigzag_decode_u16(zz_rejoined))
+
+    prop_part_a_bijection = z3.And(
+        rejoined == bits,
+        e_rt == e_in,
+        s_rt == s_in,
+        (sp2 & ep2) == BV16(0, 16),
+        (sp2 & mp2) == BV16(0, 16),
+        (ep2 & mp2) == BV16(0, 16),
+    )
+    prop_part_b_tile_non_overflow = z3.And(
+        syms_per_lane == r_len * z3.LShR(k_len, 5),
+        z3.ULE(syms_per_lane, BV32(256, 32)),
+        z3.ULE(max_lane_bytes, BV32(354, 32)),
+        z3.ULE(max_lane_offset, BV32(10_974, 32)),
+        z3.ULE(max_tile_payload, BV32(11_328, 32)),
+        z3.ULT(max_tile_payload, BV32(65_535, 32)),
+        z3.ULE(prog_lane_syms, BV32(1024, 32)),
+        z3.ULE(prog_tile_payload, BV32(45_120, 32)),
+        z3.ULT(prog_tile_payload, BV32(65_535, 32)),
+    )
+    prop_part_c_progressive_lossless = z3.And(
+        ordered_i16_to_bf16(ord_orig) == orig_bf16,
+        bf16_to_ordered_i16(BV16(0x8000, 16)) == BV16(0xFFFF, 16),
+        bf16_to_ordered_i16(BV16(0x0000, 16)) == BV16(0x0000, 16),
+        bf16_to_ordered_i16(BV16(0x8000, 16)) != bf16_to_ordered_i16(BV16(0x0000, 16)),
+        zigzag_decode_u16(zigzag_encode_i16(delta_sym)) == delta_sym,
+        recon_bf16 == orig_bf16,
+    )
+    return premises, [
+        z3.Not(
+            z3.And(
+                prop_part_a_bijection,
+                prop_part_b_tile_non_overflow,
+                prop_part_c_progressive_lossless,
+            )
+        )
+    ]
+
+
+def build_k25_progressive_exactness_bf16_and_bandwidth(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K25: `ProgressiveExactnessController` 100% BF16 argmax parity, token conservation, & effective bandwidth bounds/monotonicity."""
+
+    def zabs(v: z3.ArithRef) -> z3.ArithRef:
+        return z3.If(v >= 0, v, -v)
+
+    # Part A: Single-step Plane-0 margin certification vs Plane-1 exact BF16 oracle (`fail_closed_exact == true`).
+    # Token 1 = Plane-0 top-1 (`z1 >= z2`), Token 2 = runner-up (`z2`), tie-break favors lowest token ID (1).
+    z1, z2, t1, t2, b_err = z3.Reals("pe_z1 pe_z2 pe_t1 pe_t2 pe_b_err")
+
+    # Part B: Cumulative token counters (`Int` counters with zero unverified fallbacks).
+    total_before, cert_before, esc_before, flips_before = z3.Ints(
+        "pe_total_before pe_cert_before pe_esc_before pe_flips_before"
+    )
+    unverified_fallback = z3.Int("pe_unverified_fallback")
+
+    # Part C: Effective bandwidth (`plane0_bpw + r * plane1_bpw`) bounds & monotonicity.
+    p0_bpw, p1_bpw, r1, r2 = z3.Reals("pe_plane0_bpw pe_plane1_bpw pe_rate_1 pe_rate_2")
+
+    premises: list[z3.BoolRef] = [
+        b_err >= 0,
+        z1 >= z2,
+        zabs(z1 - t1) <= b_err,
+        zabs(z2 - t2) <= b_err,
+        total_before >= 0,
+        cert_before >= 0,
+        esc_before >= 0,
+        flips_before >= 0,
+        unverified_fallback == 0,
+        cert_before + esc_before == total_before,
+        flips_before <= esc_before,
+        p0_bpw > 0,
+        p0_bpw <= 16,
+        p1_bpw > 0,
+        p0_bpw + p1_bpw <= 16,
+        r1 >= 0,
+        r1 <= r2,
+        r2 <= 1,
+    ]
+
+    certified = (z1 - z2) > 2 * b_err
+    plane0_argmax = z3.IntVal(1)
+    bf16_argmax = z3.If(t1 > t2, z3.IntVal(1), z3.If(t2 > t1, z3.IntVal(2), z3.IntVal(1)))
+
+    # Production (`progressive_exact.rs`, `fail_closed_exact == true`):
+    #   certified -> emit Plane-0 argmax with zero Plane-1 read;
+    #   !certified -> escalate to Plane-1 exact BF16 oracle & count prevented argmax flip.
+    # Mutation bug: skip Plane-1 escalation when `!certified` (always emit Plane-0 argmax).
+    if mutated:
+        emitted = plane0_argmax
+        escalated_step = z3.BoolVal(False)
+        prevented_flip = z3.BoolVal(False)
+    else:
+        emitted = z3.If(certified, plane0_argmax, bf16_argmax)
+        escalated_step = z3.Not(certified)
+        prevented_flip = z3.And(escalated_step, bf16_argmax != plane0_argmax)
+
+    total_after = total_before + 1
+    cert_after = cert_before + z3.If(certified, z3.IntVal(1), z3.IntVal(0))
+    esc_after = esc_before + z3.If(escalated_step, z3.IntVal(1), z3.IntVal(0))
+    flips_after = flips_before + z3.If(prevented_flip, z3.IntVal(1), z3.IntVal(0))
+
+    eff_bpw_1 = p0_bpw + r1 * p1_bpw
+    eff_bpw_2 = p0_bpw + r2 * p1_bpw
+    savings_1 = 1 - eff_bpw_1 / 16
+    savings_2 = 1 - eff_bpw_2 / 16
+
+    prop_bf16_argmax_exact = z3.And(
+        z3.Implies(t1 > t2, emitted == 1),
+        z3.Implies(t2 > t1, emitted == 2),
+        z3.Implies(t1 == t2, emitted == 1),
+        z3.Implies(certified, z3.And(t1 > t2, z3.Not(escalated_step))),
+        z3.Implies(escalated_step, prevented_flip == (bf16_argmax != plane0_argmax)),
+    )
+    prop_token_conservation = z3.And(
+        z3.Implies(unverified_fallback == 0, cert_after + esc_after == total_after),
+        flips_after <= esc_after,
+    )
+    prop_bandwidth_bounds = z3.And(
+        p0_bpw <= eff_bpw_1,
+        eff_bpw_1 <= eff_bpw_2,
+        eff_bpw_2 <= p0_bpw + p1_bpw,
+        eff_bpw_2 <= 16,
+        savings_2 >= 0,
+        savings_2 <= savings_1,
+        savings_1 < 1,
+    )
+    return premises, [
+        z3.Not(z3.And(prop_bf16_argmax_exact, prop_token_conservation, prop_bandwidth_bounds))
+    ]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -1732,6 +1982,25 @@ THEOREM_SPECS: tuple[
             "kernels/gb10/common/eym_spike_gemm.cu",
         ),
         build_k23_eym_zero_requant_loss_orthogonal_preservation,
+    ),
+    (
+        "K24_LosslessTansBf16AndProgressiveBijections",
+        "forall 65536 BF16 patterns, all (N,K) tiles & all 2^32 (orig,plane0) pairs: tANS-BF16 (exp,sm) split/join is an exact non-overlapping bijection, 32-lane u16 tile offsets never overflow (<=11328<<65535 & <=45120<<65535), and Progressive-BF16 ordered-i16+ZigZag residual reconstruction has 0 differing bits",
+        (
+            "crates/atlas-quant/src/tans_bf16.rs",
+            "crates/atlas-quant/src/progressive_bf16.rs",
+            "kernels/gb10/common/tans_bf16_gemv.cu",
+        ),
+        build_k24_lossless_tans_bf16_and_progressive_bijections,
+    ),
+    (
+        "K25_ProgressiveExactnessBf16GuaranteeAndBandwidthMonotonicity",
+        "forall Plane-0/BF16 logits with |z_i-t_i|<=B, fail-closed escalation guarantees 100% BF16 argmax parity, exact token conservation (cert+esc==total), and monotonic effective bandwidth p0<=eff(r1)<=eff(r2)<=p0+p1<=16 bpw",
+        (
+            "crates/spark-runtime/src/sampler/progressive_exact.rs",
+            "crates/spark-runtime/src/sampler/margin_cert.rs",
+        ),
+        build_k25_progressive_exactness_bf16_and_bandwidth,
     ),
 )
 
@@ -2157,6 +2426,47 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "kernels/gb10/muse-glimmer-1.5-30b/nvfp4/logit_softcap.cu",
         (r'#include\s+"\.\./\.\./gemma-4-31b/nvfp4/logit_softcap\.cu"',),
+    ),
+    (
+        "crates/atlas-quant/src/tans_bf16.rs",
+        (
+            r"pub\s+const\s+TANS_BF16_TILE_ROWS:\s*usize\s*=\s*4",
+            r"pub\s+const\s+TANS_BF16_TILE_K:\s*usize\s*=\s*2048",
+            r"pub\s+const\s+fn\s+bf16_split_exp_sm\(bits:\s*u16\)\s*->\s*\(u8,\s*u8\)",
+            r"pub\s+const\s+fn\s+bf16_join_exp_sm\(exp:\s*u8,\s*sm:\s*u8\)\s*->\s*u16",
+            r"\(\(\(sm\s+as\s+u16\)\s*&\s*0x0080\)\s*<<\s*8\)\s*\|\s*\(\(exp\s+as\s+u16\)\s*<<\s*7\)\s*\|\s*\(\(sm\s+as\s+u16\)\s*&\s*0x007F\)",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/progressive_bf16.rs",
+        (
+            r"pub\s+const\s+PROGRESSIVE_TANS_TILE_ELEMS:\s*usize\s*=\s*32_768",
+            r"pub\s+const\s+fn\s+bf16_to_ordered_i16\(bits:\s*u16\)\s*->\s*i16",
+            r"pub\s+const\s+fn\s+ordered_i16_to_bf16\(ord:\s*i16\)\s*->\s*u16",
+            r"pub\s+const\s+fn\s+zigzag_encode_i16\(delta:\s*i16\)\s*->\s*u16",
+            r"pub\s+const\s+fn\s+zigzag_decode_u16\(zz:\s*u16\)\s*->\s*i16",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/sampler/progressive_exact.rs",
+        (
+            r"const\s+BF16_BITS_PER_WEIGHT:\s*f64\s*=\s*16\.0",
+            r"pub\s+struct\s+ProgressiveExactnessController",
+            r"pub\s+fn\s+effective_bandwidth_bpw\(&self\)\s*->\s*f64",
+            r"pub\s+const\s+fn\s+exact_bf16_equivalence_guaranteed\(&self\)\s*->\s*bool",
+            r"if\s+self\.config\.fail_closed_exact",
+        ),
+    ),
+    (
+        "kernels/gb10/common/tans_bf16_gemv.cu",
+        (
+            r"static\s+constexpr\s+uint32_t\s+TANS_BF16_TILE_ROWS\s*=\s*4u",
+            r"static\s+constexpr\s+uint32_t\s+TANS_BF16_TILE_K\s*=\s*2048u",
+            r"__device__\s+__forceinline__\s+uint16_t\s+bf16_join_exp_sm\(uint8_t\s+exp,\s*uint8_t\s+sm\)",
+            r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_dequant_bf16\(',
+            r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_gemv_bf16\(',
+            r"static_cast<unsigned\s+long\s+long>\(r_start\s*\+\s*r\)\s*\*\s*K_ull\s*\+\s*k_base",
+        ),
     ),
 )
 

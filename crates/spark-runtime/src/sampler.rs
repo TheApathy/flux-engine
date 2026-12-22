@@ -623,6 +623,7 @@ pub mod device_topk;
 pub mod f2_certify;
 pub mod gumbel;
 pub mod margin_cert;
+pub mod progressive_exact;
 mod sample_impl;
 
 /// Resolve `FLUX_SAMPLER_TIE_ORDER` now and emit its receipt line, so the

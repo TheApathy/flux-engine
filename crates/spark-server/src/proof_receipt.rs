@@ -12,6 +12,7 @@ use std::fmt;
 use ring::digest::{Context as Sha256Context, SHA256};
 use serde::{Deserialize, Serialize};
 use spark_runtime::sampler::margin_cert::MarginCertDecision;
+use spark_runtime::sampler::progressive_exact::ProgressiveStepOutcome;
 use thiserror::Error;
 
 /// Canonical schema identifier for v1 proof-carrying inference receipts.
@@ -25,6 +26,10 @@ const RECEIPT_DOMAIN_TAG: &[u8] = b"flux.inference_receipt.v1.canonical\0";
 
 /// Domain separation prefix for binding a base weight Merkle root to an EYM spike sidecar.
 const WEIGHT_EYM_BINDING_DOMAIN_TAG: &[u8] = b"flux.weight_eym_binding.v1\0";
+
+/// Domain separation prefix for binding a Plane-0 quantized weight Merkle root to a
+/// Plane-1 exact BF16 residual Merkle root.
+const PROGRESSIVE_BF16_BINDING_DOMAIN_TAG: &[u8] = b"flux.progressive_bf16_binding.v1\0";
 
 /// Expected character length of a lowercase hexadecimal SHA-256 digest.
 const SHA256_HEX_LEN: usize = 64;
@@ -242,10 +247,11 @@ pub enum ProofReceiptError {
     /// Recomputed canonical SHA-256 did not match `receipt_sha256` (tampered field).
     #[error("receipt_sha256 mismatch: receipt contents were modified or forged")]
     DigestMismatch,
-    /// A weight Merkle root or EYM sidecar digest was not a valid 64-char lowercase hex SHA-256.
+    /// A weight Merkle root or sidecar/residual digest was not a valid 64-char lowercase hex SHA-256.
     #[error("weight binding field `{field}` is not a valid 64-char lowercase hex SHA-256 digest")]
     InvalidWeightBindingDigest {
-        /// Name of the offending digest field (`"base_weight_merkle_root"` or `"eym_sidecar_sha256"`).
+        /// Name of the offending digest field (e.g., `"base_weight_merkle_root"`,
+        /// `"eym_sidecar_sha256"`, `"plane0_merkle_root"`, or `"plane1_merkle_root"`).
         field: &'static str,
     },
 }
@@ -463,6 +469,48 @@ impl ProofReceiptBuilder {
         })
     }
 
+    /// Stream one Progressive Exactness ("Anytime BF16") step into the receipt.
+    ///
+    /// - [`ProgressiveStepOutcome::CertifiedPlane0Exact`] records the certified Plane-0 token with
+    ///   its proven `error_radius_upper`.
+    /// - [`ProgressiveStepOutcome::EscalatedToPlane1Exact`] records `exact_token_id` as
+    ///   [`TokenMarginOutcome::CertifiedBf16Exact`] with `error_radius_upper: 0.0`, because
+    ///   Plane-1 exact BF16 recomputation ran directly.
+    /// - [`ProgressiveStepOutcome::UnverifiedPlane0Fallback`] fails closed to
+    ///   [`TokenMarginOutcome::Uncertifiable`].
+    pub fn record_progressive_step(
+        &mut self,
+        grammar: GrammarAdmission,
+        outcome: ProgressiveStepOutcome,
+        provenance: TokenProvenance,
+    ) -> &mut Self {
+        let (token_id, margin) = match outcome {
+            ProgressiveStepOutcome::CertifiedPlane0Exact {
+                token_id,
+                error_radius_upper,
+                ..
+            } => (
+                token_id,
+                TokenMarginOutcome::CertifiedBf16Exact { error_radius_upper },
+            ),
+            ProgressiveStepOutcome::EscalatedToPlane1Exact { exact_token_id, .. } => (
+                exact_token_id,
+                TokenMarginOutcome::CertifiedBf16Exact {
+                    error_radius_upper: 0.0,
+                },
+            ),
+            ProgressiveStepOutcome::UnverifiedPlane0Fallback { token_id } => {
+                (token_id, TokenMarginOutcome::Uncertifiable)
+            }
+        };
+        self.record_token(TokenAttestation {
+            token_id,
+            grammar,
+            margin,
+            provenance,
+        })
+    }
+
     /// Produce a sealed [`InferenceProofReceipt`] without consuming the streaming builder.
     #[must_use]
     pub fn snapshot(&self) -> InferenceProofReceipt {
@@ -539,6 +587,38 @@ pub fn compute_combined_weight_root(
     ctx.update(base_weight_merkle_root.as_bytes());
     ctx.update(b"\0");
     ctx.update(eym_sidecar_sha256.as_bytes());
+    Ok(encode_lower_hex(ctx.finish().as_ref()))
+}
+
+/// Compute a domain-separated SHA-256 committing to BOTH a Plane-0 quantized weight Merkle root
+/// and a Plane-1 lossless BF16 residual Merkle root.
+///
+/// Computes `SHA-256("flux.progressive_bf16_binding.v1\0" || plane0_merkle_root || "\0" || plane1_merkle_root)`
+/// and returns a 64-character lowercase hex digest.
+///
+/// # Errors
+/// Returns [`ProofReceiptError::InvalidWeightBindingDigest`] if either input is not a valid
+/// 64-character lowercase hexadecimal SHA-256 digest.
+pub fn compute_progressive_weight_root(
+    plane0_merkle_root: &str,
+    plane1_merkle_root: &str,
+) -> Result<String, ProofReceiptError> {
+    if !is_lower_hex_sha256(plane0_merkle_root) {
+        return Err(ProofReceiptError::InvalidWeightBindingDigest {
+            field: "plane0_merkle_root",
+        });
+    }
+    if !is_lower_hex_sha256(plane1_merkle_root) {
+        return Err(ProofReceiptError::InvalidWeightBindingDigest {
+            field: "plane1_merkle_root",
+        });
+    }
+
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(PROGRESSIVE_BF16_BINDING_DOMAIN_TAG);
+    ctx.update(plane0_merkle_root.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(plane1_merkle_root.as_bytes());
     Ok(encode_lower_hex(ctx.finish().as_ref()))
 }
 
@@ -1302,5 +1382,234 @@ mod tests {
         let r_bad_base = bad_base.finish();
         assert_eq!(r_bad_base.weight_merkle_root, None);
         assert_eq!(verify_inference_receipt(&r_bad_base), Ok(()));
+    }
+
+    #[test]
+    fn compute_progressive_weight_root_validates_domain_order_and_hex() {
+        let plane0 = sha256_hex(b"muse-glimmer-1.5-plane0-nvfp4-4.5bpw");
+        let plane1 = sha256_hex(b"muse-glimmer-1.5-plane1-tans-bf16-6.5bpw");
+
+        let root_1 = compute_progressive_weight_root(&plane0, &plane1)
+            .expect("valid plane0/plane1 digests must bind");
+        let root_2 = compute_progressive_weight_root(&plane0, &plane1)
+            .expect("binding must be deterministic");
+        assert_eq!(root_1, root_2);
+        assert_eq!(root_1.len(), 64);
+        assert!(is_lower_hex_sha256(&root_1));
+
+        // Exact specification match:
+        // SHA-256("flux.progressive_bf16_binding.v1\0" || plane0 || "\0" || plane1)
+        let mut expected_preimage = Vec::new();
+        expected_preimage.extend_from_slice(b"flux.progressive_bf16_binding.v1\0");
+        expected_preimage.extend_from_slice(plane0.as_bytes());
+        expected_preimage.push(0);
+        expected_preimage.extend_from_slice(plane1.as_bytes());
+        assert_eq!(root_1, sha256_hex(&expected_preimage));
+
+        // Domain-separated from compute_combined_weight_root and order-sensitive
+        let eym_combined =
+            compute_combined_weight_root(&plane0, &plane1).expect("valid digests combine");
+        assert_ne!(root_1, eym_combined);
+        let swapped =
+            compute_progressive_weight_root(&plane1, &plane0).expect("swapped digests hash");
+        assert_ne!(root_1, swapped);
+
+        // Reject invalid hex digests on both fields
+        let bad_digests = [
+            "",
+            "1234",
+            &plane0.to_uppercase(),
+            &format!("{plane0}a"),
+            &plane0[..63],
+            &format!("{}z", &plane0[..63]),
+        ];
+        for bad in bad_digests {
+            assert_eq!(
+                compute_progressive_weight_root(bad, &plane1),
+                Err(ProofReceiptError::InvalidWeightBindingDigest {
+                    field: "plane0_merkle_root"
+                })
+            );
+            assert_eq!(
+                compute_progressive_weight_root(&plane0, bad),
+                Err(ProofReceiptError::InvalidWeightBindingDigest {
+                    field: "plane1_merkle_root"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn record_progressive_step_streams_exact_and_fallback_outcomes_with_receipt_verification() {
+        use spark_runtime::sampler::progressive_exact::EscalationReason;
+
+        let plane0 = sha256_hex(b"plane0-weights");
+        let plane1 = sha256_hex(b"plane1-residual");
+        let progressive_root =
+            compute_progressive_weight_root(&plane0, &plane1).expect("valid roots must bind");
+
+        // 1. Mixed certified Plane-0 + escalated Plane-1 + unverified fallback
+        let mut builder = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-anytime-bf16");
+        builder
+            .weight_merkle_root(progressive_root.clone())
+            .grammar_fsm_sha256(sha256_hex(b"json-schema::progressive"))
+            .speculative_draft_method("dflash");
+
+        builder
+            .record_progressive_step(
+                GrammarAdmission::Admitted,
+                ProgressiveStepOutcome::CertifiedPlane0Exact {
+                    token_id: 101,
+                    margin_lower: 3.5,
+                    error_radius_upper: 0.35,
+                },
+                TokenProvenance::SpeculativeAccepted,
+            )
+            .record_progressive_step(
+                GrammarAdmission::Admitted,
+                ProgressiveStepOutcome::EscalatedToPlane1Exact {
+                    plane0_token_id: Some(200),
+                    exact_token_id: 202,
+                    prevented_argmax_flip: true,
+                    reason: EscalationReason::MarginBelowCertifiedThreshold,
+                },
+                TokenProvenance::TargetDirect,
+            )
+            .record_progressive_step(
+                GrammarAdmission::Admitted,
+                ProgressiveStepOutcome::UnverifiedPlane0Fallback { token_id: 303 },
+                TokenProvenance::TargetDirect,
+            );
+
+        let receipt = builder.finish();
+        assert_eq!(receipt.schema, INFERENCE_RECEIPT_SCHEMA_V1);
+        assert_eq!(
+            receipt.weight_merkle_root.as_deref(),
+            Some(progressive_root.as_str())
+        );
+        assert_eq!(receipt.token_count, 3);
+        assert!(receipt.all_tokens_grammar_admitted);
+        assert_eq!(receipt.certified_bf16_exact_tokens, 2);
+        assert_eq!(receipt.needs_refinement_tokens, 0);
+        assert_eq!(receipt.uncertifiable_tokens, 1);
+        assert_eq!(receipt.speculative_accepted_tokens, 1);
+        assert!((receipt.max_logit_error_radius_upper - 0.35).abs() < 1e-12);
+        assert_eq!(verify_inference_receipt(&receipt), Ok(()));
+
+        // JSON round-trip preserves exact verification
+        let json = serde_json::to_string(&receipt).expect("serialize progressive receipt");
+        let parsed: InferenceProofReceipt =
+            serde_json::from_str(&json).expect("deserialize progressive receipt");
+        assert_eq!(parsed, receipt);
+        assert_eq!(verify_inference_receipt(&parsed), Ok(()));
+
+        // 2. Pure Plane-1 escalated step carries exact 0.0 error radius vs BF16
+        let mut exact_only = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-anytime-bf16");
+        exact_only
+            .weight_merkle_root(progressive_root)
+            .record_progressive_step(
+                GrammarAdmission::Unconstrained,
+                ProgressiveStepOutcome::EscalatedToPlane1Exact {
+                    plane0_token_id: None,
+                    exact_token_id: 77,
+                    prevented_argmax_flip: false,
+                    reason: EscalationReason::UncertifiablePlane0Logits,
+                },
+                TokenProvenance::TargetDirect,
+            );
+        let r_exact = exact_only.finish();
+        assert_eq!(r_exact.token_count, 1);
+        assert_eq!(r_exact.certified_bf16_exact_tokens, 1);
+        assert_eq!(r_exact.needs_refinement_tokens, 0);
+        assert_eq!(r_exact.uncertifiable_tokens, 0);
+        assert_eq!(
+            r_exact.max_logit_error_radius_upper.to_bits(),
+            0.0_f64.to_bits()
+        );
+        assert_eq!(verify_inference_receipt(&r_exact), Ok(()));
+
+        // 3. Manually constructed CertifiedPlane0Exact with NaN error radius fails closed to Uncertifiable
+        let mut nan_builder = ProofReceiptBuilder::new("m");
+        nan_builder.record_progressive_step(
+            GrammarAdmission::Unconstrained,
+            ProgressiveStepOutcome::CertifiedPlane0Exact {
+                token_id: 9,
+                margin_lower: 4.0,
+                error_radius_upper: f64::NAN,
+            },
+            TokenProvenance::TargetDirect,
+        );
+        let r_nan = nan_builder.finish();
+        assert_eq!(r_nan.certified_bf16_exact_tokens, 0);
+        assert_eq!(r_nan.uncertifiable_tokens, 1);
+        assert_eq!(verify_inference_receipt(&r_nan), Ok(()));
+    }
+
+    #[test]
+    fn progressive_controller_end_to_end_streams_100_percent_certified_receipt() {
+        use spark_runtime::sampler::margin_cert::{CertifiedMarginProfile, LogitSoftcapEnvelope};
+        use spark_runtime::sampler::progressive_exact::{
+            Plane1ExactOracle, ProgressiveExactnessConfig, ProgressiveExactnessController,
+        };
+
+        struct FixedStepOracle(Vec<Vec<f32>>);
+
+        impl Plane1ExactOracle for FixedStepOracle {
+            type Error = &'static str;
+
+            fn recompute_exact_bf16_logits(
+                &mut self,
+                step_idx: usize,
+            ) -> Result<Vec<f32>, Self::Error> {
+                self.0.get(step_idx).cloned().ok_or("out of range")
+            }
+        }
+
+        let profile =
+            CertifiedMarginProfile::new(1.0, Some(LogitSoftcapEnvelope::muse_glimmer_1_5()))
+                .expect("valid Muse Glimmer profile");
+        let cfg = ProgressiveExactnessConfig::new(profile, 4.5, 6.5);
+        let mut controller =
+            ProgressiveExactnessController::new(cfg).expect("progressive config must validate");
+        let mut oracle = FixedStepOracle(vec![
+            vec![10.0, 1.0, 0.5],  // unused: Plane-0 certifies directly
+            vec![1.0, 2.4, 2.1],   // escalated: Plane-1 saves argmax flip (2 -> 1)
+            vec![0.0, -1.0, 12.0], // unused: Plane-0 certifies directly
+        ]);
+
+        let plane0_steps: [&[f32]; 3] = [&[9.8, 1.1, 0.6], &[1.0, 2.1, 2.2], &[0.1, -0.9, 11.8]];
+
+        let plane0_root = sha256_hex(b"muse-glimmer-plane0-root");
+        let plane1_root = sha256_hex(b"muse-glimmer-plane1-root");
+        let combined_root = compute_progressive_weight_root(&plane0_root, &plane1_root)
+            .expect("valid merkle roots must combine");
+
+        let mut builder = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-progressive");
+        builder
+            .weight_merkle_root(combined_root)
+            .grammar_fsm_sha256(sha256_hex(b"json-schema::e2e"));
+
+        for (step_idx, logits) in plane0_steps.iter().enumerate() {
+            let outcome = controller
+                .decide_step(step_idx, logits, &mut oracle)
+                .expect("progressive step must succeed");
+            builder.record_progressive_step(
+                GrammarAdmission::Admitted,
+                outcome,
+                TokenProvenance::TargetDirect,
+            );
+        }
+
+        let receipt = builder.finish();
+        assert_eq!(receipt.token_count, 3);
+        assert_eq!(receipt.certified_bf16_exact_tokens, 3);
+        assert_eq!(receipt.needs_refinement_tokens, 0);
+        assert_eq!(receipt.uncertifiable_tokens, 0);
+        assert!(receipt.all_tokens_grammar_admitted);
+        assert_eq!(controller.telemetry().plane0_certified_exact_tokens, 2);
+        assert_eq!(controller.telemetry().plane1_escalated_tokens, 1);
+        assert_eq!(controller.telemetry().argmax_flips_prevented, 1);
+        assert!(controller.telemetry().exact_bf16_equivalence_guaranteed());
+        assert_eq!(verify_inference_receipt(&receipt), Ok(()));
     }
 }
