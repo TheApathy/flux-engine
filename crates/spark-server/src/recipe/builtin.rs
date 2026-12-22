@@ -106,6 +106,23 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         "muse/muse-glimmer-1.5-30b-dflash2-local",
         include_str!("builtin/muse-glimmer-1.5-30b-dflash2-local.yaml"),
     ),
+    // Single-Spark (128 GiB GB10 UMA) lossless tANS-BF16 / tANS-FP8 / hybrid-spine profiles.
+    (
+        "qwen4/qwen4-35b-a3b-tans-bf16-single-spark",
+        include_str!("builtin/qwen4-35b-a3b-tans-bf16-single-spark.yaml"),
+    ),
+    (
+        "muse/muse-glimmer-1.5-30b-tans-bf16-single-spark",
+        include_str!("builtin/muse-glimmer-1.5-30b-tans-bf16-single-spark.yaml"),
+    ),
+    (
+        "qwen3.8/qwen3.8-flash-next-tans-fp8-single-spark",
+        include_str!("builtin/qwen3.8-flash-next-tans-fp8-single-spark.yaml"),
+    ),
+    (
+        "deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark",
+        include_str!("builtin/deepseek-v4.1-qtip-apex-tans-spine-single-spark.yaml"),
+    ),
 ];
 
 /// Every built-in recipe, parsed. A built-in that fails to parse is a build defect and is
@@ -828,5 +845,138 @@ mod tests {
                 .map(String::as_str),
             Some("1")
         );
+    }
+
+    #[test]
+    fn single_spark_lossless_and_hybrid_builtin_recipes_parse_validate_and_stay_portable() {
+        let all = recipes();
+        let expected = [
+            (
+                "qwen4/qwen4-35b-a3b-tans-bf16-single-spark",
+                "Qwen4-35B-A3B-BF16",
+                "qwen4_exp",
+                Some("qwen4-35b-a3b"),
+                48.0,
+                12.0,
+                false,
+                true,
+                false,
+            ),
+            (
+                "muse/muse-glimmer-1.5-30b-tans-bf16-single-spark",
+                "Muse-Glimmer-1.5-30B-BF16",
+                "muse_glimmer",
+                Some("muse-glimmer-1.5-30b"),
+                42.0,
+                10.0,
+                false,
+                true,
+                false,
+            ),
+            (
+                "qwen3.8/qwen3.8-flash-next-tans-fp8-single-spark",
+                "Qwen3.8-Flash-Next-FP8",
+                "qwen4_exp",
+                Some("qwen3.8-flash-next"),
+                104.0,
+                8.0,
+                true,
+                false,
+                true,
+            ),
+            (
+                "deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark",
+                "DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3",
+                "deepseek_v41",
+                None,
+                84.0,
+                16.0,
+                true,
+                false,
+                false,
+            ),
+        ];
+
+        for (
+            id,
+            model,
+            model_type,
+            kernel_target,
+            resident_gb,
+            headroom_gb,
+            run_alone,
+            expects_dflash,
+            expects_tans_fp8,
+        ) in expected
+        {
+            let (_, raw_yaml) = BUILTIN_YAML
+                .iter()
+                .find(|(bid, _)| *bid == id)
+                .unwrap_or_else(|| panic!("missing {id} in BUILTIN_YAML"));
+            assert!(
+                !raw_yaml.contains("/home/") && !raw_yaml.contains("/Users/"),
+                "built-in recipe {id} must not hardcode host user paths"
+            );
+
+            let recipe = all
+                .iter()
+                .find(|r| r.id == id)
+                .unwrap_or_else(|| panic!("missing parsed built-in {id}"));
+            assert_eq!(recipe.version, "2", "{id}");
+            assert_eq!(recipe.model, model, "{id}");
+            assert_eq!(recipe.min_nodes, 1, "{id} must be single-node");
+
+            let args = recipe
+                .serve_args(&Default::default())
+                .unwrap_or_else(|e| panic!("{id} serve_args failed: {e:#}"));
+            assert_eq!(args.kernel_target.as_deref(), kernel_target, "{id}");
+            assert_eq!(args.dflash, expects_dflash, "{id}");
+
+            let profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
+                .unwrap_or_else(|e| panic!("{id} invalid profile: {e:#}"))
+                .unwrap_or_else(|| panic!("{id} missing atlas profile"));
+            assert_eq!(profile.model_type, model_type, "{id}");
+            assert_eq!(profile.resident_gb, resident_gb, "{id}");
+            assert_eq!(profile.headroom_gb, headroom_gb, "{id}");
+            assert_eq!(profile.run_alone, run_alone, "{id}");
+            assert_eq!(
+                profile.env.get("ATLAS_TANS_BF16_DENSE").map(String::as_str),
+                Some("1"),
+                "{id} must enable ATLAS_TANS_BF16_DENSE"
+            );
+            assert_eq!(
+                profile
+                    .env
+                    .get("ATLAS_TANS_FP8_WEIGHTS")
+                    .map(String::as_str),
+                expects_tans_fp8.then_some("1"),
+                "{id} ATLAS_TANS_FP8_WEIGHTS mismatch"
+            );
+
+            if expects_dflash {
+                crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+                    profile.env.get(name).cloned()
+                })
+                .unwrap_or_else(|e| panic!("{id} DFlash env validation failed: {e}"));
+            }
+        }
+
+        // Exact directory lookup resolves the single-Spark DeepSeek QTIP-APEX tANS-spine profile,
+        // while model_type fallback stays pinned to the canonical DeepSeek-V4.1 profile.
+        let by_dir = crate::main_modules::model_profile::profile_for(
+            Some("/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3"),
+            "deepseek_v41",
+        )
+        .expect("valid profiles")
+        .expect("exact QTIP-APEX directory match");
+        assert_eq!(
+            by_dir.recipe_id,
+            "deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark"
+        );
+        let fallback_ds =
+            crate::main_modules::model_profile::profile_for_model_type("deepseek_v41")
+                .expect("valid profiles")
+                .expect("canonical deepseek_v41 fallback preserved");
+        assert_eq!(fallback_ds.recipe_id, "deepseek/deepseek-v4.1-flash-next");
     }
 }

@@ -73,6 +73,21 @@ pub enum TansBf16Error {
     /// Compressed matrix metadata or tile offsets failed structural validation.
     #[error("corrupt tANS-BF16 matrix: {0}")]
     CorruptMatrix(&'static str),
+
+    /// `tANS` decode table violated the Ch. 6.1 Kraft-partition bijectivity invariant.
+    #[error(
+        "corrupt tANS table for symbol {symbol}: witness {witness} != {expected_table_size} ({reason})"
+    )]
+    CorruptTansTable {
+        /// Symbol whose state intervals failed to partition `[0, 2048)`.
+        symbol: u8,
+        /// Failing Kraft width sum or overlapping/uncovered state slot witness.
+        witness: usize,
+        /// Expected table size (`2048`).
+        expected_table_size: usize,
+        /// Explanation of the violated Kraft-partition invariant.
+        reason: &'static str,
+    },
 }
 
 /// Split a `BF16` bit pattern into `(exp, sm)` where `exp` is the 8-bit exponent and
@@ -127,14 +142,114 @@ pub struct TansBf16Matrix {
     pub tile_offsets: Vec<u64>,
 }
 
-fn validate_tans_table(table: &[u32; TANS_TABLE_SIZE]) -> Result<(), TansBf16Error> {
-    for &entry in table {
+/// Validate a `U32 [2048]` `tANS` decode table for state bounds and exact per-symbol `[0, 2048)`
+/// Kraft-partition bijectivity (*Book of Proof* Ch. 6.1 contradiction refuter) in `O(2048)` time.
+///
+/// Every symbol `sym` appearing in `table` must have interval widths summing to `2048` and
+/// half-open transition intervals `[next_base, next_base + 2^nb)` that are pairwise disjoint
+/// and cover `[0, 2048)` completely.
+///
+/// # Errors
+/// Returns [`TansBf16Error::Tans`] if any slot has `nb > 11` or out-of-bounds `next_base`, or
+/// [`TansBf16Error::CorruptTansTable`] with an exact witness `(symbol, witness, 2048)` if any
+/// symbol fails the Kraft sum or disjoint `[0, 2048)` coverage check.
+pub fn validate_tans_table(table: &[u32; TANS_TABLE_SIZE]) -> Result<(), TansBf16Error> {
+    const NONE: u16 = u16::MAX;
+    let mut head = [NONE; 256];
+    let mut next_slot = [NONE; TANS_TABLE_SIZE];
+    let mut kraft_sum = [0usize; 256];
+
+    for (state, &entry) in table.iter().enumerate() {
+        let sym = (entry & 0xFF) as usize;
         let nb = ((entry >> 8) & 0xFF) as usize;
         let next_base = (entry >> 16) as usize;
-        if nb > TANS_LOG2_TABLE || next_base.saturating_add((1usize << nb) - 1) >= TANS_TABLE_SIZE {
+        if nb > TANS_LOG2_TABLE {
             return Err(TansBf16Error::Tans(TansError::CorruptStream(
                 "tANS table entry exceeds state bounds",
             )));
+        }
+        let width = 1usize << nb;
+        if next_base.saturating_add(width - 1) >= TANS_TABLE_SIZE {
+            return Err(TansBf16Error::Tans(TansError::CorruptStream(
+                "tANS table entry exceeds state bounds",
+            )));
+        }
+        kraft_sum[sym] += width;
+        next_slot[state] = head[sym];
+        head[sym] = state as u16;
+    }
+
+    // Exact O(2048) interval-partition check via discrete coverage derivative:
+    // `cov(x) == 1` for all `x in 0..L` iff `diff[0] == +1`, `diff[L] == -1`, and `diff[1..L] == 0`.
+    let mut diff = [0i32; TANS_TABLE_SIZE + 1];
+    for sym in 0..256 {
+        let first = head[sym];
+        if first == NONE {
+            continue;
+        }
+        let sym_u8 = sym as u8;
+        if kraft_sum[sym] != TANS_TABLE_SIZE {
+            return Err(TansBf16Error::CorruptTansTable {
+                symbol: sym_u8,
+                witness: kraft_sum[sym],
+                expected_table_size: TANS_TABLE_SIZE,
+                reason: "Kraft interval width sum mismatch",
+            });
+        }
+
+        let mut cur = first;
+        while cur != NONE {
+            let entry = table[usize::from(cur)];
+            let nb = ((entry >> 8) & 0xFF) as usize;
+            let start = (entry >> 16) as usize;
+            let end = start + (1usize << nb);
+            diff[start] += 1;
+            diff[end] -= 1;
+            cur = next_slot[usize::from(cur)];
+        }
+        diff[0] -= 1;
+        diff[TANS_TABLE_SIZE] += 1;
+
+        if diff[0] != 0 {
+            return Err(TansBf16Error::CorruptTansTable {
+                symbol: sym_u8,
+                witness: 0,
+                expected_table_size: TANS_TABLE_SIZE,
+                reason: "overlapping or uncovered state interval at 0",
+            });
+        }
+        if diff[TANS_TABLE_SIZE] != 0 {
+            return Err(TansBf16Error::CorruptTansTable {
+                symbol: sym_u8,
+                witness: TANS_TABLE_SIZE - 1,
+                expected_table_size: TANS_TABLE_SIZE,
+                reason: "overlapping or uncovered state interval at upper boundary",
+            });
+        }
+
+        let mut cur = first;
+        while cur != NONE {
+            let entry = table[usize::from(cur)];
+            let nb = ((entry >> 8) & 0xFF) as usize;
+            let start = (entry >> 16) as usize;
+            let end = start + (1usize << nb);
+            if diff[start] != 0 {
+                return Err(TansBf16Error::CorruptTansTable {
+                    symbol: sym_u8,
+                    witness: start,
+                    expected_table_size: TANS_TABLE_SIZE,
+                    reason: "overlapping or uncovered state interval",
+                });
+            }
+            if diff[end] != 0 {
+                return Err(TansBf16Error::CorruptTansTable {
+                    symbol: sym_u8,
+                    witness: end,
+                    expected_table_size: TANS_TABLE_SIZE,
+                    reason: "overlapping or uncovered state interval",
+                });
+            }
+            cur = next_slot[usize::from(cur)];
         }
     }
     Ok(())
@@ -640,5 +755,112 @@ mod tests {
             valid.gemv_reference_f32(&[0u16; 128]),
             Err(TansBf16Error::LengthMismatch { .. })
         ));
+    }
+
+    #[test]
+    fn kraft_partition_validator_rejects_all_zero_and_duplicated_range_tables() {
+        // 1) All-zero corrupted table `[0u32; 2048]` satisfies naive per-slot bounds AND Kraft sum
+        //    (2048 * 2^0 == 2048), but overlaps 2048x at state 0 and misses 1..2048.
+        let zero_table = [0u32; TANS_TABLE_SIZE];
+        let err = validate_tans_table(&zero_table).expect_err("all-zero table must be rejected");
+        assert!(matches!(
+            err,
+            TansBf16Error::CorruptTansTable {
+                symbol: 0,
+                witness: 0,
+                expected_table_size: TANS_TABLE_SIZE,
+                ..
+            }
+        ));
+        let msg = err.to_string();
+        assert!(msg.contains("symbol 0") && msg.contains("2048"), "{msg}");
+
+        // End-to-end rejection through `TansBf16Matrix::decompress_bf16_bits`.
+        let bits = make_gaussian_bf16(0x6FAF_7001, 4 * 256, 0.04);
+        let valid = TansBf16Matrix::compress_bf16_bits(&bits, 4, 256).unwrap();
+        let mut zero_mat = valid.clone();
+        zero_mat.tans_table = zero_table;
+        assert!(matches!(
+            zero_mat.decompress_bf16_bits(),
+            Err(TansBf16Error::CorruptTansTable {
+                symbol: 0,
+                witness: 0,
+                expected_table_size: TANS_TABLE_SIZE,
+                ..
+            })
+        ));
+
+        // 2) Duplicated-range table with intact Kraft sum == 2048: copy one slot of a multi-slot
+        //    symbol onto another same-nb slot of that symbol.
+        let mut dup_table = valid.tans_table;
+        let mut target_pair = None;
+        for i in 0..TANS_TABLE_SIZE {
+            let e_i = dup_table[i];
+            let sym_i = (e_i & 0xFF) as u8;
+            let nb_i = (e_i >> 8) & 0xFF;
+            for (j, &e_j) in dup_table.iter().enumerate().skip(i + 1) {
+                if (e_j & 0xFF) as u8 == sym_i && ((e_j >> 8) & 0xFF) == nb_i && e_i != e_j {
+                    target_pair = Some((sym_i, i, j));
+                    break;
+                }
+            }
+            if target_pair.is_some() {
+                break;
+            }
+        }
+        let (dup_sym, slot_a, slot_b) =
+            target_pair.expect("expected symbol with >= 2 same-nb slots");
+        dup_table[slot_b] = dup_table[slot_a];
+        let dup_err = validate_tans_table(&dup_table).expect_err("duplicated range must fail");
+        assert!(matches!(
+            dup_err,
+            TansBf16Error::CorruptTansTable {
+                symbol,
+                expected_table_size: TANS_TABLE_SIZE,
+                ..
+            } if symbol == dup_sym
+        ));
+
+        // 3) Kraft width-sum mismatch: reduce one slot's nb_bits by 1 (`nb >= 1`).
+        let mut sum_table = valid.tans_table;
+        let (bad_slot, bad_sym, old_nb) = sum_table
+            .iter()
+            .enumerate()
+            .find_map(|(idx, &e)| {
+                let nb = ((e >> 8) & 0xFF) as usize;
+                (nb >= 1).then_some((idx, (e & 0xFF) as u8, nb))
+            })
+            .expect("expected slot with nb >= 1");
+        let old_base = sum_table[bad_slot] >> 16;
+        sum_table[bad_slot] = u32::from(bad_sym) | (((old_nb - 1) as u32) << 8) | (old_base << 16);
+        let expected_bad_sum = TANS_TABLE_SIZE - (1usize << (old_nb - 1));
+        let sum_err = validate_tans_table(&sum_table).expect_err("Kraft sum mismatch must fail");
+        assert!(matches!(
+            sum_err,
+            TansBf16Error::CorruptTansTable {
+                symbol,
+                witness,
+                expected_table_size: TANS_TABLE_SIZE,
+                ..
+            } if symbol == bad_sym && witness == expected_bad_sum
+        ));
+
+        // 4) Valid TansCodebook tables across degenerate, skewed, non-power-of-2, and uniform histograms pass.
+        let mut single = [0u64; 256];
+        single[42] = 100;
+        let cb_single = TansCodebook::from_frequencies(&single).unwrap();
+        validate_tans_table(cb_single.decode_table()).unwrap();
+
+        let mut two_skewed = [0u64; 256];
+        two_skewed[7] = 3;
+        two_skewed[200] = 2045;
+        let cb_two = TansCodebook::from_frequencies(&two_skewed).unwrap();
+        validate_tans_table(cb_two.decode_table()).unwrap();
+
+        let uniform = [1u64; 256];
+        let cb_uniform = TansCodebook::from_frequencies(&uniform).unwrap();
+        validate_tans_table(cb_uniform.decode_table()).unwrap();
+
+        validate_tans_table(&valid.tans_table).unwrap();
     }
 }

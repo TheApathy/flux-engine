@@ -23,6 +23,10 @@ use super::policy::{PROJ_27B_CUBLASLT_NVFP4_SM_THRESHOLD, gpu_sm_count};
 use super::sm120_coalesced::warm_coalesced_nvfp4_sm120_kernels;
 use crate::layer::ForwardContext;
 use crate::layers::ops;
+pub use crate::weight_map::tans_lossless::DenseFfnWeightsTansBf16;
+use crate::weight_map::tans_lossless::{
+    TANS_BF16_GEMV_BF16_KERNEL, TANS_BF16_KERNEL_MODULE, TansBf16GpuWeight,
+};
 use crate::weight_map::{DenseWeight, QuantizedWeight};
 
 pub struct DenseFfnWeights {
@@ -109,6 +113,14 @@ pub struct DenseFfnLayer {
     pub(super) bf16_weights: Option<DenseFfnWeightsBf16>,
     pub(super) dense_gemv_bf16_k: KernelHandle,
     pub(super) dense_gemm_bf16_k: KernelHandle,
+    /// Lossless `tANS-BF16` compressed dense MLP weights — when `Some` and
+    /// `tans_bf16_gemv_k.0 != 0`, M=1..3 decode dispatches to `tans_bf16_gemv_bf16`
+    /// while `bf16_weights` (if retained) continues serving prefill / fallback.
+    /// Default `None` (zero overhead when off).
+    pub(super) tans_bf16_weights: Option<DenseFfnWeightsTansBf16>,
+    /// Optional `tans_bf16_gemv::tans_bf16_gemv_bf16` handle loaded via `try_kernel`.
+    /// Handle 0 disables `tANS-BF16` dispatch cleanly on older PTX builds.
+    pub(super) tans_bf16_gemv_k: KernelHandle,
     /// Transposed (`nvfp4_t` layout) FFN projections — populated when
     /// `ATLAS_FFN_M16_TRANSPOSED` is active (default ON unless `=0`) and the
     /// loader successfully built the transposed copies via
@@ -443,6 +455,8 @@ impl DenseFfnLayer {
         //   `dense_gemv_bf16 = "gemv"`, `dense_gemm_bf16 = "gemm"`.
         let dense_gemv_bf16_k = crate::layers::try_kernel(gpu, "gemv", "dense_gemv_bf16");
         let dense_gemm_bf16_k = crate::layers::try_kernel(gpu, "gemm", "dense_gemm_bf16");
+        let tans_bf16_gemv_k =
+            crate::layers::try_kernel(gpu, TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_KERNEL);
         let e2m1_checkpoint_scales = load_e2m1_checkpoint_scales(&weights, gpu)?;
         #[cfg(feature = "cuda")]
         let cublaslt_checkpoint_scales =
@@ -576,6 +590,8 @@ impl DenseFfnLayer {
             bf16_weights: None,
             dense_gemv_bf16_k,
             dense_gemm_bf16_k,
+            tans_bf16_weights: None,
+            tans_bf16_gemv_k,
             gate_proj_t: None,
             up_proj_t: None,
             down_proj_t: None,
@@ -927,6 +943,71 @@ impl DenseFfnLayer {
         });
     }
 
+    /// Install lossless `tANS-BF16` compressed dense MLP weights for M=1..3 decode dispatch.
+    pub fn set_tans_bf16_weights(&mut self, weights: DenseFfnWeightsTansBf16) {
+        self.tans_bf16_weights = Some(weights);
+    }
+
+    /// True when `tANS-BF16` weights are installed and the fused `tans_bf16_gemv_bf16` kernel is loaded.
+    #[must_use]
+    pub fn has_tans_bf16(&self) -> bool {
+        self.tans_bf16_weights.is_some() && self.tans_bf16_gemv_k.0 != 0
+    }
+
+    /// Compress installed device BF16 weights (`gate_proj`, `up_proj`, `down_proj`) into lossless
+    /// `tANS-BF16` weights and enable fused `tans_bf16_gemv_bf16` decode dispatch.
+    ///
+    /// Keeps `bf16_weights` intact so prefill and fallback paths remain fail-closed. If the
+    /// `tans_bf16_gemv_bf16` kernel symbol is unavailable (`tans_bf16_gemv_k.0 == 0`), this is a
+    /// safe no-op returning `Ok(0)`. Rolls back any partial GPU allocations on failure.
+    ///
+    /// # Errors
+    /// Fails closed if `bf16_weights` is `None`, dimensions are invalid, D2H download or
+    /// compression fails, or GPU upload fails.
+    pub fn compress_bf16_weights_to_tans(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        h: usize,
+        inter: usize,
+    ) -> Result<usize> {
+        if self.tans_bf16_gemv_k.0 == 0 {
+            return Ok(0);
+        }
+        let bf16w = self.bf16_weights.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DenseFfnLayer has no BF16 weights to compress to tANS-BF16")
+        })?;
+
+        let gate_proj = TansBf16GpuWeight::from_bf16_device(gpu, bf16w.gate_proj.weight, inter, h)?;
+        let up_proj = match TansBf16GpuWeight::from_bf16_device(gpu, bf16w.up_proj.weight, inter, h)
+        {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = gate_proj.free(gpu);
+                return Err(err);
+            }
+        };
+        let down_proj =
+            match TansBf16GpuWeight::from_bf16_device(gpu, bf16w.down_proj.weight, h, inter) {
+                Ok(w) => w,
+                Err(err) => {
+                    let _ = up_proj.free(gpu);
+                    let _ = gate_proj.free(gpu);
+                    return Err(err);
+                }
+            };
+
+        let weights = DenseFfnWeightsTansBf16 {
+            gate_proj,
+            up_proj,
+            down_proj,
+        };
+        let saved = weights.total_saved_bytes();
+        if let Some(prev) = self.tans_bf16_weights.replace(weights) {
+            let _ = prev.free(gpu);
+        }
+        Ok(saved)
+    }
+
     /// Attach a decode-only Hadamard-64 QTIP dense FFN sidecar to this layer.
     pub fn set_qtip_sidecar(&mut self, sidecar: super::qtip_sidecar::DenseFfnQtipSidecar) {
         self.qtip_sidecar = Some(sidecar);
@@ -1227,7 +1308,10 @@ impl DenseFfnLayer {
         // Capability + BF16-weight guard: the sparse kernels operate on the
         // NVFP4 `QuantizedWeight` layout only. Fall back to the exact dense
         // forward when sparse kernels are missing or BF16 weights are active.
-        if !self.has_sparse_draft() || self.bf16_weights.is_some() {
+        if !self.has_sparse_draft()
+            || self.bf16_weights.is_some()
+            || self.tans_bf16_weights.is_some()
+        {
             return self.forward(input, ctx, stream);
         }
 

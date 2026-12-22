@@ -68,6 +68,13 @@ impl ModelProfile {
 
 /// Parse the `atlas:` block of one recipe YAML. `None` when the recipe has none.
 pub(crate) fn parse_profile(recipe_id: &str, text: &str) -> Result<Option<ModelProfile>> {
+    Ok(parse_profile_with_fallback(recipe_id, text)?.map(|(profile, _)| profile))
+}
+
+fn parse_profile_with_fallback(
+    recipe_id: &str,
+    text: &str,
+) -> Result<Option<(ModelProfile, bool)>> {
     let doc = yaml::parse(text).with_context(|| format!("reading recipe {recipe_id}"))?;
     let Some(block) = doc
         .as_map()
@@ -85,6 +92,15 @@ pub(crate) fn parse_profile(recipe_id: &str, text: &str) -> Result<Option<ModelP
             None => Ok(0.0),
         }
     };
+    let fallback_for_model_type = match s("fallback_for_model_type").as_deref() {
+        None | Some("true") => true,
+        Some("false") => false,
+        Some(other) => {
+            anyhow::bail!(
+                "{recipe_id}: atlas.fallback_for_model_type must be \"true\" or \"false\", got {other:?}"
+            );
+        }
+    };
     let mut env = BTreeMap::new();
     if let Some(map) = block.get("env").and_then(Yaml::as_map) {
         for (k, v) in map {
@@ -95,17 +111,20 @@ pub(crate) fn parse_profile(recipe_id: &str, text: &str) -> Result<Option<ModelP
         }
     }
     let contract = contract::ProfileContract::parse(recipe_id, block, &env)?;
-    Ok(Some(ModelProfile {
-        recipe_id: recipe_id.to_string(),
-        model_type: s("model_type")
-            .with_context(|| format!("{recipe_id}: atlas.model_type is required"))?,
-        resident_gb: num("resident_gb")?,
-        dspark_extra_gb: num("dspark_extra_gb")?,
-        headroom_gb: num("headroom_gb")?,
-        run_alone: s("run_alone").as_deref() == Some("true"),
-        env,
-        contract,
-    }))
+    Ok(Some((
+        ModelProfile {
+            recipe_id: recipe_id.to_string(),
+            model_type: s("model_type")
+                .with_context(|| format!("{recipe_id}: atlas.model_type is required"))?,
+            resident_gb: num("resident_gb")?,
+            dspark_extra_gb: num("dspark_extra_gb")?,
+            headroom_gb: num("headroom_gb")?,
+            run_alone: s("run_alone").as_deref() == Some("true"),
+            env,
+            contract,
+        },
+        fallback_for_model_type,
+    )))
 }
 
 /// The built-in profile for the model being launched.
@@ -113,7 +132,8 @@ pub(crate) fn parse_profile(recipe_id: &str, text: &str) -> Result<Option<ModelP
 /// Matched by the checkpoint's directory name first (a built-in recipe's `model:`): several
 /// served checkpoints share a `model_type` (for example, multiple Qwen3.5/Qwen3.8 dense 27B
 /// variants all report `qwen3_5`) but need different kernel targets and environments. Falls
-/// back to the `model_type` match only when exactly one built-in declares that type.
+/// back to the `model_type` match only when exactly one built-in declares that type with
+/// `fallback_for_model_type: true` (the default).
 pub(crate) fn profile_for(model: Option<&str>, model_type: &str) -> Result<Option<ModelProfile>> {
     let dir_name = model
         .map(|m| m.trim_end_matches('/'))
@@ -124,20 +144,20 @@ pub(crate) fn profile_for(model: Option<&str>, model_type: &str) -> Result<Optio
         let recipe_model = crate::recipe::Recipe::parse(*id, text)
             .with_context(|| format!("built-in recipe {id} does not parse"))?
             .model;
-        if let Some(profile) = parse_profile(id, text)? {
-            with_model.push((recipe_model, profile));
+        if let Some((profile, allow_fallback)) = parse_profile_with_fallback(id, text)? {
+            with_model.push((recipe_model, profile, allow_fallback));
         }
     }
     if let Some(name) = dir_name
-        && let Some((_, p)) = with_model.iter().find(|(m, _)| m == name)
+        && let Some((_, p, _)) = with_model.iter().find(|(m, _, _)| m == name)
     {
         return Ok(Some(p.clone()));
     }
     let mut by_type = with_model
         .into_iter()
-        .filter(|(_, p)| p.model_type == model_type);
+        .filter(|(_, p, allow_fallback)| *allow_fallback && p.model_type == model_type);
     match (by_type.next(), by_type.next()) {
-        (Some((_, p)), None) => Ok(Some(p)),
+        (Some((_, p, _)), None) => Ok(Some(p)),
         _ => Ok(None),
     }
 }

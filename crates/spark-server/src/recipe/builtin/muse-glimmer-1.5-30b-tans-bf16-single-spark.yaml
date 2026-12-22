@@ -1,0 +1,73 @@
+# Built-in recipe: Muse-Glimmer-1.5-30B lossless tANS-BF16 single-Spark (128 GiB GB10 UMA) profile.
+# Compresses unquantized BF16 weights losslessly (~11.0 bpw admission bound, 0 differing bits)
+# with DFlash-2 speculative drafting and BF16 KV cache.
+recipe_version: "2"
+model: Muse-Glimmer-1.5-30B-BF16
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: general
+  model_params: 30B
+  quantization: tans-bf16
+  kv_dtype: bf16
+  description: |
+    Meta Muse-Glimmer-1.5-30B lossless tANS-BF16 on 1x DGX Spark (128 GiB GB10 UMA, sm_121a).
+    Compresses full unquantized BF16 weights via bit-exact warp-parallel tANS-BF16 (~42 GB
+    resident including runtime and DFlash-2 assistant, 10 GB headroom, 0 differing bits) with
+    BF16 KV cache, flat DFlash-2 verification (gamma=15), and ATLAS_THINK_SPEC=1.
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  kernel_target: muse-glimmer-1.5-30b
+  gpu_memory_utilization: 0.90
+  kv_cache_dtype: bf16
+  kv_high_precision_layers: 0
+  block_size: 16
+  max_model_len: 32768
+  max_prefill_tokens: 8192
+  max_batch_size: 16
+  max_num_seqs: 16
+  oom_guard_mb: 6144
+  request_timeout: 1800
+  swap_space_gb: 0
+  dflash: true
+  draft_model: /models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  dflash_gamma: 15
+  dflash_window_size: 2048
+  dflash_quantization: nvfp4
+  dflash_draft_sample_method: greedy
+  dflash_method: flat
+  mtp_vocab: 202048
+atlas:
+  model_type: muse_glimmer
+  fallback_for_model_type: false
+  resident_gb: 42
+  headroom_gb: 10
+  run_alone: false
+  env:
+    FLUX_MEM_FLOOR_MIB: "6144"
+    ATLAS_MEM_FLOOR_MIB: "6144"
+    ATLAS_TANS_BF16_DENSE: "1"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_DFLASH_METHOD: "flat"
+    ATLAS_DFLASH_ASYNC: "0"
+    ATLAS_DFLASH_CTX_WINDOW: "2048"
+    ATLAS_DFLASH_DRAFT_CAP: "15"
+    ATLAS_DFLASH_BATCHED_DRAFT_CAP: "7"
+    ATLAS_DFLASH_QUANT: "nvfp4"
+    ATLAS_DFLASH_QUANTIZATION: "nvfp4"
+    ATLAS_DFLASH_LM_HEAD_NVFP4: "1"
+    ATLAS_DFLASH_LM_HEAD_FP8: "0"
+    ATLAS_DFLASH_NOISE_ONLY: "1"
+    ATLAS_DFLASH_NOISE_GRAPH: "1"
+    ATLAS_DFLASH_EARLY_STAGE1: "1"
+    ATLAS_DFLASH_STAGE1_GRAPH: "1"
+    ATLAS_CUBLAS_GEMM: "1"
+    ATLAS_THINK_SPEC: "1"
+    ATLAS_ATTN_PROJ_TC: "1"
+    ATLAS_SM120_COALESCED_M16: "1"
+    ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M: "17"
+    ATLAS_CUDA_PDL: "1"
+    ATLAS_CUDA_WFET_SYNC: "1"

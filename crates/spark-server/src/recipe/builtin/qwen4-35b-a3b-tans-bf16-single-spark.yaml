@@ -1,0 +1,85 @@
+# Built-in recipe: Qwen4-35B-A3B lossless tANS-BF16 single-Spark (128 GiB GB10 UMA) profile.
+# Compresses unquantized BF16 weights losslessly (~10.95 bpw empirical / 11.00 bpw admission bound,
+# 0 differing bits) with DSpark16 speculative drafting and GDSF prefix caching.
+recipe_version: "2"
+model: Qwen4-35B-A3B-BF16
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 35B
+  quantization: tans-bf16
+  kv_dtype: bf16
+  description: |
+    Qwen4-35B-A3B lossless tANS-BF16 on 1x DGX Spark (128 GiB GB10 UMA, sm_121a).
+    Compresses unquantized BF16 weights via bit-exact warp-parallel tANS-BF16 (~11.0 bpw
+    admission bound, 31.25% RAM reduction vs raw BF16, 0 differing bits) so the full 35B
+    model (~48 GB resident including runtime/drafter) fits alongside BF16 KV cache and
+    Q4-DSpark-16 speculative drafting (gamma=15, flat verify) with qwen3_coder tool parsing.
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  kernel_target: qwen4-35b-a3b
+  gpu_memory_utilization: 0.88
+  kv_cache_dtype: bf16
+  block_size: 16
+  max_model_len: 131072
+  kv_pool_tokens: 262144
+  max_prefill_tokens: 16384
+  decode_gap_target_ms: 1400
+  max_batch_size: 8
+  max_num_seqs: 8
+  oom_guard_mb: 6144
+  request_timeout: 1800
+  swap_space_gb: 0
+  disable_simhash_watchdog: true
+  enable_prefix_caching: true
+  experimental_dflash_prefix_caching: true
+  ssm_cache_slots: 16
+  ssm_checkpoint_interval: 0
+  tool_call_parser: qwen3_coder
+  qwen4_qsa: true
+  dflash: true
+  draft_model: /models/Qwen4-35B-A3B-DSpark16
+  dflash_gamma: 15
+  dflash_quantization: nvfp4
+  dflash_draft_sample_method: greedy
+  dflash_method: flat
+  mtp_vocab: 0
+atlas:
+  model_type: qwen4_exp
+  fallback_for_model_type: false
+  resident_gb: 48
+  headroom_gb: 12
+  run_alone: false
+  env:
+    FLUX_MEM_FLOOR_MIB: "6144"
+    ATLAS_MEM_FLOOR_MIB: "6144"
+    ATLAS_TANS_BF16_DENSE: "1"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_MARCONI_EXACT: "1"
+    ATLAS_MARCONI_EXACT_ONLY: "1"
+    ATLAS_PREFIX_CACHE_POLICY: "gdsf"
+    ATLAS_QWEN4_DENSE_NATIVE: "1"
+    ATLAS_QWEN4_TARGET_LMHEAD_MODE: "bf16"
+    ATLAS_QWEN4_LMHEAD_1BIT_REFINE: "1"
+    ATLAS_QWEN4_GDN_H_FP16: "1"
+    ATLAS_QWEN4_RELEASE_UNUSED: "1"
+    ATLAS_QWEN4_RELEASE_SPEC_UNUSED: "1"
+    ATLAS_DFLASH_METHOD: "flat"
+    ATLAS_DFLASH_ASYNC: "0"
+    ATLAS_DFLASH_QUANTIZATION: "nvfp4"
+    ATLAS_DFLASH_DRAFT_CAP: "15"
+    ATLAS_DFLASH2_HOT_VOCAB: "32768"
+    ATLAS_DFLASH2_HOT_VOCAB_FP8: "1"
+    ATLAS_DFLASH_FFN_KGAMMA: "1"
+    ATLAS_DFLASH_ATTN_KGAMMA: "1"
+    ATLAS_DFLASH_EARLY_STAGE1: "1"
+    ATLAS_DFLASH_NOISE_GRAPH: "1"
+    ATLAS_DFLASH_NOISE_ONLY: "1"
+    ATLAS_DFLASH_STAGE1_GRAPH: "1"
+    ATLAS_CUDA_PDL: "1"
+    ATLAS_CUDA_WFET_SYNC: "1"
+    ATLAS_PREFILL_LEAN_FINALIZE: "1"

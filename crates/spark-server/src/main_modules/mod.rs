@@ -28,6 +28,7 @@ pub(crate) mod serve_load;
 pub(crate) mod serve_phases;
 mod serve_router;
 mod serve_shutdown;
+pub mod spark_single_planner;
 pub(crate) mod swap_env;
 pub(crate) mod switch_cmd;
 pub(crate) mod verify_weights;

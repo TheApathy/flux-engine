@@ -646,6 +646,16 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "tans_bf16_gemv_fp32out",
         ),
     ),
+    # Lossless unquantized GPU tANS-FP8 ("DFloat6-tANS") dequant + fused GEMV kernels:
+    KernelContract(
+        rel_path="kernels/gb10/common/tans_fp8_gemv.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "tans_fp8_dequant_fp8",
+            "tans_fp8_gemv_bf16",
+            "tans_fp8_gemv_fp32out",
+        ),
+    ),
 )
 
 PLAIN_FP8_MMA_RE = re.compile(

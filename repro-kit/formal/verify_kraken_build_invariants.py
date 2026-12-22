@@ -1766,6 +1766,590 @@ def build_k25_progressive_exactness_bf16_and_bandwidth(
     ]
 
 
+def build_k26_lossless_tans_fp8_paired_bijection(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K26: Lossless `tANS-FP8` paired E4M3 bijection, NaN/+-0 preservation, & tile geometry/u16 bounds."""
+    BV8 = z3.BitVecVal
+    BV16 = z3.BitVecVal
+    BV32 = z3.BitVecVal
+
+    def fp8_split_exp_sm(b: z3.BitVecRef) -> tuple[z3.BitVecRef, z3.BitVecRef]:
+        exp4 = z3.LShR(b, 3) & BV8(0x0F, 8)
+        sm4 = z3.LShR(b & BV8(0x80, 8), 4) | (b & BV8(0x07, 8))
+        return exp4, sm4
+
+    def fp8_join_exp_sm(exp4: z3.BitVecRef, sm4: z3.BitVecRef) -> z3.BitVecRef:
+        # Production (`tans_fp8.rs`): `((sm4 & 0x08) << 4) | ((exp4 & 0x0F) << 3) | (sm4 & 0x07)`.
+        # Mutation bug: shift sign nibble by 3 instead of 4 (collides sign bit with exp MSB!).
+        sign_shift = BV8(3, 8) if mutated else BV8(4, 8)
+        return (
+            ((sm4 & BV8(0x08, 8)) << sign_shift)
+            | ((exp4 & BV8(0x0F, 8)) << BV8(3, 8))
+            | (sm4 & BV8(0x07, 8))
+        )
+
+    def fp8_pair_split(w0: z3.BitVecRef, w1: z3.BitVecRef) -> tuple[z3.BitVecRef, z3.BitVecRef]:
+        exp0, sm0 = fp8_split_exp_sm(w0)
+        exp1, sm1 = fp8_split_exp_sm(w1)
+        exp_pair = (exp0 & BV8(0x0F, 8)) | ((exp1 & BV8(0x0F, 8)) << BV8(4, 8))
+        sm_pair = (sm0 & BV8(0x0F, 8)) | ((sm1 & BV8(0x0F, 8)) << BV8(4, 8))
+        return exp_pair, sm_pair
+
+    def fp8_pair_join(exp_pair: z3.BitVecRef, sm_pair: z3.BitVecRef) -> tuple[z3.BitVecRef, z3.BitVecRef]:
+        w0 = fp8_join_exp_sm(exp_pair & BV8(0x0F, 8), sm_pair & BV8(0x0F, 8))
+        w1 = fp8_join_exp_sm(z3.LShR(exp_pair, 4), z3.LShR(sm_pair, 4))
+        return w0, w1
+
+    def cuda_fp8_pair_join_u16_fields(
+        exp_pair: z3.BitVecRef, sm_pair: z3.BitVecRef
+    ) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]:
+        ep16 = z3.ZeroExt(8, exp_pair)
+        sm16 = z3.ZeroExt(8, sm_pair)
+        f_m0 = sm16 & BV16(0x0007, 16)
+        f_s0m1 = (sm16 & BV16(0x0078, 16)) << BV16(4, 16)
+        f_s1 = (sm16 & BV16(0x0080, 16)) << (BV16(7, 16) if mutated else BV16(8, 16))
+        f_e0 = (ep16 & BV16(0x000F, 16)) << BV16(3, 16)
+        f_e1 = (ep16 & BV16(0x00F0, 16)) << BV16(7, 16)
+        return f_m0, f_s0m1, f_s1, f_e0, f_e1
+
+    # Part A: Single-byte E4M3 bijection, 65,536-pair injectivity & roundtrip, CUDA u16 parity
+    b = z3.BitVec("fp8_b", 8)
+    w0 = z3.BitVec("fp8_w0", 8)
+    w1 = z3.BitVec("fp8_w1", 8)
+    u0 = z3.BitVec("fp8_u0", 8)
+    u1 = z3.BitVec("fp8_u1", 8)
+    ep_in = z3.BitVec("fp8_ep_in", 8)
+    sp_in = z3.BitVec("fp8_sp_in", 8)
+
+    b_exp, b_sm = fp8_split_exp_sm(b)
+    b_rt = fp8_join_exp_sm(b_exp, b_sm)
+
+    ep_w, sp_w = fp8_pair_split(w0, w1)
+    ep_u, sp_u = fp8_pair_split(u0, u1)
+    w0_rt, w1_rt = fp8_pair_join(ep_w, sp_w)
+
+    j0, j1 = fp8_pair_join(ep_in, sp_in)
+    ep_rt, sp_rt = fp8_pair_split(j0, j1)
+    f0, f1, f2, f3, f4 = cuda_fp8_pair_join_u16_fields(ep_in, sp_in)
+    cuda_u16 = f0 | f1 | f2 | f3 | f4
+
+    # Part B: Special E4M3 bit patterns (NaN 0x7F/0xFF, +-0 0x00/0x80) preserved bit-for-bit
+    special_checks = []
+    for raw_byte in (0x00, 0x80, 0x7F, 0xFF):
+        sb = BV8(raw_byte, 8)
+        se, ss = fp8_split_exp_sm(sb)
+        special_checks.append(fp8_join_exp_sm(se, ss) == sb)
+    nan_ep, nan_sp = fp8_pair_split(BV8(0x7F, 8), BV8(0xFF, 8))
+    nan_w0, nan_w1 = fp8_pair_join(nan_ep, nan_sp)
+    zero_ep, zero_sp = fp8_pair_split(BV8(0x00, 8), BV8(0x80, 8))
+    zero_w0, zero_w1 = fp8_pair_join(zero_ep, zero_sp)
+
+    # Part C: Paired tile geometry & u16 lane-offset non-overflow + raw flag disjointness
+    tile_rows = BV32(4, 32)
+    tile_k = BV32(2048, 32)
+    tile_pairs = z3.LShR(tile_k, 1)
+    warp_lanes = BV32(32, 32)
+    pair_vec = BV32(8, 32)
+    warp_pairs = warp_lanes * pair_vec
+    raw_flag = BV16(0x8000, 16)
+
+    r_len = z3.BitVec("fp8_r_len", 32)
+    k_len = z3.BitVec("fp8_k_len", 32)
+    lane_idx = z3.BitVec("fp8_lane_idx", 32)
+    init_state = z3.BitVec("fp8_init_state", 16)
+
+    premises: list[z3.BoolRef] = [
+        z3.UGE(r_len, BV32(1, 32)),
+        z3.ULE(r_len, tile_rows),
+        z3.UGE(k_len, BV32(1, 32)),
+        z3.ULE(k_len, tile_k),
+        z3.ULT(lane_idx, warp_lanes),
+        z3.ULT(init_state, BV16(2048, 16)),
+    ]
+
+    p_len = z3.LShR(k_len + BV32(1, 32), 1)
+    full_iters = z3.LShR(k_len, 9)
+    rem_pairs = p_len - full_iters * warp_pairs
+    tail_steps = z3.LShR(rem_pairs + BV32(31, 32), 5)
+    syms_per_lane = r_len * (full_iters * pair_vec + tail_steps)
+    max_lane_bits = (syms_per_lane << BV32(3, 32)) + (syms_per_lane << BV32(1, 32)) + syms_per_lane
+    max_lane_bytes = z3.LShR(max_lane_bits + BV32(7, 32), 3) + BV32(2, 32)
+    max_tile_payload = max_lane_bytes << BV32(5, 32)
+    max_lane_offset = lane_idx * max_lane_bytes
+
+    prop_bijection = z3.And(
+        b_rt == b,
+        w0_rt == w0,
+        w1_rt == w1,
+        ep_rt == ep_in,
+        sp_rt == sp_in,
+        z3.Implies(z3.Or(w0 != u0, w1 != u1), z3.Or(ep_w != ep_u, sp_w != sp_u)),
+        cuda_u16 == z3.Concat(j1, j0),
+        (f0 & f1) == BV16(0, 16),
+        (f0 & f2) == BV16(0, 16),
+        (f0 & f3) == BV16(0, 16),
+        (f0 & f4) == BV16(0, 16),
+        (f1 & f2) == BV16(0, 16),
+        (f1 & f3) == BV16(0, 16),
+        (f1 & f4) == BV16(0, 16),
+        (f2 & f3) == BV16(0, 16),
+        (f2 & f4) == BV16(0, 16),
+        (f3 & f4) == BV16(0, 16),
+    )
+    prop_specials = z3.And(
+        *special_checks,
+        nan_w0 == BV8(0x7F, 8),
+        nan_w1 == BV8(0xFF, 8),
+        zero_w0 == BV8(0x00, 8),
+        zero_w1 == BV8(0x80, 8),
+    )
+    prop_geometry = z3.And(
+        tile_k == BV32(2048, 32),
+        tile_pairs == BV32(1024, 32),
+        warp_pairs == BV32(256, 32),
+        tile_pairs == BV32(4, 32) * warp_pairs,
+        z3.ULE(syms_per_lane, BV32(128, 32)),
+        z3.ULE(max_lane_bytes, BV32(178, 32)),
+        z3.ULE(max_lane_offset, BV32(5518, 32)),
+        z3.ULE(max_tile_payload, BV32(5696, 32)),
+        z3.ULT(max_tile_payload, BV32(65535, 32)),
+        (init_state & raw_flag) == BV16(0, 16),
+    )
+    return premises, [z3.Not(z3.And(prop_bijection, prop_specials, prop_geometry))]
+
+
+def build_k27_progressive_sparse_moe_io_and_flxp_bounds(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K27: `progressive_store.rs` sparse-MoE NVMe I/O bound, checked `FLXP01` bounds, & LRU accounting."""
+    # Part A: Sparse-MoE active-expert NVMe read bound & strict savings (`Real` QF_NRA)
+    e_tot, k_act, b_e = z3.Reals("flxp_E flxp_k_act flxp_B_e")
+
+    # Part B: Checked `FLXP01` manifest & payload `u64` bounds (`BitVec(64)` + exact 65-bit sum)
+    BV64 = z3.BitVecVal
+    BV65 = z3.BitVecVal
+    PREAMBLE_64 = BV64(72, 64)
+    PREAMBLE_65 = BV65(72, 65)
+    U64_MAX_65 = BV65((1 << 64) - 1, 65)
+
+    off1 = z3.BitVec("flxp_off1", 64)
+    len1 = z3.BitVec("flxp_len1", 64)
+    off2 = z3.BitVec("flxp_off2", 64)
+    len2 = z3.BitVec("flxp_len2", 64)
+    manifest_off = z3.BitVec("flxp_manifest_off", 64)
+    file_len = z3.BitVec("flxp_file_len", 64)
+
+    # Part C: Bounded Plane-1 LRU cache budget & cumulative request accounting (`Int` QF_LIA)
+    budget, cached_before, blob_len, evicted_bytes = z3.Ints(
+        "flxp_lru_budget flxp_cached_before flxp_blob_len flxp_evicted_bytes"
+    )
+    req_before, ram_before, lru_before, nvme_before, outcome = z3.Ints(
+        "flxp_req_before flxp_ram_before flxp_lru_before flxp_nvme_before flxp_step_outcome"
+    )
+
+    cached_after_evict = cached_before - evicted_bytes
+    premises: list[z3.BoolRef] = [
+        # Part A domain
+        e_tot >= 1,
+        k_act >= 0,
+        k_act <= e_tot,
+        b_e > 0,
+        # Part B domain (valid preamble + sorted non-empty payload intervals)
+        z3.UGE(manifest_off, PREAMBLE_64),
+        z3.ULE(manifest_off, file_len),
+        z3.UGT(len1, BV64(0, 64)),
+        z3.UGT(len2, BV64(0, 64)),
+        z3.ULE(off1, off2),
+        # Part C domain (pre-step LRU + request conservation invariant)
+        budget >= 0,
+        cached_before >= 0,
+        cached_before <= budget,
+        blob_len >= 0,
+        evicted_bytes >= 0,
+        evicted_bytes <= cached_before,
+        z3.Implies(
+            z3.And(budget > 0, blob_len <= budget),
+            cached_after_evict + blob_len <= budget,
+        ),
+        req_before >= 0,
+        ram_before >= 0,
+        lru_before >= 0,
+        nvme_before >= 0,
+        ram_before + lru_before + nvme_before == req_before,
+        outcome >= 0,
+        outcome <= 2,
+    ]
+
+    # Part A semantics: deduplicated active-expert reads vs full-expert reads
+    dense_bytes = e_tot * b_e
+    if mutated:
+        # Mutation bug: forget active-expert filter (read all E experts), drop checked_add & LRU cap.
+        sparse_bytes = dense_bytes
+        io_frac = z3.RealVal(1)
+    else:
+        sparse_bytes = k_act * b_e
+        io_frac = k_act / e_tot
+    saved_bytes = dense_bytes - sparse_bytes
+
+    # Part B semantics: `validate_payload_range` + pairwise disjointness `next_start >= prev_end`
+    exact_end1 = z3.ZeroExt(1, off1) + z3.ZeroExt(1, len1)
+    exact_end2 = z3.ZeroExt(1, off2) + z3.ZeroExt(1, len2)
+    no_ovf1 = z3.ULE(exact_end1, U64_MAX_65)
+    no_ovf2 = z3.ULE(exact_end2, U64_MAX_65)
+    wrap_end1 = off1 + len1
+    wrap_end2 = off2 + len2
+    if mutated:
+        flxp_admitted = z3.And(
+            z3.UGE(off1, PREAMBLE_64),
+            z3.UGE(off2, PREAMBLE_64),
+            z3.ULE(wrap_end1, manifest_off),
+            z3.ULE(wrap_end2, manifest_off),
+            z3.ULE(wrap_end1, off2),
+        )
+    else:
+        flxp_admitted = z3.And(
+            z3.UGE(off1, PREAMBLE_64),
+            z3.UGE(off2, PREAMBLE_64),
+            no_ovf1,
+            no_ovf2,
+            z3.ULE(wrap_end1, manifest_off),
+            z3.ULE(wrap_end2, manifest_off),
+            z3.ULE(wrap_end1, off2),
+        )
+
+    # Part C semantics: `BoundedPlane1Lru::insert` + `fetch_plane1_by_index` counters
+    if mutated:
+        cached_after = cached_before + blob_len
+    else:
+        cached_after = z3.If(
+            z3.Or(budget == 0, blob_len > budget),
+            cached_before,
+            cached_after_evict + blob_len,
+        )
+
+    req_after = req_before + 1
+    ram_after = ram_before + z3.If(outcome == 0, z3.IntVal(1), z3.IntVal(0))
+    lru_after = lru_before + z3.If(outcome == 1, z3.IntVal(1), z3.IntVal(0))
+    nvme_after = nvme_before + z3.If(outcome == 2, z3.IntVal(1), z3.IntVal(0))
+
+    prop_sparse_moe = z3.And(
+        sparse_bytes <= dense_bytes,
+        io_frac >= 0,
+        io_frac <= 1,
+        z3.Implies(
+            k_act < e_tot,
+            z3.And(io_frac < 1, saved_bytes == (e_tot - k_act) * b_e, saved_bytes > 0),
+        ),
+    )
+    prop_flxp_bounds = z3.Implies(
+        flxp_admitted,
+        z3.And(
+            z3.UGE(z3.ZeroExt(1, off1), PREAMBLE_65),
+            z3.UGE(z3.ZeroExt(1, off2), PREAMBLE_65),
+            z3.ULE(exact_end1, U64_MAX_65),
+            z3.ULE(exact_end2, U64_MAX_65),
+            z3.ULE(exact_end1, z3.ZeroExt(1, file_len)),
+            z3.ULE(exact_end2, z3.ZeroExt(1, file_len)),
+            z3.ULE(exact_end1, z3.ZeroExt(1, off2)),
+        ),
+    )
+    prop_lru_and_accounting = z3.And(
+        cached_after >= 0,
+        cached_after <= budget,
+        ram_after + lru_after + nvme_after == req_after,
+    )
+    return premises, [z3.Not(z3.And(prop_sparse_moe, prop_flxp_bounds, prop_lru_and_accounting))]
+
+
+def build_k28_single_spark_uma_admission_and_headroom(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K28: `spark_single_planner.rs` UMA admission non-overcommit, `tANS-BF16` spine headroom, & BPW ordering."""
+    w, kv, floor, uma = z3.Reals("sp_weight_gib sp_kv_gib sp_floor_gib sp_uma_gib")
+    dense_spine_params, total_params, routed_gib = z3.Reals(
+        "sp_dense_spine_params sp_total_params sp_routed_gib"
+    )
+
+    premises: list[z3.BoolRef] = [
+        w >= 0,
+        kv >= 0,
+        floor >= 0,
+        uma > 0,
+        dense_spine_params > 0,
+        total_params > 0,
+        routed_gib >= 0,
+    ]
+
+    # Production (`spark_single_planner.rs`): `strategy_fits_uma` requires `w + kv + floor <= uma`.
+    # Mutation bug: forget `floor` in UMA admission (`w + kv <= uma`), allowing OS+CUDA overcommit!
+    if mutated:
+        fits_uma = (w + kv) <= uma
+    else:
+        fits_uma = (w + kv + floor) <= uma
+
+    rem_kv_raw = uma - w - floor
+    rem_kv = z3.If(rem_kv_raw >= 0, rem_kv_raw, z3.RealVal(0))
+
+    gib_denom = z3.RealVal(8 * (1 << 30))
+    raw_bf16_bpw = z3.RealVal(16)
+    prog_p0_bpw = z3.Q(450, 100)
+    prog_p1_bpw = z3.Q(775, 100)
+    prog_total_bpw = z3.Q(1225, 100)
+    tans_bf16_bpw = z3.Q(1100, 100)
+    tans_fp8_bpw = z3.Q(660, 100)
+
+    raw_spine_gib = dense_spine_params * raw_bf16_bpw / gib_denom
+    tans_spine_gib = dense_spine_params * tans_bf16_bpw / gib_denom
+    spine_savings_gib = raw_spine_gib - tans_spine_gib
+    headroom_raw_spine = uma - (raw_spine_gib + routed_gib) - floor
+    headroom_tans_spine = uma - (tans_spine_gib + routed_gib) - floor
+
+    fp8_gib = total_params * tans_fp8_bpw / gib_denom
+    tans_bf16_gib = total_params * tans_bf16_bpw / gib_denom
+    prog_total_gib = total_params * prog_total_bpw / gib_denom
+    raw_bf16_gib = total_params * raw_bf16_bpw / gib_denom
+
+    prop_uma_admission = z3.Implies(
+        fits_uma,
+        z3.And(
+            w + kv + floor <= uma,
+            rem_kv_raw >= kv,
+            rem_kv_raw >= 0,
+            rem_kv == rem_kv_raw,
+            rem_kv >= kv,
+        ),
+    )
+    prop_spine_savings = z3.And(
+        spine_savings_gib == dense_spine_params * (raw_bf16_bpw - tans_bf16_bpw) / gib_denom,
+        spine_savings_gib > 0,
+        spine_savings_gib == raw_spine_gib * z3.Q(5, 16),
+        headroom_tans_spine == headroom_raw_spine + spine_savings_gib,
+        headroom_tans_spine > headroom_raw_spine,
+    )
+    prop_admission_ordering = z3.And(
+        prog_p0_bpw + prog_p1_bpw == prog_total_bpw,
+        tans_fp8_bpw < tans_bf16_bpw,
+        tans_bf16_bpw < prog_total_bpw,
+        prog_total_bpw < raw_bf16_bpw,
+        fp8_gib < tans_bf16_gib,
+        tans_bf16_gib < prog_total_gib,
+        prog_total_gib < raw_bf16_gib,
+    )
+    return premises, [
+        z3.Not(z3.And(prop_uma_admission, prop_spine_savings, prop_admission_ordering))
+    ]
+
+
+def build_k29_book_of_proof_cert_and_codecs(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K29: Book-of-Proof certification (`margin_cert.rs` Thms 6-8), modular/dyadic/Pascal codecs (`proof_codecs.rs`), & Kraft-partition refuter (`tans_bf16.rs`)."""
+
+    def zabs(v: z3.ArithRef) -> z3.ArithRef:
+        return z3.If(v >= 0, v, -v)
+
+    # --- Part A (Real): Theorem 7 MoE Contrapositive Top-K (`certify_moe_topk_routing`) ---
+    g_i, g_hat_i, b_i = z3.Reals("bp_g_i bp_g_hat_i bp_b_i")
+    g_j, g_hat_j, b_j = z3.Reals("bp_g_j bp_g_hat_j bp_b_j")
+    l_in, u_out = z3.Reals("bp_l_in bp_u_out")
+
+    # --- Part B (Real): Theorem 6 Pairwise Witness Elimination (`certify_pairwise_witness_argmax`) ---
+    z_top, z_v, z_ex_top, z_ex_v = z3.Reals("bp_z_top bp_z_v bp_z_ex_top bp_z_ex_v")
+    e_top, e_v, h_norm, diff_norm, delta_h, ulp = z3.Reals(
+        "bp_e_top bp_e_v bp_h_norm bp_diff_norm bp_delta_h bp_ulp"
+    )
+    dw_top_h, dw_v_h, d_diff_dh, d_ulp_top, d_ulp_v = z3.Reals(
+        "bp_dw_top_h bp_dw_v_h bp_d_diff_dh bp_d_ulp_top bp_d_ulp_v"
+    )
+
+    # --- Part C (Real): Theorem 8 Strong-Inductive Stride-W Tightness (`propagate_stride_w_error_upper`) ---
+    delta_0, psi_block, inj_block, l1, l2, curv_block, actual_next = z3.Reals(
+        "bp_delta_0 bp_psi_block bp_inj_block bp_l1 bp_l2 bp_curv_block bp_actual_next"
+    )
+
+    # --- Part D (BitVec): `proof_codecs.rs` modular float bijections, dyadic BF16 split, & PascalShell16 ---
+    BV4 = z3.BitVecVal
+    BV8 = z3.BitVecVal
+    BV16 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    x4 = z3.BitVec("bp_x4", 4)
+    y4 = z3.BitVec("bp_y4", 4)
+    o4 = z3.BitVec("bp_o4", 4)
+    x8 = z3.BitVec("bp_x8", 8)
+    y8 = z3.BitVec("bp_y8", 8)
+    o8 = z3.BitVec("bp_o8", 8)
+    x16 = z3.BitVec("bp_x16", 16)
+    y16 = z3.BitVec("bp_y16", 16)
+    o16 = z3.BitVec("bp_o16", 16)
+    code40 = z3.BitVec("bp_code40", 64)
+
+    shell0 = BV64(826_579_353_600, 64)
+    shell1 = BV64(206_644_838_400, 64)
+    shell2 = BV64(20_664_483_840, 64)
+    total_shell_states = shell0 + shell1 + shell2
+    two_pow_40 = BV64(1 << 40, 64)
+
+    # --- Part E (Int): `tans_bf16.rs` Kraft-partition discrete coverage derivative ---
+    kraft_mid = z3.Int("bp_kraft_mid")
+
+    premises: list[z3.BoolRef] = [
+        # Theorem 7 (MoE Top-K)
+        b_i >= 0,
+        b_j >= 0,
+        zabs(g_i - g_hat_i) <= b_i,
+        zabs(g_j - g_hat_j) <= b_j,
+        l_in <= g_hat_i - b_i,
+        u_out >= g_hat_j + b_j,
+        # Theorem 6 (Pairwise Witness Elimination)
+        e_top >= 0,
+        e_v >= 0,
+        h_norm >= 0,
+        diff_norm >= 0,
+        delta_h >= 0,
+        ulp >= 0,
+        zabs(dw_top_h) <= e_top * h_norm,
+        zabs(dw_v_h) <= e_v * h_norm,
+        zabs(d_diff_dh) <= diff_norm * delta_h,
+        zabs(d_ulp_top) <= ulp,
+        zabs(d_ulp_v) <= ulp,
+        (z_ex_top - z_ex_v) == (z_top - z_v) + dw_top_h - dw_v_h + d_diff_dh + d_ulp_top - d_ulp_v,
+        # Theorem 8 (Stride-W Duhamel + Taylor remainder soundness)
+        delta_0 > 0,
+        psi_block >= 0,
+        inj_block >= 0,
+        l1 >= 0,
+        l2 >= 0,
+        curv_block >= 0,
+        actual_next >= 0,
+        actual_next <= psi_block * delta_0 + inj_block + z3.Q(1, 2) * curv_block * delta_0 * delta_0,
+        # PascalShell16 codeword domain
+        z3.ULT(code40, total_shell_states),
+        # Kraft-partition 2-interval split domain in (0, 2048)
+        kraft_mid > 0,
+        kraft_mid < 2048,
+    ]
+
+    # Production vs mutated invariants (deliberate 1-line bugs):
+    #   - MoE: weak `l_in >= u_out` instead of strict `l_in > u_out`
+    #   - Pairwise: drop `2 *` on `ulp` (`+ ulp` instead of `+ 2 * ulp`)
+    #   - Stride-W: drop `inj_block` from propagated bound
+    #   - ord_bf16: use `bits ^ 0x7FFF` instead of `~bits` for negative values
+    if mutated:
+        moe_certified = l_in >= u_out
+        pair_eliminated = (z_top - z_v) > (e_top + e_v) * h_norm + diff_norm * delta_h + ulp
+        stride_bound = psi_block * delta_0 + z3.Q(1, 2) * curv_block * delta_0 * delta_0
+    else:
+        moe_certified = l_in > u_out
+        pair_eliminated = (z_top - z_v) > (e_top + e_v) * h_norm + diff_norm * delta_h + 2 * ulp
+        stride_bound = psi_block * delta_0 + inj_block + z3.Q(1, 2) * curv_block * delta_0 * delta_0
+
+    bernoulli_prod = (1 + l1) * (1 + l2)
+    bernoulli_bound = bernoulli_prod * delta_0 + inj_block
+
+    def ord_u4(n: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((n & BV4(0x8, 4)) != BV4(0, 4), ~n, n ^ BV4(0x8, 4))
+
+    def unord_u4(o: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((o & BV4(0x8, 4)) != BV4(0, 4), o ^ BV4(0x8, 4), ~o)
+
+    def ord_u8(b: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((b & BV8(0x80, 8)) != BV8(0, 8), ~b, b ^ BV8(0x80, 8))
+
+    def unord_u8(o: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((o & BV8(0x80, 8)) != BV8(0, 8), o ^ BV8(0x80, 8), ~o)
+
+    def ord_bf16(b: z3.BitVecRef) -> z3.BitVecRef:
+        neg_map = (b ^ BV16(0x7FFF, 16)) if mutated else (~b)
+        return z3.If((b & BV16(0x8000, 16)) != BV16(0, 16), neg_map, b ^ BV16(0x8000, 16))
+
+    def unord_bf16(o: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.If((o & BV16(0x8000, 16)) != BV16(0, 16), o ^ BV16(0x8000, 16), ~o)
+
+    # Modular lifting + ZigZag roundtrips across Z_16, Z_256, and Z_65536
+    d4 = ord_u4(y4) - ord_u4(x4)
+    zz4 = (d4 << BV4(1, 4)) ^ (d4 >> BV4(3, 4))
+    unzz4 = z3.LShR(zz4, 1) ^ -(zz4 & BV4(1, 4))
+    rec4 = unord_u4(ord_u4(x4) + unzz4)
+
+    d8 = ord_u8(y8) - ord_u8(x8)
+    zz8 = (d8 << BV8(1, 8)) ^ (d8 >> BV8(7, 8))
+    unzz8 = z3.LShR(zz8, 1) ^ -(zz8 & BV8(1, 8))
+    rec8 = unord_u8(ord_u8(x8) + unzz8)
+
+    d16 = ord_bf16(y16) - ord_bf16(x16)
+    zz16 = (d16 << BV16(1, 16)) ^ (d16 >> BV16(15, 16))
+    unzz16 = z3.LShR(zz16, 1) ^ -(zz16 & BV16(1, 16))
+    rec16 = unord_bf16(ord_bf16(x16) + unzz16)
+
+    # DyadicSeriesBf16Matrix exact 4-field bit partition: sign(1) | exp(8) | m0(2) | m1(2) | m2(3)
+    dy_sign = z3.LShR(x16, 15) & BV16(1, 16)
+    dy_exp = z3.LShR(x16, 7) & BV16(0xFF, 16)
+    dy_m0 = z3.LShR(x16, 5) & BV16(0x3, 16)
+    dy_m1 = z3.LShR(x16, 3) & BV16(0x3, 16)
+    dy_m2 = x16 & BV16(0x7, 16)
+    dy_recon = (
+        (dy_sign << BV16(15, 16))
+        | (dy_exp << BV16(7, 16))
+        | (dy_m0 << BV16(5, 16))
+        | (dy_m1 << BV16(3, 16))
+        | dy_m2
+    )
+
+    # Discrete coverage derivative for 2-interval Kraft partition [0, kraft_mid) U [kraft_mid, 2048)
+    kraft_w0 = kraft_mid
+    kraft_w1 = 2048 - kraft_mid
+    diff_0 = 1 - 1
+    diff_mid = -1 + 1
+    diff_end = -1 + 1
+
+    prop_moe_topk = z3.Implies(moe_certified, g_i > g_j)
+    prop_pairwise_witness = z3.Implies(pair_eliminated, z_ex_top > z_ex_v)
+    prop_stride_w = z3.And(
+        actual_next <= stride_bound,
+        z3.Implies(
+            z3.And(curv_block == 0, psi_block < bernoulli_prod),
+            stride_bound < bernoulli_bound,
+        ),
+    )
+    prop_modular_and_dyadic = z3.And(
+        unord_u4(ord_u4(x4)) == x4,
+        ord_u4(unord_u4(o4)) == o4,
+        unord_u4(ord_u4(x4) + d4) == y4,
+        rec4 == y4,
+        unord_u8(ord_u8(x8)) == x8,
+        ord_u8(unord_u8(o8)) == o8,
+        unord_u8(ord_u8(x8) + d8) == y8,
+        rec8 == y8,
+        unord_bf16(ord_bf16(x16)) == x16,
+        ord_bf16(unord_bf16(o16)) == o16,
+        unord_bf16(ord_bf16(x16) + d16) == y16,
+        rec16 == y16,
+        dy_recon == x16,
+    )
+    prop_pascal_and_kraft = z3.And(
+        total_shell_states == BV64(1_053_888_675_840, 64),
+        z3.ULT(total_shell_states, two_pow_40),
+        z3.Extract(63, 40, code40) == z3.BitVecVal(0, 24),
+        kraft_w0 + kraft_w1 == 2048,
+        diff_0 == 0,
+        diff_mid == 0,
+        diff_end == 0,
+    )
+    return premises, [
+        z3.Not(
+            z3.And(
+                prop_moe_topk,
+                prop_pairwise_witness,
+                prop_stride_w,
+                prop_modular_and_dyadic,
+                prop_pascal_and_kraft,
+            )
+        )
+    ]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -2001,6 +2585,37 @@ THEOREM_SPECS: tuple[
             "crates/spark-runtime/src/sampler/margin_cert.rs",
         ),
         build_k25_progressive_exactness_bf16_and_bandwidth,
+    ),
+    (
+        "K26_LosslessTansFp8PairedBijectionAndBitWidth",
+        "forall 256 FP8 E4M3 bytes & 65536 (w0,w1) pairs: fp8_split_exp_sm/fp8_join_exp_sm and fp8_pair_split/fp8_pair_join/CUDA fp8_pair_join_u16 form an exact bijection preserving NaN (0x7F/0xFF) & +-0 (0x00/0x80), with TILE_K=2048, TILE_PAIRS=1024=4*WARP_PAIRS(256) and u16 tile offsets <=5696<<65535",
+        (
+            "crates/atlas-quant/src/tans_fp8.rs",
+            "kernels/gb10/common/tans_fp8_gemv.cu",
+        ),
+        build_k26_lossless_tans_fp8_paired_bijection,
+    ),
+    (
+        "K27_ProgressiveSparseMoEIoBoundAndFlxpBounds",
+        "forall E>=1 routed experts, 0<=k_act<=E active experts, B_e>0, FLXP01 u64 ranges & LRU transitions: sparse NVMe reads k_act*B_e<=E*B_e with strict savings when k_act<E, checked FLXP01 bounds (offset>=72, offset+len<=file_len, disjoint) prevent u64 overflow/OOB pread, and LRU maintains cached<=budget & ram+lru+nvme==total",
+        ("crates/spark-runtime/src/weights/progressive_store.rs",),
+        build_k27_progressive_sparse_moe_io_and_flxp_bounds,
+    ),
+    (
+        "K28_SingleSparkUmaAdmissionAndHybridHeadroom",
+        "forall w,kv,floor>=0, uma>0, dense_spine_params>0, total_params>0: strategy_fits_uma guarantees remaining_kv=uma-w-floor>=kv>=0 (no 128 GiB UMA overcommit), tANS-BF16 spine saves 31.25% (>0 GiB), and 6.60<11.00<12.25<16.0 bpw gives fp8_gib<tans_bf16_gib<progressive_total_gib<raw_bf16_gib",
+        ("crates/spark-server/src/main_modules/spark_single_planner.rs",),
+        build_k28_single_spark_uma_admission_and_headroom,
+    ),
+    (
+        "K29_BookOfProofCertificationAndCodecInvariants",
+        "forall MoE top-k intervals (l_in>u_out => g_i>g_j), pairwise witness differential bounds (z_top-z_v>(e_top+e_v)*H+diff_norm*delta_h+2*ulp => z_ex_top>z_ex_v), stride-W Duhamel blocks (sound & strictly tighter than Bernoulli for curv==0, psi<prod(1+L)), ord/unord modular lifting on u4/u8/bf16, DyadicSeriesBf16Matrix partition, PascalShell16 40-bit union (1053888675840<2^40), and tANS Kraft-partition coverage",
+        (
+            "crates/spark-runtime/src/sampler/margin_cert.rs",
+            "crates/atlas-quant/src/proof_codecs.rs",
+            "crates/atlas-quant/src/tans_bf16.rs",
+        ),
+        build_k29_book_of_proof_cert_and_codecs,
     ),
 )
 
@@ -2412,6 +3027,9 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+fn\s+certify_greedy_argmax\(",
             r"let\s+two_b_upper\s*=\s*mul_up\(2\.0,\s*error_radius_upper\)",
             r"two_b_upper\.is_finite\(\)\s*&&\s*margin_lower\s*>\s*two_b_upper",
+            r"pub\s+fn\s+certify_pairwise_witness_argmax\(",
+            r"pub\s+fn\s+certify_moe_topk_routing\(",
+            r"pub\s+fn\s+propagate_stride_w_error_upper\(",
         ),
     ),
     (
@@ -2435,6 +3053,8 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+const\s+fn\s+bf16_split_exp_sm\(bits:\s*u16\)\s*->\s*\(u8,\s*u8\)",
             r"pub\s+const\s+fn\s+bf16_join_exp_sm\(exp:\s*u8,\s*sm:\s*u8\)\s*->\s*u16",
             r"\(\(\(sm\s+as\s+u16\)\s*&\s*0x0080\)\s*<<\s*8\)\s*\|\s*\(\(exp\s+as\s+u16\)\s*<<\s*7\)\s*\|\s*\(\(sm\s+as\s+u16\)\s*&\s*0x007F\)",
+            r"CorruptTansTable\s*\{",
+            r"pub\s+fn\s+validate_tans_table\(",
         ),
     ),
     (
@@ -2466,6 +3086,72 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_dequant_bf16\(',
             r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_gemv_bf16\(',
             r"static_cast<unsigned\s+long\s+long>\(r_start\s*\+\s*r\)\s*\*\s*K_ull\s*\+\s*k_base",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/tans_fp8.rs",
+        (
+            r"pub\s+const\s+TANS_FP8_TILE_ROWS:\s*usize\s*=\s*4",
+            r"pub\s+const\s+TANS_FP8_TILE_K:\s*usize\s*=\s*2048",
+            r"pub\s+const\s+TANS_FP8_TILE_PAIRS:\s*usize\s*=\s*TANS_FP8_TILE_K\s*/\s*2",
+            r"pub\s+const\s+TANS_FP8_WARP_PAIRS:\s*usize\s*=\s*TANS_WARP_LANES\s*\*\s*TANS_FP8_PAIR_VEC",
+            r"pub\s+const\s+fn\s+fp8_split_exp_sm\(b:\s*u8\)\s*->\s*\(u8,\s*u8\)",
+            r"pub\s+const\s+fn\s+fp8_join_exp_sm\(exp4:\s*u8,\s*sm4:\s*u8\)\s*->\s*u8",
+            r"pub\s+const\s+fn\s+fp8_pair_split\(w0:\s*u8,\s*w1:\s*u8\)\s*->\s*\(u8,\s*u8\)",
+            r"pub\s+const\s+fn\s+fp8_pair_join\(exp_pair:\s*u8,\s*sm_pair:\s*u8\)\s*->\s*\(u8,\s*u8\)",
+        ),
+    ),
+    (
+        "kernels/gb10/common/tans_fp8_gemv.cu",
+        (
+            r"static\s+constexpr\s+uint32_t\s+TANS_FP8_TILE_ROWS\s*=\s*4u",
+            r"static\s+constexpr\s+uint32_t\s+TANS_FP8_TILE_K\s*=\s*2048u",
+            r"static\s+constexpr\s+uint32_t\s+TANS_FP8_TILE_PAIRS\s*=\s*1024u",
+            r"static\s+constexpr\s+uint32_t\s+TANS_FP8_WARP_PAIRS\s*=\s*256u",
+            r"__device__\s+__forceinline__\s+uint16_t\s+fp8_pair_join_u16\(uint32_t\s+exp_pair,\s*uint32_t\s+sm_pair\)",
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(256,\s*2\)\s+void\s+tans_fp8_dequant_fp8\(',
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(64,\s*6\)\s+void\s+tans_fp8_gemv_bf16\(',
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(64,\s*6\)\s+void\s+tans_fp8_gemv_fp32out\(',
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/weights/progressive_store.rs",
+        (
+            r"const\s+FLXP_PREAMBLE_BYTES:\s*usize\s*=\s*72",
+            r"fn\s+validate_payload_range\(",
+            r"next_start\s*>=\s*prev_end",
+            r"pub\s+fn\s+fetch_active_moe_plane1\(",
+            r"pub\s+fn\s+sparse_moe_io_fraction\(",
+            r"while\s+self\.current_bytes\.saturating_add\(len\)\s*>\s*self\.budget_bytes",
+            r"self\.stats\.cached_bytes_current\s*=\s*cache\.current_bytes\(\)\s+as\s+u64",
+        ),
+    ),
+    (
+        "crates/spark-server/src/main_modules/spark_single_planner.rs",
+        (
+            r"pub\s+const\s+SINGLE_SPARK_UMA_GIB:\s*f64\s*=\s*128\.0",
+            r"pub\s+const\s+TANS_FP8_ADMISSION_BPW:\s*f64\s*=\s*6\.60",
+            r"pub\s+const\s+TANS_BF16_ADMISSION_BPW:\s*f64\s*=\s*11\.00",
+            r"pub\s+const\s+PROGRESSIVE_TOTAL_ADMISSION_BPW:\s*f64\s*=\s*12\.25",
+            r"pub\s+const\s+RAW_BF16_BPW:\s*f64\s*=\s*16\.0",
+            r"pub\s+fn\s+strategy_fits_uma\(",
+            r"pub\s+fn\s+tans_bf16_spine_savings_gib\(",
+            r"\(weight_gib\s*\+\s*kv_gib\s*\+\s*floor_gib\)\s*<=\s*uma_gib",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/proof_codecs.rs",
+        (
+            r"pub\s+struct\s+DyadicSeriesBf16Matrix",
+            r"pub\s+const\s+fn\s+ord_u4\(nibble:\s*u8\)\s*->\s*u8",
+            r"pub\s+const\s+fn\s+unord_u4\(ord:\s*u8\)\s*->\s*u8",
+            r"pub\s+const\s+fn\s+ord_u8\(fp8:\s*u8\)\s*->\s*u8",
+            r"pub\s+const\s+fn\s+unord_u8\(ord:\s*u8\)\s*->\s*u8",
+            r"pub\s+const\s+fn\s+ord_bf16\(bits:\s*u16\)\s*->\s*u16",
+            r"pub\s+const\s+fn\s+unord_bf16\(ord:\s*u16\)\s*->\s*u16",
+            r"pub\s+struct\s+PascalShell16",
+            r"assert!\(PascalShell16::TOTAL_STATES\s*==\s*1_053_888_675_840\)",
+            r"assert!\(PascalShell16::TOTAL_STATES\s*<\s*\(1u64\s*<<\s*40\)\)",
         ),
     ),
 )

@@ -18,8 +18,72 @@ use crate::tui::data::library::LibraryEntry;
 /// `<model>/fq4-k288/layers/*.safetensors`, `<model>/spine/*.safetensors`, etc.).
 const MAX_WEIGHT_WALK_DEPTH: usize = 4;
 
-/// Weight file extensions included in [`logical_model_bytes`].
-const WEIGHT_EXTENSIONS: &[&str] = &["safetensors", "qtipa", "gguf", "bin"];
+/// Weight file extensions included in [`logical_model_bytes`] (including lossless `.flxl`
+/// `tANS` packs and `.flxp` Progressive-BF16 two-plane packs).
+const WEIGHT_EXTENSIONS: &[&str] = &["safetensors", "qtipa", "gguf", "bin", "flxl", "flxp"];
+
+/// Summary of lossless `.flxl` (`tANS`) and/or `.flxp` (Progressive-BF16) pack files
+/// discovered in a checkpoint directory.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) struct LosslessPackInfo {
+    /// Number of `.flxl` (`tANS-BF16` / `tANS-FP8`) lossless pack files detected.
+    pub flxl_files: usize,
+    /// Number of `.flxp` (Progressive-BF16 two-plane) pack files detected.
+    pub flxp_files: usize,
+    /// Logical byte size across all detected `.flxl` and `.flxp` pack files.
+    pub total_bytes: u64,
+}
+
+impl LosslessPackInfo {
+    /// True when at least one `.flxl` or `.flxp` lossless pack file is present.
+    #[must_use]
+    pub(crate) const fn is_present(&self) -> bool {
+        self.flxl_files > 0 || self.flxp_files > 0
+    }
+}
+
+/// Detect lossless `.flxl` (`tANS`) and `.flxp` (Progressive-BF16) packs in `dir`
+/// (top-level and optional `lossless/` or `tans/` subdirectories, symlink-safe).
+#[must_use]
+pub(crate) fn detect_lossless_pack(dir: &Path) -> Option<LosslessPackInfo> {
+    let mut info = LosslessPackInfo::default();
+    let mut scan_dir = |candidate: &Path| {
+        let Ok(rd) = fs::read_dir(candidate) else {
+            return;
+        };
+        for entry in rd.flatten() {
+            let path = entry.path();
+            let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+                continue;
+            };
+            let is_flxl = ext.eq_ignore_ascii_case("flxl");
+            let is_flxp = ext.eq_ignore_ascii_case("flxp");
+            if !is_flxl && !is_flxp {
+                continue;
+            }
+            let Ok(meta) = fs::metadata(&path) else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            if is_flxl {
+                info.flxl_files += 1;
+            } else {
+                info.flxp_files += 1;
+            }
+            info.total_bytes = info.total_bytes.saturating_add(meta.len());
+        }
+    };
+    scan_dir(dir);
+    for sub in ["lossless", "tans"] {
+        let subdir = dir.join(sub);
+        if subdir.is_dir() {
+            scan_dir(&subdir);
+        }
+    }
+    info.is_present().then_some(info)
+}
 
 /// How a target launch should choose a speculative drafter.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -309,11 +373,13 @@ pub(crate) struct LaunchOverrides<'a> {
 
 /// True when `dir` contains servable model weights: a QTIP-APEX
 /// (`fq15-k384/manifest.json`) or FluxQuant-4 (`fq4-k288/manifest.json`) manifest,
-/// a complete `model.safetensors.index.json` where every referenced shard exists,
-/// or any `.safetensors` / `.gguf` file (following symlinks).
+/// a lossless `.flxl` / `.flxp` pack, a complete `model.safetensors.index.json` where
+/// every referenced shard exists, or any `.safetensors` / `.gguf` file (following symlinks).
 #[must_use]
 pub(crate) fn dir_has_weights(dir: &Path) -> bool {
-    if dir.join("fq15-k384/manifest.json").is_file() || dir.join("fq4-k288/manifest.json").is_file()
+    if dir.join("fq15-k384/manifest.json").is_file()
+        || dir.join("fq4-k288/manifest.json").is_file()
+        || detect_lossless_pack(dir).is_some()
     {
         return true;
     }
@@ -363,7 +429,13 @@ fn safetensors_index_is_complete(dir: &Path, index_path: &Path) -> bool {
 
 fn infer_quant_from_name(name: &str) -> Option<&'static str> {
     let upper = name.to_ascii_uppercase();
-    if upper.contains("FQ4") {
+    if upper.contains("TANS-FP8") || upper.contains("TANS_FP8") {
+        Some("tans-fp8")
+    } else if upper.contains("TANS-BF16") || upper.contains("TANS_BF16") || upper.contains("TANS") {
+        Some("tans-bf16")
+    } else if upper.contains("PROGRESSIVE-BF16") || upper.contains("PROGRESSIVE_BF16") {
+        Some("progressive-bf16")
+    } else if upper.contains("FQ4") {
         Some("fq4")
     } else if upper.contains("NVFP4") {
         Some("nvfp4")
@@ -389,21 +461,47 @@ pub(crate) fn detect_quant_label(
     dir_name: &str,
     config: Option<&atlas_core::config::ModelConfig>,
 ) -> String {
+    let lossless = detect_lossless_pack(dir);
     let qtip_manifest = dir.join("fq15-k384/manifest.json");
     if qtip_manifest.is_file() {
-        if let Ok(raw) = fs::read_to_string(&qtip_manifest)
+        let base = if let Ok(raw) = fs::read_to_string(&qtip_manifest)
             && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
             && let Some(bpw) = val
                 .get("mean_effective_bpw")
                 .and_then(serde_json::Value::as_f64)
                 .filter(|v| v.is_finite() && *v > 0.0)
         {
-            return format!("qtip-apex {bpw:.2}bpw");
+            format!("qtip-apex {bpw:.2}bpw")
+        } else {
+            "qtip-apex".to_string()
+        };
+        if lossless.as_ref().is_some_and(|p| p.flxl_files > 0) {
+            return format!("{base} +tans");
         }
-        return "qtip-apex".to_string();
+        return base;
     }
     if dir.join("fq4-k288/manifest.json").is_file() {
+        if lossless.as_ref().is_some_and(|p| p.flxl_files > 0) {
+            return "fq4+tans".to_string();
+        }
         return "fq4".to_string();
+    }
+    if let Some(pack) = lossless {
+        if pack.flxp_files > 0 {
+            return "progressive-bf16".to_string();
+        }
+        let is_fp8 = dir_name.to_ascii_uppercase().contains("FP8")
+            || config
+                .and_then(|c| c.quantization_config.as_ref())
+                .is_some_and(|q| {
+                    q.quant_algo.to_ascii_uppercase().contains("FP8")
+                        || q.quant_method.to_ascii_uppercase().contains("FP8")
+                });
+        return if is_fp8 {
+            "tans-fp8".to_string()
+        } else {
+            "tans-bf16".to_string()
+        };
     }
     if let Some(q) = config.and_then(|c| c.quantization_config.as_ref()) {
         if !q.quant_algo.is_empty() {
@@ -421,6 +519,32 @@ pub(crate) fn detect_quant_label(
     infer_quant_from_name(dir_name)
         .unwrap_or("bf16")
         .to_string()
+}
+
+/// Return the built-in single-Spark (`128 GiB` GB10 UMA) lossless/hybrid recipe id matching
+/// a discovered [`CatalogEntry`], when one ships with the binary.
+#[must_use]
+pub(crate) fn recommended_single_spark_recipe_id(entry: &CatalogEntry) -> Option<&'static str> {
+    let lower = entry.name.to_ascii_lowercase();
+    match entry.model_type.as_str() {
+        "deepseek_v41"
+            if entry.path.join("fq15-k384/manifest.json").is_file()
+                || entry.quant.starts_with("qtip-apex")
+                || lower.contains("qtip-apex") =>
+        {
+            Some("deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark")
+        }
+        "qwen4_moe" | "qwen4_exp" if entry.hidden_size == 2048 => {
+            Some("qwen4/qwen4-35b-a3b-tans-bf16-single-spark")
+        }
+        "muse_glimmer" if entry.hidden_size == 6656 => {
+            Some("muse/muse-glimmer-1.5-30b-tans-bf16-single-spark")
+        }
+        "qwen3_8_flash_next" | "qwen4_exp" if entry.hidden_size == 2560 => {
+            Some("qwen3.8/qwen3.8-flash-next-tans-fp8-single-spark")
+        }
+        _ => None,
+    }
 }
 
 /// Detect whether a checkpoint is an uncensored / abliterated / dealigned variant
@@ -1827,5 +1951,94 @@ mod tests {
                 "{mt} without drafter must not pass --mtp-vocab"
             );
         }
+    }
+
+    #[test]
+    fn lossless_flxl_flxp_packs_and_single_spark_recipes_are_detected_cleanly() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path();
+
+        // 1. Standalone .flxl tANS-BF16 pack dir
+        let q4_tans = root.join("Qwen4-35B-A3B-BF16");
+        write_json(
+            &q4_tans.join("config.json"),
+            r#"{"architectures":["Qwen4MoeForConditionalGeneration"],"model_type":"qwen4_moe","hidden_size":2048,"num_hidden_layers":40}"#,
+        );
+        write_bytes(&q4_tans.join("weights.flxl"), 2048);
+
+        // 2. Standalone .flxp Progressive-BF16 pack dir
+        let mg_prog = root.join("Muse-Glimmer-1.5-30B-BF16");
+        write_json(
+            &mg_prog.join("config.json"),
+            r#"{"architectures":["MuseGlimmerForConditionalGeneration"],"model_type":"muse_glimmer","hidden_size":6656,"num_hidden_layers":40}"#,
+        );
+        write_bytes(&mg_prog.join("lossless/model.flxp"), 4096);
+
+        // 3. Standalone .flxl FP8 pack dir
+        let fn_fp8 = root.join("Qwen3.8-Flash-Next-FP8");
+        write_json(
+            &fn_fp8.join("config.json"),
+            r#"{"architectures":["Qwen4ExpForConditionalGeneration"],"model_type":"qwen4_exp","hidden_size":2560,"num_hidden_layers":48}"#,
+        );
+        write_bytes(&fn_fp8.join("weights.flxl"), 1024);
+
+        // 4. DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3 with lossless spine .flxl pack
+        let ds_apex = root.join("DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3");
+        write_json(
+            &ds_apex.join("config.json"),
+            r#"{"architectures":["DeepseekV41ForCausalLM"],"model_type":"deepseek_v41","hidden_size":5120,"num_hidden_layers":40}"#,
+        );
+        write_json(
+            &ds_apex.join("fq15-k384/manifest.json"),
+            r#"{"format":"dsv41-qtip-apex-k384","mean_effective_bpw":1.30}"#,
+        );
+        write_bytes(&ds_apex.join("tans/spine.flxl"), 3072);
+
+        let snap = scan_catalog_in_roots(&[root.to_path_buf()], &[]);
+        let find = |name: &str| {
+            snap.models
+                .iter()
+                .find(|m| m.name == name)
+                .unwrap_or_else(|| panic!("missing {name}"))
+        };
+
+        let q4_entry = find("Qwen4-35B-A3B-BF16");
+        assert!(q4_entry.has_weights);
+        assert_eq!(q4_entry.size_bytes, 2048);
+        assert_eq!(q4_entry.quant, "tans-bf16");
+        assert_eq!(
+            recommended_single_spark_recipe_id(q4_entry),
+            Some("qwen4/qwen4-35b-a3b-tans-bf16-single-spark")
+        );
+
+        let mg_entry = find("Muse-Glimmer-1.5-30B-BF16");
+        assert!(mg_entry.has_weights);
+        assert_eq!(mg_entry.size_bytes, 4096);
+        assert_eq!(mg_entry.quant, "progressive-bf16");
+        assert_eq!(
+            recommended_single_spark_recipe_id(mg_entry),
+            Some("muse/muse-glimmer-1.5-30b-tans-bf16-single-spark")
+        );
+
+        let fn_entry = find("Qwen3.8-Flash-Next-FP8");
+        assert!(fn_entry.has_weights);
+        assert_eq!(fn_entry.quant, "tans-fp8");
+        assert_eq!(
+            recommended_single_spark_recipe_id(fn_entry),
+            Some("qwen3.8/qwen3.8-flash-next-tans-fp8-single-spark")
+        );
+
+        let ds_entry = find("DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3");
+        assert!(ds_entry.has_weights);
+        assert_eq!(ds_entry.size_bytes, 3072);
+        assert_eq!(ds_entry.quant, "qtip-apex 1.30bpw +tans");
+        assert_eq!(
+            recommended_single_spark_recipe_id(ds_entry),
+            Some("deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark")
+        );
+        let pack_info = detect_lossless_pack(&ds_apex).expect("detects tans/spine.flxl");
+        assert_eq!(pack_info.flxl_files, 1);
+        assert_eq!(pack_info.flxp_files, 0);
+        assert_eq!(pack_info.total_bytes, 3072);
     }
 }

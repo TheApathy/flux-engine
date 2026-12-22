@@ -26,8 +26,8 @@ use crate::dfloat4::{
     NVFP4_GROUP_SIZE, e2m1_to_f32, f32_to_canonical_e2m1_rn, f32_to_ue4m3_rn, ue4m3_to_f32,
 };
 use crate::tans::{
-    TANS_LOG2_TABLE, TANS_TABLE_SIZE, TANS_TAIL_PAD_BYTES, TANS_TILE_HEADER_BYTES, TANS_WARP_LANES,
-    TansCodebook, TansError, decode_warp_tile_with_table,
+    TANS_TABLE_SIZE, TANS_TAIL_PAD_BYTES, TANS_TILE_HEADER_BYTES, TANS_WARP_LANES, TansCodebook,
+    TansError, decode_warp_tile_with_table,
 };
 use crate::tans_bf16::bf16_bits_to_f32;
 use crate::weight_cert::{CertifiedDriftBounds, WeightCertError, certify_matrix_drift};
@@ -256,16 +256,15 @@ fn encode_byte_stream(data: &[u8]) -> Result<TansByteStream, ProgressiveBf16Erro
 }
 
 fn validate_tans_table(table: &[u32; TANS_TABLE_SIZE]) -> Result<(), ProgressiveBf16Error> {
-    for &entry in table {
-        let nb = ((entry >> 8) & 0xFF) as usize;
-        let next_base = (entry >> 16) as usize;
-        if nb > TANS_LOG2_TABLE || next_base.saturating_add((1usize << nb) - 1) >= TANS_TABLE_SIZE {
-            return Err(ProgressiveBf16Error::Tans(TansError::CorruptStream(
-                "tANS table entry exceeds state bounds",
-            )));
-        }
-    }
-    Ok(())
+    crate::tans_bf16::validate_tans_table(table).map_err(|err| match err {
+        crate::tans_bf16::TansBf16Error::Tans(t) => ProgressiveBf16Error::Tans(t),
+        crate::tans_bf16::TansBf16Error::CorruptTansTable { .. } => ProgressiveBf16Error::Tans(
+            TansError::CorruptStream("tANS table violates Kraft-partition bijectivity"),
+        ),
+        _ => ProgressiveBf16Error::Tans(TansError::CorruptStream(
+            "tANS table entry exceeds state bounds",
+        )),
+    })
 }
 
 fn decode_byte_stream(

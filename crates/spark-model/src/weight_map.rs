@@ -53,6 +53,8 @@ mod qwen4_mtp_packed_cache;
 mod ssm_qwen35;
 #[path = "weight_map/ssm_qwen35_more.rs"]
 mod ssm_qwen35_more;
+#[path = "weight_map/tans_lossless.rs"]
+pub mod tans_lossless;
 #[path = "weight_map/w3_sidecar.rs"]
 pub mod w3_sidecar;
 
@@ -72,6 +74,15 @@ pub use nvfp4_detect::*;
 pub use quantize_fns::*;
 pub use quantized::*;
 pub use ssm_qwen35::*;
+pub use tans_lossless::{
+    DenseFfnWeightsTansBf16, FLXL_MAGIC, FLXL_MAX_HEADER_BYTES, FLXL_MAX_TENSORS, FLXL_VERSION,
+    FlxlTensorEntry, TANS_BF16_DENSE_ENV, TANS_BF16_DEQUANT_KERNEL, TANS_BF16_GEMV_BF16_KERNEL,
+    TANS_BF16_GEMV_FP32OUT_KERNEL, TANS_BF16_KERNEL_MODULE, TANS_BF16_PACK_ENV,
+    TANS_FP8_DEQUANT_KERNEL, TANS_FP8_GEMV_BF16_KERNEL, TANS_FP8_GEMV_FP32OUT_KERNEL,
+    TANS_FP8_KERNEL_MODULE, TANS_FP8_WEIGHTS_ENV, TansBf16GpuWeight, TansFp8GpuWeight,
+    TansLosslessPackReader, TansLosslessPackWriter, TensorCodecTag, tans_bf16_dense_enabled,
+    tans_bf16_pack_path, tans_fp8_weights_enabled,
+};
 
 // Modules whose only exports are `pub(crate)` / `pub(super)` helpers.
 #[allow(unused_imports)]

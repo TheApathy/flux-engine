@@ -1,0 +1,43 @@
+# Built-in recipe: DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3 (284B) with lossless tANS-BF16 spine.
+# Compresses the elastic BF16 MLA / shared-expert / dense spine by ~31.25% via ATLAS_TANS_BF16_DENSE=1
+# to free ~4–10 GiB of GB10 UMA headroom while keeping all 384 QTIP-APEX routed experts resident.
+recipe_version: "2"
+model: DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 284B
+  quantization: qtip-apex-tans-spine
+  kv_dtype: bf16
+  description: |
+    DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3 (284B MoE, 384 routed experts) on 1x DGX Spark
+    (128 GiB GB10 UMA, sm_121a) with lossless tANS-BF16 dense-spine compression
+    (ATLAS_TANS_BF16_DENSE=1). Compresses the elastic BF16 MLA, shared-expert, and dense
+    projections by ~31.25% (0 differing bits), freeing ~4–10 GiB of UMA headroom for KV cache
+    and built-in DSpark MTP-QTIP-APEX speculation (84 GB resident + 16 GB headroom, run_alone).
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  max_model_len: 32768
+  max_batch_size: 2
+  max_num_seqs: 2
+  kv_cache_dtype: bf16
+  oom_guard_mb: 4096
+atlas:
+  model_type: deepseek_v41
+  fallback_for_model_type: false
+  resident_gb: 84
+  headroom_gb: 16
+  run_alone: true
+  env:
+    FLUX_MEM_FLOOR_MIB: "4096"
+    ATLAS_MEM_FLOOR_MIB: "4096"
+    ATLAS_TANS_BF16_DENSE: "1"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_DSV41_CHUNK: "8192"
+    ATLAS_DSV41_DSPARK: "1"
+    ATLAS_DSV41_FP8_EMBED: "1"
+    ATLAS_DSV41_FP8_HEAD: "0"

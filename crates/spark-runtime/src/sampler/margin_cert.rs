@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 //! Directed-rounding RMSNorm sphere-contraction bounds, Sandwich-Norm / Logit-Softcap
-//! contraction theorems, and per-token BF16-exactness certification.
+//! contraction theorems, per-token BF16-exactness certification, pairwise witness
+//! contradiction, MoE top-`k` router certification, and stride-`W` strong-inductive
+//! error propagation.
 //!
 //! Provides sound IEEE-754 outward-rounded interval primitives ([`add_up`], [`sub_down`],
 //! [`mul_up`], [`div_up`], [`div_down`], [`sqrt_up`]), an analytical spectral-norm upper
@@ -10,12 +12,19 @@
 //! [`propagate_sandwich_layer_error_upper`], [`propagate_sandwich_stack_logit_error_upper`]),
 //! monotone logit-softcap contraction ([`LogitSoftcapEnvelope`],
 //! [`certify_softcapped_greedy_argmax`]), a per-token greedy argmax exactness certifier
-//! ([`certify_greedy_argmax`]), and a closed-loop sampler bridge ([`CertifiedMarginProfile`])
-//! with zero-allocation tracking ([`BatchMarginTracker`]).
+//! ([`certify_greedy_argmax`]), a closed-loop sampler bridge ([`CertifiedMarginProfile`])
+//! with zero-allocation tracking ([`BatchMarginTracker`]), row-wise quantifier witness
+//! elimination and pairwise differential contradiction ([`certify_pairwise_witness_argmax`],
+//! [`select_exact_from_witnesses`]), contrapositive MoE top-`k` router certification
+//! ([`certify_moe_topk_routing`]), and strong-inductive stride-`W` block error propagation
+//! ([`propagate_stride_w_error_upper`]).
 //!
 //! All certification paths are **fail-closed**: any `NaN`, `±Inf`, negative bound, inverted
-//! interval, zero hidden dimension, or arithmetic overflow returns `None` or
-//! [`MarginCertDecision::Uncertifiable`].
+//! interval, zero hidden dimension, length mismatch, or arithmetic overflow returns `None`,
+//! `Err(`[`MarginCertError`]`)`, or [`MarginCertDecision::Uncertifiable`].
+
+use std::collections::{HashMap, hash_map::Entry};
+use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -1626,6 +1635,646 @@ impl CertifiedMarginProfile {
     }
 }
 
+// ── Certification Error Type ──────────────────────────────────────────────────
+
+/// Validation and numerical-soundness failures for fail-closed certification routines.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum MarginCertError {
+    /// Input logit slice was empty or contained no finite unmasked candidates.
+    EmptyInput,
+    /// Per-row/per-expert bound slice lengths did not match the logit slice length.
+    LengthMismatch {
+        /// Number of logits provided.
+        logits_len: usize,
+        /// Number of per-row error bounds provided.
+        err_bounds_len: usize,
+        /// Number of per-row weight norms provided.
+        norm_bounds_len: usize,
+    },
+    /// Requested MoE top-`k` count was `0` or exceeded the number of experts.
+    InvalidTopK {
+        /// Requested `k`.
+        k: usize,
+        /// Available expert count.
+        num_experts: usize,
+    },
+    /// A scalar parameter (norm, drift, or ULP margin) was non-finite or negative.
+    InvalidScalarBound,
+    /// A logit entry was non-finite (`NaN`, `+Inf`, or disallowed `-Inf`).
+    NonFiniteLogit {
+        /// Index of the offending logit entry.
+        index: usize,
+    },
+    /// A per-row/per-expert error bound or weight norm was non-finite or negative.
+    InvalidRowBound {
+        /// Index of the offending row or expert.
+        index: usize,
+    },
+    /// The pairwise difference-norm callback returned a non-finite or negative value.
+    InvalidPairwiseDiffNorm {
+        /// Top candidate token index.
+        top_index: usize,
+        /// Rival candidate token index.
+        rival_index: usize,
+    },
+    /// Directed-rounding `f64` bound evaluation overflowed finite range.
+    ArithmeticOverflow,
+}
+
+impl fmt::Display for MarginCertError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match *self {
+            Self::EmptyInput => write!(f, "empty or fully masked logit input"),
+            Self::LengthMismatch {
+                logits_len,
+                err_bounds_len,
+                norm_bounds_len,
+            } => write!(
+                f,
+                "slice length mismatch: logits={logits_len}, err_bounds={err_bounds_len}, norm_bounds={norm_bounds_len}"
+            ),
+            Self::InvalidTopK { k, num_experts } => {
+                write!(f, "invalid top-k={k} for {num_experts} experts")
+            }
+            Self::InvalidScalarBound => write!(f, "non-finite or negative scalar bound"),
+            Self::NonFiniteLogit { index } => write!(f, "non-finite logit at index {index}"),
+            Self::InvalidRowBound { index } => {
+                write!(f, "non-finite or negative row bound at index {index}")
+            }
+            Self::InvalidPairwiseDiffNorm {
+                top_index,
+                rival_index,
+            } => write!(
+                f,
+                "non-finite or negative pairwise diff norm for ({top_index}, {rival_index})"
+            ),
+            Self::ArithmeticOverflow => write!(f, "directed-rounding f64 bound overflow"),
+        }
+    }
+}
+
+impl std::error::Error for MarginCertError {}
+
+/// Directed-rounding per-row linear projection error upper bound
+/// `>= row_err_l2 * hidden_norm_l2 + row_norm_l2 * hidden_drift_l2 + extra_ulp`.
+///
+/// Assumes all inputs have been validated finite and non-negative, with scalar `-0.0`
+/// already normalized to `0.0`.
+#[inline]
+fn row_logit_error_upper(
+    row_err_l2: f32,
+    row_norm_l2: f32,
+    hidden_norm_l2: f64,
+    hidden_drift_l2: f64,
+    extra_ulp: f64,
+) -> Option<f64> {
+    let err = if row_err_l2 == 0.0 {
+        0.0
+    } else {
+        f64::from(row_err_l2)
+    };
+    let norm = if row_norm_l2 == 0.0 {
+        0.0
+    } else {
+        f64::from(row_norm_l2)
+    };
+    let weight_term = mul_up(err, hidden_norm_l2);
+    let drift_term = mul_up(norm, hidden_drift_l2);
+    let bound = add_up(add_up(weight_term, drift_term), extra_ulp);
+    (bound.is_finite() && bound >= 0.0).then_some(bound)
+}
+
+// ── Theorem 6: Row-Wise Quantifier Witness Set & Pairwise Differential Contradiction ──
+
+/// Result of row-wise quantifier witness elimination and pairwise differential contradiction
+/// for greedy argmax certification (Theorem 6).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairwiseWitnessCert {
+    /// Provisional argmax token index of `approx_logits` (smallest index wins exact ties).
+    pub top_token: usize,
+    /// `true` iff `witness_indices` is empty, certifying `top_token` is BF16-exact.
+    pub certified_exact: bool,
+    /// Sorted indices of rival tokens not provably eliminated without BF16 refinement.
+    ///
+    /// Whenever `certified_exact` is `false`, the true BF16 argmax is mathematically
+    /// guaranteed to lie inside `{top_token} U witness_indices`.
+    pub witness_indices: Vec<usize>,
+    /// Number of rival tokens provably eliminated with zero BF16 refinement (including
+    /// grammar-masked `-Inf` rivals).
+    ///
+    /// Always satisfies `1 + witness_indices.len() + zero_refinement_eliminated == vocab_size`.
+    pub zero_refinement_eliminated: usize,
+}
+
+/// Certify greedy argmax exactness using row-wise error intervals and optional pairwise
+/// differential contradiction (Theorem 6).
+///
+/// For each vocabulary row `v`, bounds the exact BF16 logit deviation using the exact
+/// decomposition `w_v^BF16 . h^BF16 - w_v^hat . h^hat = (w_v^BF16 - w_v^hat) . h^hat + w_v^BF16 . (h^BF16 - h^hat)`:
+///
+/// ```text
+/// b_v = round_up(row_err_l2_upper[v] * hidden_norm_l2_upper
+///              + row_norm_l2_upper[v] * hidden_drift_l2_upper
+///              + extra_logit_ulp_upper)
+/// ```
+///
+/// Every rival `v != top_token` with `add_up(approx_logits[v], b_v) < sub_down(approx_logits[top_token], b_top)`
+/// is provably eliminated with zero BF16 reads. Any surviving shortlist rival is optionally
+/// tested by pairwise differential contradiction using `pairwise_diff_norm_fn(top_token, v)`
+/// (`>= ||w_top^BF16 - w_v^BF16||_2`):
+///
+/// ```text
+/// sub_down(z_hat[top], z_hat[v]) > round_up((e_top + e_v) * ||h_hat||_2
+///                                         + ||w_top - w_v||_2 * delta_h
+///                                         + 2 * extra_logit_ulp_upper)
+/// ```
+///
+/// Grammar-masked `-Inf` rivals are skipped cleanly and counted as eliminated without
+/// refinement.
+///
+/// # Errors
+/// Fails closed with [`MarginCertError`] if slice lengths mismatch, no finite unmasked
+/// logits exist, any logit is `NaN` or `+Inf`, any scalar or per-row bound is non-finite
+/// or negative, `pairwise_diff_norm_fn` returns a non-finite or negative value, or
+/// directed-rounding `f64` arithmetic overflows.
+pub fn certify_pairwise_witness_argmax(
+    approx_logits: &[f32],
+    row_err_l2_upper: &[f32],
+    row_norm_l2_upper: &[f32],
+    hidden_norm_l2_upper: f64,
+    hidden_drift_l2_upper: f64,
+    extra_logit_ulp_upper: f64,
+    pairwise_diff_norm_fn: Option<&dyn Fn(usize, usize) -> f64>,
+) -> Result<PairwiseWitnessCert, MarginCertError> {
+    let n = approx_logits.len();
+    if n != row_err_l2_upper.len() || n != row_norm_l2_upper.len() {
+        return Err(MarginCertError::LengthMismatch {
+            logits_len: n,
+            err_bounds_len: row_err_l2_upper.len(),
+            norm_bounds_len: row_norm_l2_upper.len(),
+        });
+    }
+    if n == 0 {
+        return Err(MarginCertError::EmptyInput);
+    }
+    if !hidden_norm_l2_upper.is_finite()
+        || hidden_norm_l2_upper < 0.0
+        || !hidden_drift_l2_upper.is_finite()
+        || hidden_drift_l2_upper < 0.0
+        || !extra_logit_ulp_upper.is_finite()
+        || extra_logit_ulp_upper < 0.0
+    {
+        return Err(MarginCertError::InvalidScalarBound);
+    }
+
+    let h_norm = if hidden_norm_l2_upper == 0.0 {
+        0.0
+    } else {
+        hidden_norm_l2_upper
+    };
+    let h_drift = if hidden_drift_l2_upper == 0.0 {
+        0.0
+    } else {
+        hidden_drift_l2_upper
+    };
+    let extra_ulp = if extra_logit_ulp_upper == 0.0 {
+        0.0
+    } else {
+        extra_logit_ulp_upper
+    };
+
+    // Single validation + argmax pass (smallest index wins exact ties, matching `top2_finite_logits`).
+    let mut best: Option<(usize, f32)> = None;
+    for v in 0..n {
+        let val = approx_logits[v];
+        if val.is_nan() || val == f32::INFINITY {
+            return Err(MarginCertError::NonFiniteLogit { index: v });
+        }
+        let err = row_err_l2_upper[v];
+        let norm = row_norm_l2_upper[v];
+        if !err.is_finite() || err < 0.0 || !norm.is_finite() || norm < 0.0 {
+            return Err(MarginCertError::InvalidRowBound { index: v });
+        }
+        if val == f32::NEG_INFINITY {
+            continue;
+        }
+        if best.is_none_or(|(_, best_val)| val > best_val) {
+            best = Some((v, val));
+        }
+    }
+
+    let Some((top_token, top_logit)) = best else {
+        return Err(MarginCertError::EmptyInput);
+    };
+
+    let b_top = row_logit_error_upper(
+        row_err_l2_upper[top_token],
+        row_norm_l2_upper[top_token],
+        h_norm,
+        h_drift,
+        extra_ulp,
+    )
+    .ok_or(MarginCertError::ArithmeticOverflow)?;
+    let l_top = sub_down(f64::from(top_logit), b_top);
+    if !l_top.is_finite() {
+        return Err(MarginCertError::ArithmeticOverflow);
+    }
+
+    let err_top = if row_err_l2_upper[top_token] == 0.0 {
+        0.0
+    } else {
+        f64::from(row_err_l2_upper[top_token])
+    };
+    let two_ulp = mul_up(2.0, extra_ulp);
+
+    let mut witness_indices = Vec::new();
+    let mut zero_refinement_eliminated = 0usize;
+
+    for v in 0..n {
+        if v == top_token {
+            continue;
+        }
+        let val = approx_logits[v];
+        if val == f32::NEG_INFINITY {
+            zero_refinement_eliminated += 1;
+            continue;
+        }
+
+        let b_v = row_logit_error_upper(
+            row_err_l2_upper[v],
+            row_norm_l2_upper[v],
+            h_norm,
+            h_drift,
+            extra_ulp,
+        )
+        .ok_or(MarginCertError::ArithmeticOverflow)?;
+        let u_v = add_up(f64::from(val), b_v);
+        if !u_v.is_finite() {
+            return Err(MarginCertError::ArithmeticOverflow);
+        }
+
+        // Row-wise interval elimination: exact z_v <= u_v < l_top <= exact z_top.
+        if u_v < l_top {
+            zero_refinement_eliminated += 1;
+            continue;
+        }
+
+        // Optional pairwise differential contradiction for surviving shortlist rivals.
+        if let Some(diff_fn) = pairwise_diff_norm_fn {
+            let diff_norm_raw = diff_fn(top_token, v);
+            if !diff_norm_raw.is_finite() || diff_norm_raw < 0.0 {
+                return Err(MarginCertError::InvalidPairwiseDiffNorm {
+                    top_index: top_token,
+                    rival_index: v,
+                });
+            }
+            let diff_norm = if diff_norm_raw == 0.0 {
+                0.0
+            } else {
+                diff_norm_raw
+            };
+            let err_v = if row_err_l2_upper[v] == 0.0 {
+                0.0
+            } else {
+                f64::from(row_err_l2_upper[v])
+            };
+            let margin_lo = sub_down(f64::from(top_logit), f64::from(val));
+            let err_sum = add_up(err_top, err_v);
+            let weight_term = mul_up(err_sum, h_norm);
+            let drift_term = mul_up(diff_norm, h_drift);
+            let pair_bound = add_up(add_up(weight_term, drift_term), two_ulp);
+            if margin_lo.is_finite() && pair_bound.is_finite() && margin_lo > pair_bound {
+                zero_refinement_eliminated += 1;
+                continue;
+            }
+        }
+
+        witness_indices.push(v);
+    }
+
+    let certified_exact = witness_indices.is_empty();
+    Ok(PairwiseWitnessCert {
+        top_token,
+        certified_exact,
+        witness_indices,
+        zero_refinement_eliminated,
+    })
+}
+
+/// Select the provably BF16-exact argmax from `{top_token} U witness_indices`.
+///
+/// Verifies that every required candidate in `{top_token} U witness_indices` is present
+/// in `exact_logits_for_candidates`, carries a finite `f32` logit, and has no conflicting
+/// duplicate entries. Breaks exact ties deterministically to the smallest token index
+/// (matching [`top2_finite_logits`] and [`crate::sampler::argmax_first_wins_f32`]).
+///
+/// Returns `None` (fail-closed) if any required candidate is missing, non-finite, or
+/// duplicated with conflicting values.
+#[must_use]
+pub fn select_exact_from_witnesses(
+    top_token: usize,
+    witness_indices: &[usize],
+    exact_logits_for_candidates: &[(usize, f32)],
+) -> Option<usize> {
+    let mut exact_map: HashMap<usize, Option<f32>> =
+        HashMap::with_capacity(exact_logits_for_candidates.len());
+    for &(id, val) in exact_logits_for_candidates {
+        match exact_map.entry(id) {
+            Entry::Vacant(slot) => {
+                slot.insert(val.is_finite().then_some(val));
+            }
+            Entry::Occupied(mut slot) => {
+                let consistent = match *slot.get() {
+                    Some(prev) if val.is_finite() && prev == val => Some(prev),
+                    _ => None,
+                };
+                slot.insert(consistent);
+            }
+        }
+    }
+
+    let mut best: Option<(usize, f32)> = None;
+    for candidate in std::iter::once(top_token).chain(witness_indices.iter().copied()) {
+        let val = (*exact_map.get(&candidate)?)?;
+        best = match best {
+            None => Some((candidate, val)),
+            Some((best_id, best_val))
+                if val > best_val || (val == best_val && candidate < best_id) =>
+            {
+                Some((candidate, val))
+            }
+            Some(prev) => Some(prev),
+        };
+    }
+
+    best.map(|(id, _)| id)
+}
+
+// ── Theorem 7: Contrapositive-TopK-MoE Router Certification ───────────────────
+
+/// Result of contrapositive MoE top-`k` router exactness certification (Theorem 7).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MoeTopKCert {
+    /// Deterministic top-`k` expert indices from `approx_gate_logits` (descending gate logit,
+    /// tie-broken to smallest expert index).
+    pub topk_indices: Vec<usize>,
+    /// `true` iff `l_in > u_out`, certifying the exact BF16 top-`k` expert set equals `topk_indices`.
+    pub certified_exact: bool,
+    /// Sound lower bound `min_{i in S_k} sub_down(g_hat[i], b_i)` across selected experts.
+    pub l_in: f64,
+    /// Sound upper bound `max_{j not in S_k} add_up(g_hat[j], b_j)` across unselected experts
+    /// (`-Inf` when `k == num_experts`).
+    pub u_out: f64,
+    /// Selected experts in `S_k` with `l_i <= u_out` that could potentially drop out of top-`k`.
+    ///
+    /// Every expert in `S_k \ witness_in` is provably locked IN to the exact BF16 top-`k` set.
+    pub witness_in: Vec<usize>,
+    /// Unselected experts outside `S_k` with `u_j >= l_in` that could potentially enter top-`k`.
+    ///
+    /// Every expert outside `S_k U witness_out` is provably locked OUT of the exact BF16 top-`k` set.
+    pub witness_out: Vec<usize>,
+}
+
+/// Certify exact BF16 MoE top-`k` expert routing via DeMorgan contrapositive interval
+/// separation (Theorem 7).
+///
+/// Computes a sound outward-rounded per-expert gate-logit error bound `b_e`:
+///
+/// ```text
+/// b_e = round_up(expert_err_l2_upper[e] * input_norm_l2_upper
+///              + expert_norm_l2_upper[e] * input_drift_l2_upper
+///              + extra_ulp_upper)
+/// ```
+///
+/// Let `S_k` be the deterministic top-`k` experts of `approx_gate_logits`,
+/// `l_in = min_{i in S_k} sub_down(g_hat[i], b_i)`, and
+/// `u_out = max_{j not in S_k} add_up(g_hat[j], b_j)` (`-Inf` when `k == E`).
+/// Whenever `l_in > u_out`, every `i in S_k` strictly dominates every `j not in S_k`
+/// under exact BF16 evaluation (`certified_exact = true`, zero BF16 router reads required).
+/// Otherwise, refining only `witness_in U witness_out` in BF16 guarantees 100% exact top-`k`
+/// expert selection because all other experts are provably locked in or out.
+///
+/// # Errors
+/// Fails closed with [`MarginCertError`] if slice lengths mismatch, input is empty,
+/// `k == 0` or `k > num_experts`, any scalar or per-expert bound is non-finite or negative,
+/// any gate logit is non-finite (`NaN` or `±Inf`), or directed-rounding `f64` arithmetic overflows.
+pub fn certify_moe_topk_routing(
+    approx_gate_logits: &[f32],
+    k: usize,
+    expert_err_l2_upper: &[f32],
+    expert_norm_l2_upper: &[f32],
+    input_norm_l2_upper: f64,
+    input_drift_l2_upper: f64,
+    extra_ulp_upper: f64,
+) -> Result<MoeTopKCert, MarginCertError> {
+    let num_experts = approx_gate_logits.len();
+    if num_experts != expert_err_l2_upper.len() || num_experts != expert_norm_l2_upper.len() {
+        return Err(MarginCertError::LengthMismatch {
+            logits_len: num_experts,
+            err_bounds_len: expert_err_l2_upper.len(),
+            norm_bounds_len: expert_norm_l2_upper.len(),
+        });
+    }
+    if num_experts == 0 {
+        return Err(MarginCertError::EmptyInput);
+    }
+    if k == 0 || k > num_experts {
+        return Err(MarginCertError::InvalidTopK { k, num_experts });
+    }
+    if !input_norm_l2_upper.is_finite()
+        || input_norm_l2_upper < 0.0
+        || !input_drift_l2_upper.is_finite()
+        || input_drift_l2_upper < 0.0
+        || !extra_ulp_upper.is_finite()
+        || extra_ulp_upper < 0.0
+    {
+        return Err(MarginCertError::InvalidScalarBound);
+    }
+
+    let x_norm = if input_norm_l2_upper == 0.0 {
+        0.0
+    } else {
+        input_norm_l2_upper
+    };
+    let x_drift = if input_drift_l2_upper == 0.0 {
+        0.0
+    } else {
+        input_drift_l2_upper
+    };
+    let extra_ulp = if extra_ulp_upper == 0.0 {
+        0.0
+    } else {
+        extra_ulp_upper
+    };
+
+    let mut bounds = Vec::with_capacity(num_experts);
+    for e in 0..num_experts {
+        let g = approx_gate_logits[e];
+        if !g.is_finite() {
+            return Err(MarginCertError::NonFiniteLogit { index: e });
+        }
+        let err = expert_err_l2_upper[e];
+        let norm = expert_norm_l2_upper[e];
+        if !err.is_finite() || err < 0.0 || !norm.is_finite() || norm < 0.0 {
+            return Err(MarginCertError::InvalidRowBound { index: e });
+        }
+        let b_e = row_logit_error_upper(err, norm, x_norm, x_drift, extra_ulp)
+            .ok_or(MarginCertError::ArithmeticOverflow)?;
+        let g_f64 = f64::from(g);
+        let lo = sub_down(g_f64, b_e);
+        let hi = add_up(g_f64, b_e);
+        if !lo.is_finite() || !hi.is_finite() {
+            return Err(MarginCertError::ArithmeticOverflow);
+        }
+        bounds.push((lo, hi));
+    }
+
+    // Deterministic descending value sort with smallest-index tie-breaking (`-0.0 == +0.0`).
+    let mut order: Vec<usize> = (0..num_experts).collect();
+    order.sort_by(|&a, &b| {
+        approx_gate_logits[b]
+            .partial_cmp(&approx_gate_logits[a])
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| a.cmp(&b))
+    });
+
+    let topk_indices = order[..k].to_vec();
+    let out_indices = &order[k..];
+
+    let l_in = topk_indices
+        .iter()
+        .map(|&i| bounds[i].0)
+        .fold(f64::INFINITY, f64::min);
+    let u_out = out_indices
+        .iter()
+        .map(|&j| bounds[j].1)
+        .fold(f64::NEG_INFINITY, f64::max);
+
+    if l_in > u_out {
+        Ok(MoeTopKCert {
+            topk_indices,
+            certified_exact: true,
+            l_in,
+            u_out,
+            witness_in: Vec::new(),
+            witness_out: Vec::new(),
+        })
+    } else {
+        let witness_in = topk_indices
+            .iter()
+            .copied()
+            .filter(|&i| bounds[i].0 <= u_out)
+            .collect();
+        let witness_out = out_indices
+            .iter()
+            .copied()
+            .filter(|&j| bounds[j].1 >= l_in)
+            .collect();
+        Ok(MoeTopKCert {
+            topk_indices,
+            certified_exact: false,
+            l_in,
+            u_out,
+            witness_in,
+            witness_out,
+        })
+    }
+}
+
+// ── Theorem 8: Strong-Inductive Stride-W Layer Error Propagation ──────────────
+
+/// Per-block strong-inductive transition, injection, and curvature certificate for
+/// stride-`W` Duhamel block composition (Theorem 8).
+///
+/// Captures the exact composed transition spectral norm `psi_b >= ||prod_{j in b} A_j||_2`
+/// across a stride-`W` block of Transformer layers (avoiding the pessimistic 1-step
+/// Bernoulli product `prod_{j in b} (1 + L_j)`), together with intra-block quantization
+/// error injection and the second-order Taylor remainder curvature bound `H_b`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct StrideBlockCert {
+    /// Sound upper bound on the composed stride-`W` transition spectral norm `||prod_{j in b} A_j||_2`.
+    pub composed_transition_norm_upper: f64,
+    /// Sound upper bound on quantization error injected within block `b` (propagated to block exit).
+    pub intra_block_injection_upper: f64,
+    /// Sound upper bound `H_b` on the block's second-derivative curvature norm for `0.5 * H_b * delta^2`.
+    pub quadratic_curvature_upper: f64,
+}
+
+impl StrideBlockCert {
+    fn is_valid(&self) -> bool {
+        self.composed_transition_norm_upper.is_finite()
+            && self.composed_transition_norm_upper >= 0.0
+            && self.intra_block_injection_upper.is_finite()
+            && self.intra_block_injection_upper >= 0.0
+            && self.quadratic_curvature_upper.is_finite()
+            && self.quadratic_curvature_upper >= 0.0
+    }
+}
+
+/// Propagate a residual-stream Euclidean drift upper bound across stride-`W` composed
+/// layer blocks via strong induction (Theorem 8).
+///
+/// Applies the strictly outward-rounded `f64` block recurrence:
+///
+/// ```text
+/// delta_{b+1} = round_up(psi_b * delta_b + inj_b + 0.5 * curv_b * delta_b^2)
+/// ```
+///
+/// Returns `None` (fail-closed) if `initial_drift_upper` or any block parameter is
+/// non-finite or negative, or if any intermediate or output bound overflows `f64`.
+#[must_use]
+pub fn propagate_stride_w_error_upper(
+    initial_drift_upper: f64,
+    blocks: &[StrideBlockCert],
+) -> Option<f64> {
+    if !initial_drift_upper.is_finite() || initial_drift_upper < 0.0 {
+        return None;
+    }
+
+    let mut delta = if initial_drift_upper == 0.0 {
+        0.0
+    } else {
+        initial_drift_upper
+    };
+
+    for block in blocks {
+        if !block.is_valid() {
+            return None;
+        }
+        let psi = if block.composed_transition_norm_upper == 0.0 {
+            0.0
+        } else {
+            block.composed_transition_norm_upper
+        };
+        let inj = if block.intra_block_injection_upper == 0.0 {
+            0.0
+        } else {
+            block.intra_block_injection_upper
+        };
+        let curv = if block.quadratic_curvature_upper == 0.0 {
+            0.0
+        } else {
+            block.quadratic_curvature_upper
+        };
+
+        let linear = mul_up(psi, delta);
+        let quad = if curv == 0.0 || delta == 0.0 {
+            0.0
+        } else {
+            let half_curv = mul_up(0.5, curv);
+            let delta_sq = mul_up(delta, delta);
+            mul_up(half_curv, delta_sq)
+        };
+        let next = add_up(add_up(linear, inj), quad);
+        if !next.is_finite() || next < 0.0 {
+            return None;
+        }
+        delta = next;
+    }
+
+    Some(delta)
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<LayerDriftEnvelope>();
@@ -1636,6 +2285,10 @@ const _: () = {
     assert_send_sync::<CertifiedMarginProfile>();
     assert_send_sync::<MarginCertDecision>();
     assert_send_sync::<BatchMarginTracker>();
+    assert_send_sync::<MarginCertError>();
+    assert_send_sync::<PairwiseWitnessCert>();
+    assert_send_sync::<MoeTopKCert>();
+    assert_send_sync::<StrideBlockCert>();
 };
 
 #[cfg(test)]
@@ -3272,5 +3925,1029 @@ mod tests {
         assert_eq!(CertifiedMarginProfile::new(-0.1, None), None);
         assert_eq!(CertifiedMarginProfile::new(f64::NAN, None), None);
         assert_eq!(CertifiedMarginProfile::new(f64::MAX, None), None);
+    }
+
+    fn dot_f64(a: &[f64], b: &[f64]) -> f64 {
+        a.iter().zip(b.iter()).map(|(x, y)| x * y).sum()
+    }
+
+    fn matmul(a: &[Vec<f64>], b: &[Vec<f64>]) -> Vec<Vec<f64>> {
+        let rows = a.len();
+        let mid = b.len();
+        let cols = b[0].len();
+        let mut out = vec![vec![0.0_f64; cols]; rows];
+        for i in 0..rows {
+            for k in 0..mid {
+                let aik = a[i][k];
+                for j in 0..cols {
+                    out[i][j] += aik * b[k][j];
+                }
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn pairwise_witness_argmax_500_adversarial_trials_zero_false_positives() {
+        let mut rng = SplitMix64(0x600d_b00c_0006_0500);
+        let mut certified_rowwise = 0usize;
+        let mut certified_pairwise_only = 0usize;
+        let mut uncertified_with_witnesses = 0usize;
+        let mut pairwise_extra_eliminations = 0usize;
+
+        for trial in 0..560 {
+            let vocab = 32usize;
+            let dim = 16usize;
+
+            // Construct concrete BF16 head weights, quantized weights, exact hidden state, and approx hidden state.
+            let h_hat: Vec<f64> = (0..dim).map(|_| rng.next_signed() * 1.5).collect();
+            let h_drift_scale = match trial % 4 {
+                0 => 0.0, // exact-body / quant-head regime
+                1 => 0.02,
+                2 => 0.25, // correlated-row regime where pairwise diff shines
+                _ => 0.08,
+            };
+            let dh: Vec<f64> = (0..dim)
+                .map(|_| rng.next_signed() * h_drift_scale)
+                .collect();
+            let h_bf16: Vec<f64> = h_hat.iter().zip(dh.iter()).map(|(a, b)| a + b).collect();
+
+            // Shared base direction in regime 2 creates correlated rows with small ||w_top - w_v||_2
+            // even though ||w_v||_2 is large!
+            let base_row: Vec<f64> = (0..dim).map(|_| rng.next_signed() * 2.0).collect();
+
+            let mut w_bf16 = Vec::with_capacity(vocab);
+            let mut w_hat = Vec::with_capacity(vocab);
+            let mut row_err_upper = Vec::with_capacity(vocab);
+            let mut row_norm_upper = Vec::with_capacity(vocab);
+            let mut approx_logits = Vec::with_capacity(vocab);
+            let mut exact_logits = Vec::with_capacity(vocab);
+
+            let err_scale = match (trial / 4) % 4 {
+                0 => 1e-4,
+                1 => 2e-2,
+                2 => 8e-2,
+                _ => 0.25,
+            };
+
+            for v in 0..vocab {
+                let wb: Vec<f64> = if trial % 4 == 2 {
+                    base_row
+                        .iter()
+                        .map(|&b| b + rng.next_signed() * 0.12)
+                        .collect()
+                } else {
+                    (0..dim).map(|_| rng.next_signed() * 1.8).collect()
+                };
+                let dw: Vec<f64> = (0..dim).map(|_| rng.next_signed() * err_scale).collect();
+                let wq: Vec<f64> = wb.iter().zip(dw.iter()).map(|(a, b)| a - b).collect();
+
+                let exact_z = dot_f64(&wb, &h_bf16);
+                let approx_z_f64 = dot_f64(&wq, &h_hat);
+                let approx_z_f32 = approx_z_f64 as f32;
+
+                // Grammar-mask a subset of tokens in regime 3 (leaving at least 4 finite).
+                let is_masked = trial % 4 == 3 && v >= 4 && v % 5 == 0;
+                if is_masked {
+                    approx_logits.push(f32::NEG_INFINITY);
+                    exact_logits.push(f32::NEG_INFINITY);
+                } else {
+                    approx_logits.push(approx_z_f32);
+                    exact_logits.push(exact_z as f32);
+                }
+
+                // Sound f32 upper bounds on ||w_v^BF16 - w_v^approx||_2 and ||w_v^BF16||_2.
+                let err_u = f64_to_f32_up(l2_diff(&wb, &wq).next_up().next_up()).unwrap();
+                let norm_u = f64_to_f32_up(l2_norm(&wb).next_up().next_up()).unwrap();
+                row_err_upper.push(err_u);
+                row_norm_upper.push(norm_u);
+                w_bf16.push(wb);
+                w_hat.push(wq);
+            }
+
+            // Cover f64->f32 cast error on approx_logits and exact_logits inside extra_logit_ulp_upper.
+            let mut max_cast_err = 0.0_f64;
+            for v in 0..vocab {
+                if approx_logits[v].is_finite() {
+                    let exact_z = dot_f64(&w_bf16[v], &h_bf16);
+                    let approx_z = dot_f64(&w_hat[v], &h_hat);
+                    let cast_err = (f64::from(approx_logits[v]) - approx_z).abs()
+                        + (f64::from(exact_logits[v]) - exact_z).abs();
+                    max_cast_err = max_cast_err.max(cast_err);
+                }
+            }
+            let extra_ulp = add_up(max_cast_err, 1e-6);
+            let h_norm_upper = l2_norm(&h_hat).next_up().next_up();
+            let h_drift_upper = if h_drift_scale == 0.0 {
+                0.0
+            } else {
+                l2_norm(&dh).next_up().next_up()
+            };
+
+            let cert_row = certify_pairwise_witness_argmax(
+                &approx_logits,
+                &row_err_upper,
+                &row_norm_upper,
+                h_norm_upper,
+                h_drift_upper,
+                extra_ulp,
+                None,
+            )
+            .expect("valid trial inputs must certify or produce witnesses");
+
+            let diff_fn = |t: usize, v: usize| l2_diff(&w_bf16[t], &w_bf16[v]).next_up().next_up();
+            let cert_pair = certify_pairwise_witness_argmax(
+                &approx_logits,
+                &row_err_upper,
+                &row_norm_upper,
+                h_norm_upper,
+                h_drift_upper,
+                extra_ulp,
+                Some(&diff_fn),
+            )
+            .expect("valid pairwise trial inputs must succeed");
+
+            assert_eq!(cert_row.top_token, cert_pair.top_token);
+            assert_eq!(
+                cert_row.top_token as u32,
+                argmax_first_wins_f32(&approx_logits)
+            );
+            assert_eq!(
+                1 + cert_row.witness_indices.len() + cert_row.zero_refinement_eliminated,
+                vocab
+            );
+            assert_eq!(
+                1 + cert_pair.witness_indices.len() + cert_pair.zero_refinement_eliminated,
+                vocab
+            );
+            assert_eq!(
+                cert_row.certified_exact,
+                cert_row.witness_indices.is_empty()
+            );
+            assert_eq!(
+                cert_pair.certified_exact,
+                cert_pair.witness_indices.is_empty()
+            );
+            assert!(
+                cert_pair.witness_indices.len() <= cert_row.witness_indices.len(),
+                "pairwise contraction must never enlarge witness set"
+            );
+            pairwise_extra_eliminations +=
+                cert_row.witness_indices.len() - cert_pair.witness_indices.len();
+
+            if cert_row.certified_exact {
+                certified_rowwise += 1;
+            } else if cert_pair.certified_exact {
+                certified_pairwise_only += 1;
+            } else {
+                uncertified_with_witnesses += 1;
+            }
+
+            let true_argmax = argmax_first_wins_f32(&exact_logits) as usize;
+
+            // 1. Concrete exact BF16 soundness (zero false positives) for BOTH row-wise & pairwise.
+            for cert in [&cert_row, &cert_pair] {
+                if cert.certified_exact {
+                    assert_eq!(
+                        cert.top_token, true_argmax,
+                        "trial {trial}: certified argmax disagreed with true BF16 argmax"
+                    );
+                } else {
+                    assert!(
+                        true_argmax == cert.top_token
+                            || cert.witness_indices.contains(&true_argmax),
+                        "trial {trial}: true BF16 argmax {true_argmax} escaped {{top={}, witnesses={:?}}}",
+                        cert.top_token,
+                        cert.witness_indices
+                    );
+                }
+
+                // Selective refinement using ONLY `{top_token} U witness_indices` must recover exact BF16 argmax!
+                let mut shortlist = Vec::with_capacity(1 + cert.witness_indices.len());
+                shortlist.push((cert.top_token, exact_logits[cert.top_token]));
+                for &w_idx in &cert.witness_indices {
+                    shortlist.push((w_idx, exact_logits[w_idx]));
+                }
+                let refined =
+                    select_exact_from_witnesses(cert.top_token, &cert.witness_indices, &shortlist)
+                        .expect("complete finite witness shortlist must select exact argmax");
+                assert_eq!(
+                    refined, true_argmax,
+                    "trial {trial}: witness shortlist selection missed true BF16 argmax"
+                );
+            }
+
+            // 2. Worst-case adversarial scalar perturbation for row-wise certified trials:
+            // push top_token down by its bound b_top and EVERY unmasked rival up by its bound b_v!
+            if cert_row.certified_exact {
+                let b_top = row_logit_error_upper(
+                    row_err_upper[cert_row.top_token],
+                    row_norm_upper[cert_row.top_token],
+                    h_norm_upper,
+                    h_drift_upper,
+                    extra_ulp,
+                )
+                .unwrap();
+                let top_worst = f64::from(approx_logits[cert_row.top_token]) - b_top;
+                for v in 0..vocab {
+                    if v == cert_row.top_token || approx_logits[v] == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    let b_v = row_logit_error_upper(
+                        row_err_upper[v],
+                        row_norm_upper[v],
+                        h_norm_upper,
+                        h_drift_upper,
+                        extra_ulp,
+                    )
+                    .unwrap();
+                    let rival_worst = f64::from(approx_logits[v]) + b_v;
+                    assert!(
+                        top_worst > rival_worst,
+                        "trial {trial} rival {v}: adversarial worst-case flipped row-wise certified argmax"
+                    );
+                }
+            }
+
+            // 3. Adversarial hidden-drift perturbation for pairwise certified trials:
+            // align delta_h directly along (w_v - w_top) to maximize (z_v - z_top)!
+            if cert_pair.certified_exact {
+                let t = cert_pair.top_token;
+                for v in 0..vocab {
+                    if v == t || approx_logits[v] == f32::NEG_INFINITY {
+                        continue;
+                    }
+                    let diff_norm = l2_diff(&w_bf16[t], &w_bf16[v]);
+                    let worst_pair_shift =
+                        (f64::from(row_err_upper[t]) + f64::from(row_err_upper[v])) * h_norm_upper
+                            + diff_norm * h_drift_upper
+                            + 2.0 * extra_ulp;
+                    let approx_gap = f64::from(approx_logits[t]) - f64::from(approx_logits[v]);
+                    assert!(
+                        approx_gap > worst_pair_shift,
+                        "trial {trial} rival {v}: adversarial pairwise shift flipped certified argmax"
+                    );
+                }
+            }
+        }
+
+        // Anti-vacuity checks across all certification regimes.
+        assert!(
+            certified_rowwise > 50,
+            "certified_rowwise={certified_rowwise}"
+        );
+        assert!(
+            uncertified_with_witnesses > 50,
+            "uncertified_with_witnesses={uncertified_with_witnesses}"
+        );
+        assert!(
+            pairwise_extra_eliminations > 50,
+            "pairwise differential contradiction must eliminate extra rivals (got {pairwise_extra_eliminations}, pairwise_only_certs={certified_pairwise_only})"
+        );
+    }
+
+    #[test]
+    fn pairwise_witness_argmax_and_select_exact_edge_and_fail_closed_cases() {
+        // Grammar-masked -Inf rivals are cleanly skipped; single unmasked token certifies exact.
+        let masked_cert = certify_pairwise_witness_argmax(
+            &[f32::NEG_INFINITY, 2.5, f32::NEG_INFINITY, f32::NEG_INFINITY],
+            &[0.1, 0.2, 0.3, 0.4],
+            &[1.0, 1.0, 1.0, 1.0],
+            3.0,
+            0.5,
+            1e-4,
+            None,
+        )
+        .expect("single finite token with grammar-masked rivals must certify");
+        assert_eq!(masked_cert.top_token, 1);
+        assert!(masked_cert.certified_exact);
+        assert!(masked_cert.witness_indices.is_empty());
+        assert_eq!(masked_cert.zero_refinement_eliminated, 3);
+
+        // Exact tie with zero error must NOT certify (smallest index is top_token; tied rival is witness).
+        let tie_cert = certify_pairwise_witness_argmax(
+            &[1.0, 4.0, 4.0, -2.0],
+            &[0.0; 4],
+            &[1.0; 4],
+            2.0,
+            0.0,
+            0.0,
+            Some(&|_, _| 0.0),
+        )
+        .expect("exact tie with finite bounds must return witness set");
+        assert_eq!(tie_cert.top_token, 1);
+        assert!(!tie_cert.certified_exact);
+        assert_eq!(tie_cert.witness_indices, vec![2]);
+        assert_eq!(tie_cert.zero_refinement_eliminated, 2);
+
+        // Fail-closed error checks
+        assert_eq!(
+            certify_pairwise_witness_argmax(&[], &[], &[], 1.0, 0.0, 0.0, None),
+            Err(MarginCertError::EmptyInput)
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[f32::NEG_INFINITY, f32::NEG_INFINITY],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::EmptyInput)
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(&[1.0, 2.0], &[0.1], &[1.0, 1.0], 1.0, 0.0, 0.0, None),
+            Err(MarginCertError::LengthMismatch {
+                logits_len: 2,
+                err_bounds_len: 1,
+                norm_bounds_len: 2,
+            })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[1.0, f32::NAN],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::NonFiniteLogit { index: 1 })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[f32::INFINITY, 1.0],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::NonFiniteLogit { index: 0 })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[1.0, 2.0],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                -0.1,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::InvalidScalarBound)
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[1.0, 2.0],
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                1.0,
+                f64::NAN,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::InvalidScalarBound)
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[1.0, 2.0],
+                &[0.0, -0.01],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::InvalidRowBound { index: 1 })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[2.0, 1.9],
+                &[0.5, 0.5],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                Some(&|_, _| f64::NAN)
+            ),
+            Err(MarginCertError::InvalidPairwiseDiffNorm {
+                top_index: 0,
+                rival_index: 1,
+            })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[2.0, 1.9],
+                &[0.5, 0.5],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0,
+                Some(&|_, _| -1.0)
+            ),
+            Err(MarginCertError::InvalidPairwiseDiffNorm {
+                top_index: 0,
+                rival_index: 1,
+            })
+        );
+        assert_eq!(
+            certify_pairwise_witness_argmax(
+                &[2.0, 1.0],
+                &[f32::MAX, 0.0],
+                &[1.0, 1.0],
+                f64::MAX,
+                0.0,
+                0.0,
+                None
+            ),
+            Err(MarginCertError::ArithmeticOverflow)
+        );
+
+        // `select_exact_from_witnesses` correctness, deterministic tie-breaking, and fail-closed checks
+        assert_eq!(
+            select_exact_from_witnesses(3, &[1, 5], &[(5, 2.0), (1, 2.0), (3, 1.5)]),
+            Some(1)
+        );
+        assert_eq!(select_exact_from_witnesses(4, &[], &[(4, -0.5)]), Some(4));
+        // Duplicate with identical value is accepted; conflicting duplicate fails closed.
+        assert_eq!(
+            select_exact_from_witnesses(2, &[7], &[(2, 1.0), (2, 1.0), (7, 1.2)]),
+            Some(7)
+        );
+        assert_eq!(
+            select_exact_from_witnesses(2, &[7], &[(2, 1.0), (2, 1.5), (7, 1.2)]),
+            None
+        );
+        // Missing top_token or missing witness fails closed.
+        assert_eq!(select_exact_from_witnesses(2, &[7], &[(7, 1.2)]), None);
+        assert_eq!(select_exact_from_witnesses(2, &[7], &[(2, 1.2)]), None);
+        // Non-finite required candidates (NaN, +Inf, -Inf) fail closed.
+        assert_eq!(
+            select_exact_from_witnesses(2, &[7], &[(2, 1.0), (7, f32::NAN)]),
+            None
+        );
+        assert_eq!(
+            select_exact_from_witnesses(2, &[7], &[(2, f32::INFINITY), (7, 1.0)]),
+            None
+        );
+        assert_eq!(
+            select_exact_from_witnesses(2, &[7], &[(2, 1.0), (7, f32::NEG_INFINITY)]),
+            None
+        );
+    }
+
+    #[test]
+    fn moe_topk_routing_256_experts_soundness_and_witness_locking() {
+        let mut rng = SplitMix64(0x0256_0008_c047_7007);
+        let num_experts = 256usize;
+        let mut certified_trials = 0usize;
+        let mut uncertified_trials = 0usize;
+        let mut partial_lock_trials = 0usize;
+
+        for trial in 0..320 {
+            let k = match trial % 4 {
+                0 | 1 => 8,
+                2 => 2,
+                _ => 1,
+            };
+
+            let mut approx_logits = Vec::with_capacity(num_experts);
+            let mut expert_err = Vec::with_capacity(num_experts);
+            let mut expert_norm = Vec::with_capacity(num_experts);
+
+            for e in 0..num_experts {
+                // Inject clear high-logit leaders on half the trials so both certified and
+                // partial-lock uncertified regimes are thoroughly exercised.
+                let base = if trial % 2 == 0 && e < k {
+                    4.0 + (k - e) as f64 * 0.5 + rng.next_signed() * 0.2
+                } else {
+                    rng.next_signed() * 2.0
+                };
+                approx_logits.push(base as f32);
+                expert_err.push((0.005 + rng.next_signed().abs() * 0.04) as f32);
+                expert_norm.push((0.5 + rng.next_signed().abs() * 1.5) as f32);
+            }
+
+            let input_norm = 2.5;
+            let input_drift = match (trial / 4) % 4 {
+                0 => 0.0,
+                1 => 0.05,
+                2 => 0.35,
+                _ => 0.9,
+            };
+            let extra_ulp = 1e-5;
+
+            let cert = certify_moe_topk_routing(
+                &approx_logits,
+                k,
+                &expert_err,
+                &expert_norm,
+                input_norm,
+                input_drift,
+                extra_ulp,
+            )
+            .expect("valid 256-expert router trial must succeed");
+
+            assert_eq!(cert.topk_indices.len(), k);
+
+            // Compute per-expert true real-arithmetic error bounds b_e for worst-case perturbation.
+            let b_per_expert: Vec<f64> = (0..num_experts)
+                .map(|e| {
+                    f64::from(expert_err[e]) * input_norm
+                        + f64::from(expert_norm[e]) * input_drift
+                        + extra_ulp
+                })
+                .collect();
+
+            // Worst-case adversarial perturbation: push every i in S_k DOWN by b_i,
+            // and push every j not in S_k UP by b_j!
+            let mut worst_case_logits = vec![0.0_f64; num_experts];
+            let mut in_sk = vec![false; num_experts];
+            for &i in &cert.topk_indices {
+                in_sk[i] = true;
+            }
+            for e in 0..num_experts {
+                worst_case_logits[e] = if in_sk[e] {
+                    f64::from(approx_logits[e]) - b_per_expert[e]
+                } else {
+                    f64::from(approx_logits[e]) + b_per_expert[e]
+                };
+            }
+
+            let mut worst_order: Vec<usize> = (0..num_experts).collect();
+            worst_order.sort_by(|&a, &b| {
+                worst_case_logits[b]
+                    .partial_cmp(&worst_case_logits[a])
+                    .unwrap()
+                    .then_with(|| a.cmp(&b))
+            });
+            let mut worst_topk = worst_order[..k].to_vec();
+            worst_topk.sort_unstable();
+
+            let mut approx_topk_sorted = cert.topk_indices.clone();
+            approx_topk_sorted.sort_unstable();
+
+            if cert.certified_exact {
+                certified_trials += 1;
+                assert!(cert.l_in > cert.u_out);
+                assert!(cert.witness_in.is_empty());
+                assert!(cert.witness_out.is_empty());
+                assert_eq!(
+                    worst_topk, approx_topk_sorted,
+                    "trial {trial}: worst-case adversarial perturbation flipped certified MoE top-k!"
+                );
+
+                // Also verify 16 random bounded perturbations preserve exact top-k set.
+                for _ in 0..16 {
+                    let perturbed: Vec<f64> = (0..num_experts)
+                        .map(|e| f64::from(approx_logits[e]) + rng.next_signed() * b_per_expert[e])
+                        .collect();
+                    let mut ord: Vec<usize> = (0..num_experts).collect();
+                    ord.sort_by(|&a, &b| {
+                        perturbed[b]
+                            .partial_cmp(&perturbed[a])
+                            .unwrap()
+                            .then_with(|| a.cmp(&b))
+                    });
+                    let mut got = ord[..k].to_vec();
+                    got.sort_unstable();
+                    assert_eq!(
+                        got, approx_topk_sorted,
+                        "trial {trial}: random bounded perturbation flipped certified MoE top-k"
+                    );
+                }
+            } else {
+                uncertified_trials += 1;
+                assert!(cert.l_in <= cert.u_out);
+                assert!(!cert.witness_in.is_empty());
+                assert!(!cert.witness_out.is_empty());
+
+                if cert.witness_in.len() < k && cert.witness_out.len() < num_experts - k {
+                    partial_lock_trials += 1;
+                }
+
+                // Every expert in S_k \ witness_in MUST stay locked IN under worst-case perturbation!
+                for &i in &cert.topk_indices {
+                    if !cert.witness_in.contains(&i) {
+                        assert!(
+                            worst_topk.contains(&i),
+                            "trial {trial}: locked-in expert {i} dropped out under worst-case perturbation"
+                        );
+                    }
+                }
+                // Every expert in S_k^c \ witness_out MUST stay locked OUT under worst-case perturbation!
+                for (e, &is_in_sk) in in_sk.iter().enumerate() {
+                    if !is_in_sk && !cert.witness_out.contains(&e) {
+                        assert!(
+                            !worst_topk.contains(&e),
+                            "trial {trial}: locked-out expert {e} entered top-k under worst-case perturbation"
+                        );
+                    }
+                }
+
+                // Selective refinement of ONLY `witness_in U witness_out` recovers 100% exact BF16 top-k!
+                let mut locked_in: Vec<usize> = cert
+                    .topk_indices
+                    .iter()
+                    .copied()
+                    .filter(|i| !cert.witness_in.contains(i))
+                    .collect();
+                let mut candidates: Vec<usize> = cert
+                    .witness_in
+                    .iter()
+                    .chain(cert.witness_out.iter())
+                    .copied()
+                    .collect();
+                candidates.sort_by(|&a, &b| {
+                    worst_case_logits[b]
+                        .partial_cmp(&worst_case_logits[a])
+                        .unwrap()
+                        .then_with(|| a.cmp(&b))
+                });
+                let remaining = k - locked_in.len();
+                locked_in.extend_from_slice(&candidates[..remaining]);
+                locked_in.sort_unstable();
+                assert_eq!(
+                    locked_in, worst_topk,
+                    "trial {trial}: witness-only refinement disagreed with exact full top-k"
+                );
+            }
+        }
+
+        // Anti-vacuity assertions
+        assert!(certified_trials > 50, "certified_trials={certified_trials}");
+        assert!(
+            uncertified_trials > 50,
+            "uncertified_trials={uncertified_trials}"
+        );
+        assert!(
+            partial_lock_trials > 20,
+            "partial_lock_trials={partial_lock_trials}"
+        );
+
+        // Edge case: k == E always certifies exact with u_out == -Inf
+        let all_k = certify_moe_topk_routing(
+            &[0.1, -0.0, 0.0, 2.0],
+            4,
+            &[0.5; 4],
+            &[1.0; 4],
+            2.0,
+            1.0,
+            1e-3,
+        )
+        .expect("k == E must succeed");
+        assert!(all_k.certified_exact);
+        assert_eq!(all_k.u_out, f64::NEG_INFINITY);
+        assert!(all_k.witness_in.is_empty());
+        assert!(all_k.witness_out.is_empty());
+        // Check deterministic tie-breaking on -0.0 vs +0.0: index 1 (-0.0) precedes index 2 (+0.0)
+        assert_eq!(all_k.topk_indices, vec![3, 0, 1, 2]);
+
+        // Exact boundary tie at k-th / (k+1)-th with zero error must NOT certify
+        let boundary_tie = certify_moe_topk_routing(
+            &[5.0, 2.0, 2.0, 1.0],
+            2,
+            &[0.0; 4],
+            &[1.0; 4],
+            1.0,
+            0.0,
+            0.0,
+        )
+        .expect("exact boundary tie must return witness sets");
+        assert!(!boundary_tie.certified_exact);
+        assert_eq!(boundary_tie.topk_indices, vec![0, 1]);
+        assert_eq!(boundary_tie.witness_in, vec![1]);
+        assert_eq!(boundary_tie.witness_out, vec![2]);
+
+        // Fail-closed error checks
+        assert_eq!(
+            certify_moe_topk_routing(&[], 1, &[], &[], 1.0, 0.0, 0.0),
+            Err(MarginCertError::EmptyInput)
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, 2.0], 0, &[0.0, 0.0], &[1.0, 1.0], 1.0, 0.0, 0.0),
+            Err(MarginCertError::InvalidTopK {
+                k: 0,
+                num_experts: 2
+            })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, 2.0], 3, &[0.0, 0.0], &[1.0, 1.0], 1.0, 0.0, 0.0),
+            Err(MarginCertError::InvalidTopK {
+                k: 3,
+                num_experts: 2
+            })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, 2.0], 1, &[0.0], &[1.0, 1.0], 1.0, 0.0, 0.0),
+            Err(MarginCertError::LengthMismatch {
+                logits_len: 2,
+                err_bounds_len: 1,
+                norm_bounds_len: 2,
+            })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, f32::NAN], 1, &[0.0, 0.0], &[1.0, 1.0], 1.0, 0.0, 0.0),
+            Err(MarginCertError::NonFiniteLogit { index: 1 })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(
+                &[1.0, f32::NEG_INFINITY],
+                1,
+                &[0.0, 0.0],
+                &[1.0, 1.0],
+                1.0,
+                0.0,
+                0.0
+            ),
+            Err(MarginCertError::NonFiniteLogit { index: 1 })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, 2.0], 1, &[0.0, 0.0], &[1.0, -1.0], 1.0, 0.0, 0.0),
+            Err(MarginCertError::InvalidRowBound { index: 1 })
+        );
+        assert_eq!(
+            certify_moe_topk_routing(&[1.0, 2.0], 1, &[0.0, 0.0], &[1.0, 1.0], 1.0, -0.1, 0.0),
+            Err(MarginCertError::InvalidScalarBound)
+        );
+        assert_eq!(
+            certify_moe_topk_routing(
+                &[1.0, 2.0],
+                1,
+                &[f32::MAX, 0.0],
+                &[1.0, 1.0],
+                f64::MAX,
+                0.0,
+                0.0
+            ),
+            Err(MarginCertError::ArithmeticOverflow)
+        );
+    }
+
+    #[test]
+    fn stride_w_error_propagation_soundness_and_qwen25_tightening() {
+        let mut rng = SplitMix64(0x571d_e006_0024_0008);
+        let d = 6usize;
+        let stride_w = 6usize;
+        let num_blocks = 4usize; // 24 layers total = 4 blocks x stride 6
+
+        // 1. Concrete 24-layer nonlinear trajectory soundness vs weak 1-step Bernoulli product.
+        for trial in 0..100 {
+            let mut h_bf16: Vec<f64> = (0..d).map(|_| rng.next_signed() * 1.0).collect();
+            let init_err: Vec<f64> = (0..d).map(|_| rng.next_signed() * 1e-3).collect();
+            let mut h_quant: Vec<f64> = h_bf16
+                .iter()
+                .zip(init_err.iter())
+                .map(|(a, b)| a + b)
+                .collect();
+            let init_delta = l2_diff(&h_quant, &h_bf16).next_up();
+
+            let mut blocks = Vec::with_capacity(num_blocks);
+            let mut weak_delta = init_delta;
+
+            for _b in 0..num_blocks {
+                // Build stride-6 layers with alternating opposite-sign residual updates (I + M_j)
+                // so individual ||I + M_j||_2 ~ 1 + ||M_j||_2 while composed ||prod (I + M_j)||_2 stays small!
+                let mut composed = vec![vec![0.0_f64; d]; d];
+                for (i, row) in composed.iter_mut().enumerate() {
+                    row[i] = 1.0;
+                }
+
+                let mut step_norms = Vec::with_capacity(stride_w);
+                let base_m: Vec<Vec<f64>> = (0..d)
+                    .map(|_| (0..d).map(|_| rng.next_signed() * 0.22).collect())
+                    .collect();
+
+                for j in 0..stride_w {
+                    let sign = if j % 2 == 0 { 1.0 } else { -1.0 };
+                    let mut a_j = vec![vec![0.0_f64; d]; d];
+                    for r in 0..d {
+                        for c in 0..d {
+                            let jitter = rng.next_signed() * 0.01;
+                            a_j[r][c] =
+                                (if r == c { 1.0 } else { 0.0 }) + sign * base_m[r][c] + jitter;
+                        }
+                    }
+                    // Weak 1-step upper bound: 1 + ||M_j||_F
+                    let mut m_j = a_j.clone();
+                    for (i, row) in m_j.iter_mut().enumerate() {
+                        row[i] -= 1.0;
+                    }
+                    step_norms.push(add_up(1.0, frobenius_norm(&m_j).next_up()));
+                    composed = matmul(&a_j, &composed);
+                }
+
+                // Concrete block map:
+                //   Phi_bf16(h) = composed * h + 0.5 * c * ||h - h_ref||_2^2 * e_0
+                //   Phi_quant(h) = Phi_bf16(h) + inj_vec
+                // Notice at h = h_bf16 the quadratic term vanishes and its exact Hessian operator norm is `c`!
+                let c_curv = 0.05_f64;
+                let inj_vec: Vec<f64> = (0..d).map(|_| rng.next_signed() * 1e-4).collect();
+                let inj_upper = l2_norm(&inj_vec).next_up();
+
+                let h_b_next = matvec(&composed, &h_bf16);
+                let mut h_q_next = matvec(&composed, &h_quant);
+                let diff_norm = l2_diff(&h_quant, &h_bf16);
+                h_q_next[0] += 0.5 * c_curv * diff_norm * diff_norm;
+                for i in 0..d {
+                    h_q_next[i] += inj_vec[i];
+                }
+                h_bf16 = h_b_next;
+                h_quant = h_q_next;
+
+                // Sound analytical upper bound on ||P||_2:
+                // ||P||_2 <= ||I||_2 + ||P - I||_2 <= 1 + ||P - I||_F.
+                let mut comp_minus_i = composed.clone();
+                for (i, row) in comp_minus_i.iter_mut().enumerate() {
+                    row[i] -= 1.0;
+                }
+                let psi_upper = add_up(1.0, frobenius_norm(&comp_minus_i).next_up());
+
+                // Weak 1-step Bernoulli product across the same stride-6 block
+                let mut weak_block_prod = 1.0_f64;
+                for &l_j in &step_norms {
+                    weak_block_prod = mul_up(weak_block_prod, l_j);
+                }
+                assert!(
+                    psi_upper < weak_block_prod,
+                    "trial {trial}: stride-6 composed bound {psi_upper} must beat 1-step product {weak_block_prod}"
+                );
+                weak_delta = add_up(
+                    add_up(mul_up(weak_block_prod, weak_delta), inj_upper),
+                    mul_up(mul_up(0.5, c_curv), mul_up(weak_delta, weak_delta)),
+                );
+
+                blocks.push(StrideBlockCert {
+                    composed_transition_norm_upper: psi_upper,
+                    intra_block_injection_upper: inj_upper,
+                    quadratic_curvature_upper: c_curv,
+                });
+
+                let stride_delta = propagate_stride_w_error_upper(init_delta, &blocks)
+                    .expect("valid stride-W block propagation must succeed");
+                let empirical_err = l2_diff(&h_quant, &h_bf16);
+                assert!(
+                    empirical_err <= stride_delta,
+                    "trial {trial}: empirical error {empirical_err} exceeded stride-W bound {stride_delta}"
+                );
+                assert!(
+                    stride_delta < weak_delta,
+                    "trial {trial}: stride-W bound {stride_delta} must stay strictly tighter than 1-step {weak_delta}"
+                );
+            }
+        }
+
+        // 2. Live Qwen2.5-0.5B 24-layer stride-W=6 tightening demonstration (>100x tighter than 1-step):
+        //    Measured 24L cumulative amplification: stride-6 composed product 5.377 vs weak 1-step 617.253.
+        let psi_per_block = 5.377_f64.powf(0.25); // 4 blocks -> prod = 5.377
+        let weak_per_block = 617.253_f64.powf(0.25); // 4 blocks -> prod = 617.253
+        let init_drift = 1e-4_f64;
+        let inj_per_block = 1e-5_f64;
+        let curv_per_block = 1e-3_f64;
+
+        let stride_blocks = [StrideBlockCert {
+            composed_transition_norm_upper: psi_per_block,
+            intra_block_injection_upper: inj_per_block,
+            quadratic_curvature_upper: curv_per_block,
+        }; 4];
+        let weak_blocks = [StrideBlockCert {
+            composed_transition_norm_upper: weak_per_block,
+            intra_block_injection_upper: inj_per_block,
+            quadratic_curvature_upper: curv_per_block,
+        }; 4];
+
+        let stride_final = propagate_stride_w_error_upper(init_drift, &stride_blocks)
+            .expect("Qwen2.5 stride-6 propagation must succeed");
+        let weak_final = propagate_stride_w_error_upper(init_drift, &weak_blocks)
+            .expect("Qwen2.5 weak 1-step propagation must succeed");
+        let tightening_factor = weak_final / stride_final;
+        assert!(
+            tightening_factor > 100.0,
+            "expected >100x tightening at W=6 (5.377 vs 617.253), got {tightening_factor}x (stride={stride_final}, weak={weak_final})"
+        );
+
+        // 3. Edge cases & fail-closed checks
+        assert_eq!(propagate_stride_w_error_upper(-0.0, &[]), Some(0.0));
+        assert_eq!(
+            propagate_stride_w_error_upper(
+                0.0,
+                &[StrideBlockCert {
+                    composed_transition_norm_upper: 3.0,
+                    intra_block_injection_upper: 0.0,
+                    quadratic_curvature_upper: 10.0,
+                }]
+            ),
+            Some(0.0)
+        );
+        // Purely linear block with large delta avoids spurious 0.0 * inf = NaN
+        let linear_large = propagate_stride_w_error_upper(
+            1e200,
+            &[StrideBlockCert {
+                composed_transition_norm_upper: 1.0,
+                intra_block_injection_upper: 0.0,
+                quadratic_curvature_upper: 0.0,
+            }],
+        )
+        .expect("purely linear block with large finite delta must not produce NaN");
+        assert!(linear_large >= 1e200 && linear_large.is_finite());
+
+        // Invalid / overflowing inputs fail closed to None
+        assert_eq!(propagate_stride_w_error_upper(-1e-9, &[]), None);
+        assert_eq!(propagate_stride_w_error_upper(f64::NAN, &[]), None);
+        assert_eq!(propagate_stride_w_error_upper(f64::INFINITY, &[]), None);
+        assert_eq!(
+            propagate_stride_w_error_upper(
+                0.1,
+                &[StrideBlockCert {
+                    composed_transition_norm_upper: -1.0,
+                    intra_block_injection_upper: 0.0,
+                    quadratic_curvature_upper: 0.0,
+                }]
+            ),
+            None
+        );
+        assert_eq!(
+            propagate_stride_w_error_upper(
+                0.1,
+                &[StrideBlockCert {
+                    composed_transition_norm_upper: 1.0,
+                    intra_block_injection_upper: f64::NAN,
+                    quadratic_curvature_upper: 0.0,
+                }]
+            ),
+            None
+        );
+        assert_eq!(
+            propagate_stride_w_error_upper(
+                0.1,
+                &[StrideBlockCert {
+                    composed_transition_norm_upper: 1.0,
+                    intra_block_injection_upper: 0.0,
+                    quadratic_curvature_upper: f64::INFINITY,
+                }]
+            ),
+            None
+        );
+        assert_eq!(
+            propagate_stride_w_error_upper(
+                1e200,
+                &[StrideBlockCert {
+                    composed_transition_norm_upper: 1.0,
+                    intra_block_injection_upper: 0.0,
+                    quadratic_curvature_upper: 1.0,
+                }]
+            ),
+            None
+        );
+
+        // Display + serde round-trip coverage for new public types
+        let err = MarginCertError::InvalidTopK {
+            k: 0,
+            num_experts: 8,
+        };
+        assert!(!err.to_string().is_empty());
+        let err_json = serde_json::to_string(&err).expect("MarginCertError serializes");
+        let err_back: MarginCertError =
+            serde_json::from_str(&err_json).expect("MarginCertError deserializes");
+        assert_eq!(err_back, err);
+
+        let sample_block = StrideBlockCert {
+            composed_transition_norm_upper: 1.5,
+            intra_block_injection_upper: 0.0625,
+            quadratic_curvature_upper: 0.007_812_5,
+        };
+        let block_json = serde_json::to_string(&sample_block).expect("StrideBlockCert serializes");
+        let block_back: StrideBlockCert =
+            serde_json::from_str(&block_json).expect("StrideBlockCert deserializes");
+        assert_eq!(block_back, sample_block);
+
+        let sample_witness = PairwiseWitnessCert {
+            top_token: 3,
+            certified_exact: false,
+            witness_indices: vec![1, 7],
+            zero_refinement_eliminated: 29,
+        };
+        let w_json =
+            serde_json::to_string(&sample_witness).expect("PairwiseWitnessCert serializes");
+        let w_back: PairwiseWitnessCert =
+            serde_json::from_str(&w_json).expect("PairwiseWitnessCert deserializes");
+        assert_eq!(w_back, sample_witness);
+
+        let sample_moe = MoeTopKCert {
+            topk_indices: vec![2, 5],
+            certified_exact: true,
+            l_in: 3.5,
+            u_out: 1.25,
+            witness_in: Vec::new(),
+            witness_out: Vec::new(),
+        };
+        let m_json = serde_json::to_string(&sample_moe).expect("MoeTopKCert serializes");
+        let m_back: MoeTopKCert = serde_json::from_str(&m_json).expect("MoeTopKCert deserializes");
+        assert_eq!(m_back, sample_moe);
     }
 }
