@@ -13,6 +13,8 @@ pub mod cutlass_scale_layout;
 pub mod dual_plane;
 #[path = "weight_map/expert.rs"]
 mod expert;
+#[path = "weight_map/eym_sidecar.rs"]
+pub mod eym_sidecar;
 #[path = "weight_map/flashinfer_ffn_admission.rs"]
 pub mod flashinfer_ffn_admission;
 #[path = "weight_map/flashinfer_projection_admission.rs"]

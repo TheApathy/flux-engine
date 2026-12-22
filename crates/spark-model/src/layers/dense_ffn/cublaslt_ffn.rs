@@ -436,6 +436,7 @@ impl DenseFfnLayer {
         );
         let down_scale = checkpoint_scales.map(|s| s.down);
         let merged_eligible = self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && self.weights.gate_proj.weight_scale_2.to_bits()
                 == self.weights.up_proj.weight_scale_2.to_bits()
             && down_scale.is_some()
@@ -760,11 +761,18 @@ impl DenseFfnLayer {
                     stream,
                 )?;
 
-                if let Some(scale2) = cublaslt_fused_silu_quantize_scale(
-                    self.activation,
-                    down_scale,
-                    self.nvfp4_silu_quantize_128x4_k,
-                ) {
+                if let Some(scale2) = self
+                    .down_proj_eym
+                    .is_none()
+                    .then(|| {
+                        cublaslt_fused_silu_quantize_scale(
+                            self.activation,
+                            down_scale,
+                            self.nvfp4_silu_quantize_128x4_k,
+                        )
+                    })
+                    .flatten()
+                {
                     let (down_a_packed, down_a_scale, _) =
                         self.ensure_e2m1_scratch(ctx.gpu, m as usize, inter as usize)?;
                     ops::quantize_silu_mul_bf16_to_nvfp4_atlas_128x4(
@@ -830,6 +838,7 @@ impl DenseFfnLayer {
             down_scalars,
             stream,
         )?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, m as usize, stream)?;
 
         Ok(true)
     }
@@ -936,6 +945,7 @@ impl DenseFfnLayer {
             sm_count,
         );
         let merged_eligible = self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && self.weights.gate_proj.weight_scale_2.to_bits()
                 == self.weights.up_proj.weight_scale_2.to_bits()
             && merged_silu_k.0 != 0;
@@ -1094,11 +1104,18 @@ impl DenseFfnLayer {
                 up_scalars,
                 stream,
             )?;
-            if let Some(scale2) = cublaslt_fused_silu_quantize_scale(
-                self.activation,
-                Some(scales.down),
-                self.nvfp4_silu_quantize_128x4_k,
-            ) {
+            if let Some(scale2) = self
+                .down_proj_eym
+                .is_none()
+                .then(|| {
+                    cublaslt_fused_silu_quantize_scale(
+                        self.activation,
+                        Some(scales.down),
+                        self.nvfp4_silu_quantize_128x4_k,
+                    )
+                })
+                .flatten()
+            {
                 ops::quantize_silu_mul_bf16_to_nvfp4_atlas_128x4(
                     ctx.gpu,
                     self.nvfp4_silu_quantize_128x4_k,
@@ -1160,6 +1177,7 @@ impl DenseFfnLayer {
             down_scalars,
             stream,
         )?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, m as usize, stream)?;
 
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -1230,6 +1248,7 @@ impl DenseFfnLayer {
             || ctx.config.model_type == "gemma4"
             || ctx.config.tp_world_size > 1
             || self.bf16_weights.is_some()
+            || self.down_proj_eym.is_some()
             || self.activation != FfnActivation::SiLU
             || self.nvfp4_residual_add_rms_norm_quant_128x4_k.0 == 0
             || hidden.is_null()

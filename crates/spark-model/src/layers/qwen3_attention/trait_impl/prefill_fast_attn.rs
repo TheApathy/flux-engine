@@ -847,6 +847,7 @@ impl Qwen3AttentionLayer {
         if let Some(lora) = self.active_loop_lora() {
             lora.add_o(raw_outputs, packed_inputs, num_tokens, stream)?;
         }
+        self.apply_o_proj_eym(ctx.gpu, raw_outputs, o_out_tail, tail, stream)?;
         drop(qsa_e4m3_out_arm);
         drop(oproj_amax_arm);
         mark("proj_o", stream);
@@ -1473,6 +1474,7 @@ impl Qwen3AttentionLayer {
         if let Some(lora) = self.active_loop_lora() {
             lora.add_o(raw_outputs, packed_inputs, num_tokens, stream)?;
         }
+        self.apply_o_proj_eym(ctx.gpu, raw_outputs, packed_inputs, num_tokens, stream)?;
         drop(qsa_e4m3_out_arm);
         drop(oproj_amax_arm);
         mark("proj_o", stream);

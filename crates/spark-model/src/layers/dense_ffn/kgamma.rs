@@ -138,7 +138,31 @@ impl DenseFfnLayer {
             intermediate,
             stream,
         )?;
-        self.forward_kgamma_exact_split_m8_down(ctx, hidden, intermediate, stream)
+        self.forward_kgamma_exact_split_m8_down(ctx, hidden, intermediate, stream)?;
+        if self.down_proj_eym.is_some() {
+            let act_elems = ROWS.checked_mul(intermediate).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "dense_ffn exact M16 EYM activation element overflow ({ROWS} * {intermediate})"
+                )
+            })?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.act_mul,
+                gate_out,
+                up_out,
+                gate_out,
+                act_elems,
+                stream,
+            )?;
+            self.apply_down_proj_eym(
+                ctx.gpu,
+                gate_out,
+                ctx.buffers.moe_output(),
+                ROWS as usize,
+                stream,
+            )?;
+        }
+        Ok(())
     }
 
     fn forward_kgamma_exact_split_m8(
@@ -221,6 +245,29 @@ impl DenseFfnLayer {
                 intermediate,
                 stream,
             )?;
+            if self.down_proj_eym.is_some() {
+                let act_elems = GROUP_ROWS.checked_mul(intermediate).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "dense_ffn exact M8 EYM activation element overflow ({GROUP_ROWS} * {intermediate})"
+                    )
+                })?;
+                ops::silu_mul(
+                    ctx.gpu,
+                    self.act_mul,
+                    gate_group,
+                    up_group,
+                    gate_group,
+                    act_elems,
+                    stream,
+                )?;
+                self.apply_down_proj_eym(
+                    ctx.gpu,
+                    gate_group,
+                    output_group,
+                    GROUP_ROWS as usize,
+                    stream,
+                )?;
+            }
         }
         Ok(())
     }
@@ -263,9 +310,11 @@ impl DenseFfnLayer {
                 m17_dual_silu: self.exact_ffn_kernels.dual_silu_f32_m17_is_present(),
                 m17_f32_down: self.exact_ffn_kernels.f32_input_m17_is_present(),
                 // The fused stage does not expose gate/up tensors required by
-                // sparsity diagnostics; retain the split exact route then.
+                // sparsity diagnostics or EYM spike input materialization; retain
+                // the split exact route then.
                 m17_fused_dual_silu: self.exact_ffn_kernels.fused_materialized_m17_is_present()
-                    && (!self.sparsity_measure_active() || ctx.graph_capture),
+                    && (!self.sparsity_measure_active() || ctx.graph_capture)
+                    && self.down_proj_eym.is_none(),
             },
             ctx.buffers.sizes().ssm_conv_out_f32,
             crate::layers::deterministic_batch::deterministic_batch_policy()?,
@@ -325,32 +374,70 @@ impl DenseFfnLayer {
                 stream,
             )?,
             ExactFfnMaterializedRoute::Inline => {
-                return ops::w4a16_gemv_silu_input_exact(
+                let output = ctx.buffers.moe_output();
+                ops::w4a16_gemv_silu_input_exact(
                     ctx.gpu,
                     self.exact_ffn_kernels,
                     gate_out,
                     up_out,
                     &self.weights.down_proj,
-                    ctx.buffers.moe_output(),
+                    output,
                     rows,
                     hidden,
                     intermediate,
                     stream,
-                );
+                )?;
+                if self.down_proj_eym.is_some() {
+                    let act_elems = rows.checked_mul(intermediate).ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "dense_ffn exact inline EYM activation element overflow ({rows} * {intermediate})"
+                        )
+                    })?;
+                    ops::silu_mul(
+                        ctx.gpu,
+                        self.act_mul,
+                        gate_out,
+                        up_out,
+                        gate_out,
+                        act_elems,
+                        stream,
+                    )?;
+                    self.apply_down_proj_eym(ctx.gpu, gate_out, output, rows as usize, stream)?;
+                }
+                return Ok(());
             }
             ExactFfnMaterializedRoute::FusedM17 => {}
         }
+        let output = ctx.buffers.moe_output();
         ops::w4a16_gemv_f32_input_exact(
             ctx.gpu,
             self.exact_ffn_kernels,
             preactivation_f32,
             &self.weights.down_proj,
-            ctx.buffers.moe_output(),
+            output,
             rows,
             hidden,
             intermediate,
             stream,
-        )
+        )?;
+        if self.down_proj_eym.is_some() {
+            let act_elems = rows.checked_mul(intermediate).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "dense_ffn exact split EYM activation element overflow ({rows} * {intermediate})"
+                )
+            })?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.act_mul,
+                gate_out,
+                up_out,
+                gate_out,
+                act_elems,
+                stream,
+            )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, rows as usize, stream)?;
+        }
+        Ok(())
     }
 
     fn forward_kgamma_k1_rows(
@@ -385,19 +472,44 @@ impl DenseFfnLayer {
                 hidden,
                 stream,
             )?;
-            ops::w4a16_decode_gemv_silu_input(
-                ctx.gpu,
-                self.w4a16_gemv_silu_input,
-                self.w4a16_gemv_silu_input_sw,
-                self.gemv_sw,
-                gate_row,
-                up_row,
-                &self.weights.down_proj,
-                output_row,
-                hidden,
-                intermediate,
-                stream,
-            )?;
+            if self.down_proj_eym.is_none() {
+                ops::w4a16_decode_gemv_silu_input(
+                    ctx.gpu,
+                    self.w4a16_gemv_silu_input,
+                    self.w4a16_gemv_silu_input_sw,
+                    self.gemv_sw,
+                    gate_row,
+                    up_row,
+                    &self.weights.down_proj,
+                    output_row,
+                    hidden,
+                    intermediate,
+                    stream,
+                )?;
+            } else {
+                ops::silu_mul(
+                    ctx.gpu,
+                    self.act_mul,
+                    gate_row,
+                    up_row,
+                    gate_row,
+                    intermediate,
+                    stream,
+                )?;
+                ops::w4a16_decode_gemv(
+                    ctx.gpu,
+                    self.w4a16_gemv,
+                    self.w4a16_gemv_sw,
+                    self.gemv_sw,
+                    gate_row,
+                    &self.weights.down_proj,
+                    output_row,
+                    hidden,
+                    intermediate,
+                    stream,
+                )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_row, output_row, 1, stream)?;
+            }
         }
 
         self.measure_exact_kgamma_inputs(input, gate_out, up_out, ctx, hidden, intermediate, stream)
@@ -464,6 +576,7 @@ impl DenseFfnLayer {
                     inter,
                     stream,
                 )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output_row, 1, stream)?;
                 continue;
             }
             if self.has_w3_gemv()
@@ -492,6 +605,18 @@ impl DenseFfnLayer {
                     inter,
                     stream,
                 )?;
+                if self.down_proj_eym.is_some() {
+                    ops::silu_mul(
+                        ctx.gpu,
+                        self.act_mul,
+                        gate_out,
+                        up_out,
+                        gate_out,
+                        inter,
+                        stream,
+                    )?;
+                    self.apply_down_proj_eym(ctx.gpu, gate_out, output_row, 1, stream)?;
+                }
                 continue;
             }
             ops::w4a16_decode_gemv_dual(
@@ -509,7 +634,7 @@ impl DenseFfnLayer {
                 stream,
             )?;
             match self.activation {
-                FfnActivation::SiLU => {
+                FfnActivation::SiLU if self.down_proj_eym.is_none() => {
                     ops::w4a16_decode_gemv_silu_input(
                         ctx.gpu,
                         self.w4a16_gemv_silu_input,
@@ -524,7 +649,7 @@ impl DenseFfnLayer {
                         stream,
                     )?;
                 }
-                FfnActivation::GeLU => {
+                FfnActivation::SiLU | FfnActivation::GeLU => {
                     ops::silu_mul(
                         ctx.gpu,
                         self.act_mul,
@@ -546,6 +671,7 @@ impl DenseFfnLayer {
                         inter,
                         stream,
                     )?;
+                    self.apply_down_proj_eym(ctx.gpu, gate_out, output_row, 1, stream)?;
                 }
             }
         }
@@ -806,6 +932,7 @@ impl DenseFfnLayer {
             )?;
             anyhow::Result::<()>::Ok(())
         })?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, n as usize, stream)?;
 
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
@@ -839,6 +966,7 @@ impl DenseFfnLayer {
         // Decode/verify-only Hadamard-64 QTIP dense FFN sidecar (`M <= 64`).
         if !det_batch.is_enabled()
             && self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && (1..=super::qtip_sidecar::QTIP_DENSE_MAX_M).contains(&n)
             && let Some(ref qtip) = self.qtip_sidecar
         {
@@ -945,6 +1073,7 @@ impl DenseFfnLayer {
                 )?;
                 anyhow::Result::<()>::Ok(())
             })?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, n as usize, stream)?;
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(
@@ -1021,6 +1150,7 @@ impl DenseFfnLayer {
                 )
             })?;
             if down_ok {
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, n as usize, stream)?;
                 return Ok(());
             }
             // Fallback if down_proj kernel symbol was absent (rare).
@@ -1035,6 +1165,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, n as usize, stream)?;
             return Ok(());
         }
 
@@ -1547,6 +1678,7 @@ impl DenseFfnLayer {
             }
             anyhow::Result::<()>::Ok(())
         })?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, n as usize, stream)?;
 
         Ok(())
     }
@@ -1604,6 +1736,7 @@ impl DenseFfnLayer {
     /// ready so `M = 4, 8, 16, 32, 64` never fall back to per-token loops.
     pub fn exact_kgamma_applicable(&self, rows: u32) -> bool {
         if self.qtip_sidecar.is_some()
+            && self.down_proj_eym.is_none()
             && self.activation == FfnActivation::SiLU
             && (2..=super::qtip_sidecar::QTIP_DENSE_MAX_M).contains(&rows)
         {

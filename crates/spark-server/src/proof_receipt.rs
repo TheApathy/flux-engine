@@ -23,6 +23,9 @@ const TRANSCRIPT_DOMAIN_TAG: &[u8] = b"flux.inference_receipt.v1.transcript\0";
 /// Domain separation prefix for the canonical whole-receipt hash.
 const RECEIPT_DOMAIN_TAG: &[u8] = b"flux.inference_receipt.v1.canonical\0";
 
+/// Domain separation prefix for binding a base weight Merkle root to an EYM spike sidecar.
+const WEIGHT_EYM_BINDING_DOMAIN_TAG: &[u8] = b"flux.weight_eym_binding.v1\0";
+
 /// Expected character length of a lowercase hexadecimal SHA-256 digest.
 const SHA256_HEX_LEN: usize = 64;
 
@@ -239,6 +242,12 @@ pub enum ProofReceiptError {
     /// Recomputed canonical SHA-256 did not match `receipt_sha256` (tampered field).
     #[error("receipt_sha256 mismatch: receipt contents were modified or forged")]
     DigestMismatch,
+    /// A weight Merkle root or EYM sidecar digest was not a valid 64-char lowercase hex SHA-256.
+    #[error("weight binding field `{field}` is not a valid 64-char lowercase hex SHA-256 digest")]
+    InvalidWeightBindingDigest {
+        /// Name of the offending digest field (`"base_weight_merkle_root"` or `"eym_sidecar_sha256"`).
+        field: &'static str,
+    },
 }
 
 /// Streaming, zero-copy incremental builder for [`InferenceProofReceipt`].
@@ -323,6 +332,27 @@ impl ProofReceiptBuilder {
         self
     }
 
+    /// Bind a certified checkpoint weight Merkle root and optional EYM spike sidecar SHA-256.
+    ///
+    /// - When `eym_sidecar_sha256` is `None`, binds `weight_merkle_root` directly (empty maps to `None`).
+    /// - When `eym_sidecar_sha256` is `Some(sidecar)`, cryptographically commits to BOTH digests via
+    ///   [`compute_combined_weight_root`]; if either digest is not a valid 64-char lowercase hex
+    ///   SHA-256, fails closed by clearing `weight_merkle_root` to `None`.
+    pub fn bind_certified_profile(
+        &mut self,
+        weight_merkle_root: impl Into<String>,
+        eym_sidecar_sha256: Option<&str>,
+    ) -> &mut Self {
+        let base_root = weight_merkle_root.into();
+        match eym_sidecar_sha256 {
+            None => self.weight_merkle_root(base_root),
+            Some(sidecar) => {
+                self.weight_merkle_root = compute_combined_weight_root(&base_root, sidecar).ok();
+                self
+            }
+        }
+    }
+
     /// Bind the active compiled grammar FSM / JSON schema SHA-256 digest.
     ///
     /// Empty strings clear the digest (fail-closed). Enabling a grammar after tokens have
@@ -402,6 +432,37 @@ impl ProofReceiptBuilder {
         self
     }
 
+    /// Stream one decoding step directly from a [`MarginCertDecision`] into the receipt.
+    ///
+    /// Fails closed to [`TokenMarginOutcome::Uncertifiable`] if `decision` claims
+    /// [`MarginCertDecision::CertifiedBf16Exact`] for a different token ID than `token_id`
+    /// (e.g. when a grammar constraint or stochastic sampler overrode the greedy argmax).
+    pub fn record_certified_step(
+        &mut self,
+        token_id: u32,
+        grammar: GrammarAdmission,
+        decision: MarginCertDecision,
+        provenance: TokenProvenance,
+    ) -> &mut Self {
+        let margin = match decision {
+            MarginCertDecision::CertifiedBf16Exact {
+                token_id: certified_id,
+                error_radius_upper,
+                ..
+            } if certified_id == token_id => {
+                TokenMarginOutcome::CertifiedBf16Exact { error_radius_upper }
+            }
+            MarginCertDecision::CertifiedBf16Exact { .. } => TokenMarginOutcome::Uncertifiable,
+            other => TokenMarginOutcome::from(other),
+        };
+        self.record_token(TokenAttestation {
+            token_id,
+            grammar,
+            margin,
+            provenance,
+        })
+    }
+
     /// Produce a sealed [`InferenceProofReceipt`] without consuming the streaming builder.
     #[must_use]
     pub fn snapshot(&self) -> InferenceProofReceipt {
@@ -447,6 +508,38 @@ impl ProofReceiptBuilder {
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = ring::digest::digest(&SHA256, bytes);
     encode_lower_hex(digest.as_ref())
+}
+
+/// Compute a domain-separated SHA-256 committing to BOTH a base weight Merkle root and an
+/// attached EYM spike sidecar digest.
+///
+/// Computes `SHA-256("flux.weight_eym_binding.v1\0" || base_weight_merkle_root || "\0" || eym_sidecar_sha256)`
+/// and returns a 64-character lowercase hex digest.
+///
+/// # Errors
+/// Returns [`ProofReceiptError::InvalidWeightBindingDigest`] if either input is not a valid
+/// 64-character lowercase hexadecimal SHA-256 digest.
+pub fn compute_combined_weight_root(
+    base_weight_merkle_root: &str,
+    eym_sidecar_sha256: &str,
+) -> Result<String, ProofReceiptError> {
+    if !is_lower_hex_sha256(base_weight_merkle_root) {
+        return Err(ProofReceiptError::InvalidWeightBindingDigest {
+            field: "base_weight_merkle_root",
+        });
+    }
+    if !is_lower_hex_sha256(eym_sidecar_sha256) {
+        return Err(ProofReceiptError::InvalidWeightBindingDigest {
+            field: "eym_sidecar_sha256",
+        });
+    }
+
+    let mut ctx = Sha256Context::new(&SHA256);
+    ctx.update(WEIGHT_EYM_BINDING_DOMAIN_TAG);
+    ctx.update(base_weight_merkle_root.as_bytes());
+    ctx.update(b"\0");
+    ctx.update(eym_sidecar_sha256.as_bytes());
+    Ok(encode_lower_hex(ctx.finish().as_ref()))
 }
 
 /// Compute the canonical deterministic SHA-256 over every content field of `receipt`.
@@ -1064,5 +1157,150 @@ mod tests {
         let r2 = b2.finish();
 
         assert_ne!(r1.receipt_sha256, r2.receipt_sha256);
+    }
+
+    #[test]
+    fn compute_combined_weight_root_validates_determinism_order_and_hex() {
+        let base_root = sha256_hex(b"meta-stock-qat-nvfp4-weights");
+        let sidecar = sha256_hex(b"muse-glimmer-eym-spike-sidecar-v1");
+
+        let combined_1 = compute_combined_weight_root(&base_root, &sidecar)
+            .expect("valid 64-char lowercase hex digests must bind cleanly");
+        let combined_2 = compute_combined_weight_root(&base_root, &sidecar)
+            .expect("binding must be deterministic");
+        assert_eq!(combined_1, combined_2);
+        assert_eq!(combined_1.len(), 64);
+        assert!(is_lower_hex_sha256(&combined_1));
+
+        // Matches exact domain-separated specification:
+        // SHA-256("flux.weight_eym_binding.v1\0" || base_root || "\0" || sidecar_sha256)
+        let mut expected_preimage = Vec::new();
+        expected_preimage.extend_from_slice(b"flux.weight_eym_binding.v1\0");
+        expected_preimage.extend_from_slice(base_root.as_bytes());
+        expected_preimage.push(0);
+        expected_preimage.extend_from_slice(sidecar.as_bytes());
+        assert_eq!(combined_1, sha256_hex(&expected_preimage));
+
+        // Order-sensitive: swapping base and sidecar produces a distinct commitment
+        let swapped = compute_combined_weight_root(&sidecar, &base_root)
+            .expect("swapped valid digests must hash cleanly");
+        assert_ne!(combined_1, swapped);
+        assert_ne!(combined_1, base_root);
+        assert_ne!(combined_1, sidecar);
+
+        // Reject invalid hex on base_weight_merkle_root
+        let bad_digests = [
+            "",
+            "deadbeef",
+            &base_root.to_uppercase(),
+            &format!("{base_root}0"),
+            &base_root[..63],
+            &format!("{}g", &base_root[..63]),
+            &format!("{} ", &base_root[..63]),
+        ];
+        for bad in bad_digests {
+            assert_eq!(
+                compute_combined_weight_root(bad, &sidecar),
+                Err(ProofReceiptError::InvalidWeightBindingDigest {
+                    field: "base_weight_merkle_root"
+                })
+            );
+            assert_eq!(
+                compute_combined_weight_root(&base_root, bad),
+                Err(ProofReceiptError::InvalidWeightBindingDigest {
+                    field: "eym_sidecar_sha256"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn bind_certified_profile_and_record_certified_step_round_trip() {
+        let base_root = sha256_hex(b"muse-glimmer-1.5-30b-nvfp4-weights");
+        let sidecar = sha256_hex(b"muse-glimmer-1.5-eym-sidecar");
+        let expected_combined =
+            compute_combined_weight_root(&base_root, &sidecar).expect("valid digests must combine");
+
+        let mut builder = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-nvfp4");
+        builder
+            .bind_certified_profile(&base_root, Some(&sidecar))
+            .grammar_fsm_sha256(sha256_hex(b"json-schema::agent-call"))
+            .speculative_draft_method("dflash");
+
+        let d_exact = certify_greedy_argmax(10, 9.0, 2.0, 0.25);
+        let d_refine = certify_greedy_argmax(20, 3.0, 2.9, 0.30);
+        let d_uncert = certify_greedy_argmax(30, f32::NAN, 1.0, 0.10);
+        // Decision certified token 40, but emitter emitted 41 -> must fail closed to Uncertifiable!
+        let d_mismatch = certify_greedy_argmax(40, 12.0, 1.0, 0.05);
+
+        builder
+            .record_certified_step(
+                10,
+                GrammarAdmission::Admitted,
+                d_exact,
+                TokenProvenance::SpeculativeAccepted,
+            )
+            .record_certified_step(
+                20,
+                GrammarAdmission::Admitted,
+                d_refine,
+                TokenProvenance::TargetDirect,
+            )
+            .record_certified_step(
+                30,
+                GrammarAdmission::Admitted,
+                d_uncert,
+                TokenProvenance::TargetDirect,
+            )
+            .record_certified_step(
+                41,
+                GrammarAdmission::Admitted,
+                d_mismatch,
+                TokenProvenance::TargetDirect,
+            );
+
+        let receipt = builder.finish();
+        assert_eq!(
+            receipt.weight_merkle_root.as_deref(),
+            Some(expected_combined.as_str())
+        );
+        assert_eq!(receipt.token_count, 4);
+        assert!(receipt.all_tokens_grammar_admitted);
+        assert_eq!(receipt.certified_bf16_exact_tokens, 1);
+        assert_eq!(receipt.needs_refinement_tokens, 1);
+        assert_eq!(receipt.uncertifiable_tokens, 2);
+        assert_eq!(receipt.speculative_accepted_tokens, 1);
+        assert!((receipt.max_logit_error_radius_upper - 0.30).abs() < 1e-12);
+        assert_eq!(verify_inference_receipt(&receipt), Ok(()));
+
+        // JSON round-trip preserves verification
+        let json = serde_json::to_string(&receipt).expect("receipt must serialize");
+        let parsed: InferenceProofReceipt =
+            serde_json::from_str(&json).expect("receipt must deserialize");
+        assert_eq!(parsed, receipt);
+        assert_eq!(verify_inference_receipt(&parsed), Ok(()));
+
+        // bind_certified_profile with None binds base root directly
+        let mut base_only = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-nvfp4");
+        base_only.bind_certified_profile(&base_root, None);
+        let r_base = base_only.finish();
+        assert_eq!(
+            r_base.weight_merkle_root.as_deref(),
+            Some(base_root.as_str())
+        );
+        assert_eq!(verify_inference_receipt(&r_base), Ok(()));
+
+        // bind_certified_profile with invalid sidecar or invalid base fails closed to None
+        let mut bad_sidecar = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-nvfp4");
+        bad_sidecar.bind_certified_profile(&base_root, Some("not-a-valid-sha256"));
+        let r_bad_sidecar = bad_sidecar.finish();
+        assert_eq!(r_bad_sidecar.weight_merkle_root, None);
+        assert_eq!(verify_inference_receipt(&r_bad_sidecar), Ok(()));
+
+        let mut bad_base = ProofReceiptBuilder::new("muse-glimmer-1.5-30b-nvfp4");
+        bad_base.bind_certified_profile("UPPERCASE-INVALID", Some(&sidecar));
+        let r_bad_base = bad_base.finish();
+        assert_eq!(r_bad_base.weight_merkle_root, None);
+        assert_eq!(verify_inference_receipt(&r_bad_base), Ok(()));
     }
 }

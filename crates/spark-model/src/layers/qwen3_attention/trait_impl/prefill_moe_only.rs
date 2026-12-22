@@ -340,6 +340,7 @@ impl Qwen3AttentionLayer {
                     stream,
                     ops::w4a16_gemv_rt2_enabled(),
                 )?;
+                self.apply_o_proj_eym(ctx.gpu, raw_outputs, packed_inputs, tile_rows, stream)?;
                 if ctx.config.tp_world_size > 1
                     && let Some(comm) = ctx.comm
                 {

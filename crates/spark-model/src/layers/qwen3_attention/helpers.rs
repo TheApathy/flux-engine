@@ -136,6 +136,41 @@ impl Qwen3AttentionLayer {
         self.attn_gate_proj_nvfp4_t = gate_nvfp4_t;
     }
 
+    /// Attach an EYM low-rank BF16 spike sidecar and shared FP32 scratch slab to `o_proj`.
+    pub fn set_o_proj_eym(
+        &mut self,
+        spike: crate::weight_map::eym_sidecar::EymSpikeWeights,
+        scratch: std::sync::Arc<crate::weight_map::eym_sidecar::EymSpikeScratch>,
+    ) {
+        self.o_proj_eym = Some(spike);
+        self.eym_scratch = Some(scratch);
+    }
+
+    /// True when this layer has an EYM low-rank spike sidecar attached to `o_proj`.
+    #[must_use]
+    pub fn has_o_proj_eym(&self) -> bool {
+        self.o_proj_eym.is_some()
+    }
+
+    /// Apply the attached `o_proj` EYM spike (`o_out += U (V^T attn_out)`) when present.
+    #[inline]
+    pub(in crate::layers::qwen3_attention) fn apply_o_proj_eym(
+        &self,
+        gpu: &dyn spark_runtime::gpu::GpuBackend,
+        attn_out_bf16: spark_runtime::gpu::DevicePtr,
+        o_out_bf16: spark_runtime::gpu::DevicePtr,
+        m: usize,
+        stream: u64,
+    ) -> anyhow::Result<()> {
+        if let Some(ref spike) = self.o_proj_eym {
+            let scratch = self.eym_scratch.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("Qwen3AttentionLayer o_proj_eym set without eym_scratch")
+            })?;
+            scratch.apply_bf16(gpu, attn_out_bf16, o_out_bf16, spike, m, stream)?;
+        }
+        Ok(())
+    }
+
     /// Set per-layer scalar (Gemma-4: hidden_states *= scalar at end of
     /// layer).
     pub fn set_layer_scalar(&mut self, scalar: f32) {

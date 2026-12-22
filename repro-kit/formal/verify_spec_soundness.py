@@ -10,8 +10,8 @@ Scale, and Kraken" (Dec 2026):
   2. Insensitive/rubber-stamp specifications: mutating each modeled invariant to
      reintroduce the real production bug MUST yield a concrete `SAT` counterexample.
   3. Uncoupled shadow models: 100% of `bound_sources` across ALL Kraken theorems
-     (`K1`–`K20`) plus TLA+ scheduler models MUST be coupled via live regex/AST
-     guards to production Rust/YAML files, and fixed NextGen theorems (`T2, T6,
+     (`K1`–`K23`) plus TLA+ scheduler models MUST be coupled via live regex/AST
+     guards to production Rust/CUDA/YAML files, and fixed NextGen theorems (`T2, T6,
      T8, T11, T15, T16, T18`) MUST pass Anti-Vacuity + Mutation Sensitivity.
 """
 
@@ -160,13 +160,21 @@ def _audit_builder(
 def verify_spec_soundness() -> dict[str, object]:
     checks: list[SoundnessCheck] = []
 
-    # 1. Audit ALL Kraken theorems (K1-K5, K7-K20).
+    # 1. Audit ALL Kraken theorems (K1-K5, K7-K23 -> 22 theorems).
     for name, _stmt, _sources, builder in kraken.THEOREM_SPECS:
         checks.append(_audit_builder(name, "kraken", builder))
 
-    # 2. Audit ALL fixed NextGen theorems (T2, T6, T8, T11, T15, T16, T18).
+    # 2. Audit ALL fixed NextGen theorems (T2, T6, T8, T11, T15, T16, T18 -> 7 theorems).
     for name, builder in nextgen.NEXTGEN_AUDITED_SPECS:
         checks.append(_audit_builder(name, "nextgen", builder))
+
+    kraken_audited = sum(1 for c in checks if c.suite == "kraken")
+    nextgen_audited = sum(1 for c in checks if c.suite == "nextgen")
+    if kraken_audited < 22 or nextgen_audited < 7 or len(checks) < 29:
+        raise AssertionError(
+            f"SPEC SOUNDNESS COVERAGE REGRESSION: expected >=29 theorems (22 Kraken + 7 NextGen), "
+            f"got {len(checks)} ({kraken_audited} Kraken + {nextgen_audited} NextGen)"
+        )
 
     # 3. Verify 100% bound_sources coverage + K6 source coupling + TLA source coupling.
     uncoupled = kraken.uncoupled_bound_sources()
@@ -193,8 +201,6 @@ def verify_spec_soundness() -> dict[str, object]:
         "source_coupling_status": k6.status,
         "tla_source_coupling_status": tla_coupling["status"],
     }
-    kraken_audited = sum(1 for c in checks if c.suite == "kraken")
-    nextgen_audited = sum(1 for c in checks if c.suite == "nextgen")
     return {
         "suite": "kraken-spec-soundness",
         "theorems_audited": len(checks),

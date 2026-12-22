@@ -86,6 +86,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             return Ok(());
         }
 
@@ -462,7 +463,7 @@ impl DenseFfnLayer {
             )?;
             // down_proj: [M, inter] BF16 → [M, H] BF16
             let output = ctx.buffers.moe_output();
-            if e2m1_silu_quant_requested {
+            if e2m1_silu_quant_requested && self.down_proj_eym.is_none() {
                 let down_scale = self.e2m1_checkpoint_scales.unwrap().down;
                 let (a_packed, a_scale, a_scale2) = self
                     .prepare_e2m1_silu_input(ctx, gate_out, up_out, m, inter, down_scale, stream)?;
@@ -502,6 +503,7 @@ impl DenseFfnLayer {
                     e2m1_kmajor_requested,
                     stream,
                 )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             }
             return Ok(());
         }
@@ -543,7 +545,7 @@ impl DenseFfnLayer {
             } else {
                 &self.weights.down_proj
             };
-            if e2m1_silu_quant_requested {
+            if e2m1_silu_quant_requested && self.down_proj_eym.is_none() {
                 let down_scale = self.e2m1_checkpoint_scales.unwrap().down;
                 let (a_packed, a_scale, a_scale2) = self
                     .prepare_e2m1_silu_input(ctx, gate_out, up_out, m, inter, down_scale, stream)?;
@@ -582,6 +584,7 @@ impl DenseFfnLayer {
                     e2m1_kmajor_requested,
                     stream,
                 )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             }
             return Ok(());
         }
@@ -634,6 +637,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             return Ok(());
         }
 
@@ -689,6 +693,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             return Ok(());
         }
 
@@ -744,6 +749,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             log_prefill_ffn_fast_route_once(m, h, inter);
             return Ok(());
         }
@@ -887,6 +893,7 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             return Ok(());
         }
 
@@ -941,6 +948,7 @@ impl DenseFfnLayer {
             inter,
             stream,
         )?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
 
         Ok(())
     }

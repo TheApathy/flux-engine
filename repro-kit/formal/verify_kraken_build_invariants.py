@@ -1282,6 +1282,240 @@ def build_k20_spark_model_vision_ddtree_peel(
     return premises, [z3.Not(z3.And(prop_vision, prop_ddtree, prop_peel))]
 
 
+def build_k21_dual_plane_nvfp4_and_eym_error_reduction(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K21: Dual-Plane NVFP4 (`W_hi + 0.125 * W_lo`, `8.5 bpw`) 8x error shrink & CEGIS EYM spike peeling error bound."""
+    # Pure QF_NRA (Real) for deterministic sub-20ms solving on both Z3 4.13 and Z3 5.4.1.
+    U64_MAX = z3.RealVal((1 << 64) - 1)
+
+    # Part A1: Dual-Plane NVFP4 E2M1 resolution (`dual_plane.rs`: `DUAL_PLANE_LO_SCALE = 0.125 = 1/8`).
+    # Given any E2M1 binade step `delta_hi > 0`, coarse quantization yields residual
+    # `r_hi = w - w_hi` in `[-delta_hi/2, +delta_hi/2]`, and the second plane quantizes
+    # `8 * r_hi` to `w_lo` on the same grid (`|8 * r_hi - w_lo| <= delta_hi/2`).
+    # Reconstructing `w_hat = w_hi + (1/8) * w_lo` shrinks worst-case error 8x (`delta_hi/2 -> delta_hi/16`).
+    delta_hi = z3.Real("dp_delta_hi")
+    w = z3.Real("dp_w")
+    w_hi = z3.Real("dp_w_hi")
+    w_lo = z3.Real("dp_w_lo")
+    r_hi = w - w_hi
+    e_lo = 8 * r_hi - w_lo
+
+    # Part A2: `DualPlaneNvfp4Weight::storage_bytes(n, k)` exact `17*n*k/16` (`8.5 bpw`)
+    # with zero u64 overflow for `1 <= n <= 262_144`, `16 <= k <= 65_536`, `k % 16 == 0`.
+    n = z3.Real("dp_n")
+    k_groups = z3.Real("dp_k_groups")  # k = 16 * k_groups => exact k % 16 == 0
+    k = 16 * k_groups
+
+    # Part B: CEGIS EYM spike peeling (`eym_spike_peel.rs`):
+    #   W = R + U V^T,  W_hat = Q(R) + U V^T  =>  Q(R) + U V^T - W = Q(R) - R.
+    #   If ||E_peeled||_2 < ||E_raw||_2 and ||x||_2 <= R_in (R_in > 0), then
+    #   ||(Q(R) + U V^T - W) x||_2 <= ||E_peeled||_2 * R_in < ||E_raw||_2 * R_in.
+    e_peeled = z3.Real("eym_norm_e_peeled")
+    e_raw = z3.Real("eym_norm_e_raw")
+    x_norm = z3.Real("eym_x_norm")
+    r_in = z3.Real("eym_r_in")
+    out_err = z3.Real("eym_factored_out_err")
+    w_res, uvt_term, q_res = z3.Reals("eym_w_res eym_uvt_term eym_q_res")
+
+    premises: list[z3.BoolRef] = [
+        delta_hi > 0,
+        r_hi >= -delta_hi / 2,
+        r_hi <= delta_hi / 2,
+        e_lo >= -delta_hi / 2,
+        e_lo <= delta_hi / 2,
+        n >= 1,
+        n <= 262_144,
+        k_groups >= 1,
+        k_groups <= 4096,  # k in [16, 65_536], k % 16 == 0
+        e_peeled >= 0,
+        e_peeled < e_raw,
+        x_norm >= 0,
+        x_norm <= r_in,
+        r_in > 0,
+        out_err >= 0,
+        out_err <= e_peeled * x_norm,
+    ]
+
+    # Mutation bug: drop `0.125` (`1/8`) scaling on `w_lo` (use `1.0`) AND drop `U V^T` add-back.
+    if mutated:
+        lo_scale = z3.RealVal(1)
+        w_hat_eym = q_res
+    else:
+        lo_scale = z3.Q(1, 8)
+        w_hat_eym = q_res + uvt_term
+
+    w_hat_dp = w_hi + lo_scale * w_lo
+    err_dual = w - w_hat_dp
+    worst_hi = delta_hi / 2
+    worst_lo = lo_scale * worst_hi
+
+    plane_bytes = n * (k / 2)
+    scale_bytes = n * (k / 16)
+    storage_bytes = plane_bytes * 2 + scale_bytes
+    dual_plane_bpw = z3.Q(17, 2)  # DUAL_PLANE_BPW = 8.5
+
+    w_true = w_res + uvt_term
+
+    prop_dp_resolution = z3.And(
+        err_dual >= -delta_hi / 16,
+        err_dual <= delta_hi / 16,
+        worst_lo == delta_hi / 16,
+        8 * worst_lo == worst_hi,
+        worst_lo < worst_hi,
+    )
+    prop_dp_storage = z3.And(
+        storage_bytes == z3.Q(17, 16) * n * k,
+        storage_bytes * 8 == dual_plane_bpw * n * k,
+        plane_bytes <= U64_MAX,
+        scale_bytes <= U64_MAX,
+        plane_bytes * 2 <= U64_MAX,
+        storage_bytes <= U64_MAX,
+        storage_bytes < z3.RealVal(1 << 35),
+    )
+    prop_eym_bound = z3.And(
+        w_hat_eym - w_true == q_res - w_res,
+        out_err <= e_peeled * r_in,
+        e_peeled * r_in < e_raw * r_in,
+        out_err < e_raw * r_in,
+    )
+    return premises, [z3.Not(z3.And(prop_dp_resolution, prop_dp_storage, prop_eym_bound))]
+
+
+def build_k22_glimmer_sandwich_norm_and_softcap_margin(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K22: Muse Glimmer 1.5 logit softcap (`c=20, s=0.196116135`) 5.1x contraction, BF16 argmax exactness & Sandwich-Norm sphere cap."""
+
+    def zabs(v: z3.ArithRef) -> z3.ArithRef:
+        return z3.If(v >= 0, v, -v)
+
+    # Exact positive rational softcap parameters for `f(z) = c * tanh(s * z / c)`:
+    #   c = 20,  s = 0.19611613513818404 -> 196116135 / 1_000_000_000 (`1/s ~= 5.099x` contraction).
+    c = z3.RealVal(20)
+    s = z3.Q(196116135, 1_000_000_000)
+
+    z1, z2, t1, t2 = z3.Reals("glimmer_z1 glimmer_z2 glimmer_t1 glimmer_t2")
+    fz1, fz2, ft1, ft2 = z3.Reals("glimmer_fz1 glimmer_fz2 glimmer_ft1 glimmer_ft2")
+    b_raw = z3.Real("glimmer_b_raw")
+
+    # Sandwich-Norm post-branch RMSNorm sphere-cap variables (`margin_cert.rs`).
+    l_post, delta_branch, r_sphere = z3.Reals("glimmer_l_post glimmer_delta_branch glimmer_r_sphere")
+    uq_norm, ub_norm, post_norm_err = z3.Reals("glimmer_uq_norm glimmer_ub_norm glimmer_post_norm_err")
+
+    premises: list[z3.BoolRef] = [
+        b_raw >= 0,
+        zabs(z1 - t1) <= b_raw,
+        zabs(z2 - t2) <= b_raw,
+        # Sound global s-Lipschitz axiom (`|f'(z)| = s * sech^2(s*z/c) <= s`):
+        zabs(fz1 - ft1) <= s * zabs(z1 - t1),
+        zabs(fz2 - ft2) <= s * zabs(z2 - t2),
+        zabs(fz1 - fz2) <= s * zabs(z1 - z2),
+        zabs(ft1 - ft2) <= s * zabs(t1 - t2),
+        # Sound strict monotonicity axiom (`f'(z) > 0` for all real `z`):
+        (t1 > t2) == (ft1 > ft2),
+        (t1 < t2) == (ft1 < ft2),
+        (z1 > z2) == (fz1 > fz2),
+        (z1 < z2) == (fz1 < fz2),
+        # Sound softcap range bound (`|f(z)| < c`):
+        fz1 > -c,
+        fz1 < c,
+        fz2 > -c,
+        fz2 < c,
+        ft1 > -c,
+        ft1 < c,
+        ft2 > -c,
+        ft2 < c,
+        # Sandwich-Norm residual sphere & Lipschitz constraints:
+        l_post >= 0,
+        delta_branch >= 0,
+        r_sphere >= 0,
+        uq_norm >= 0,
+        uq_norm <= r_sphere,
+        ub_norm >= 0,
+        ub_norm <= r_sphere,
+        post_norm_err >= 0,
+        post_norm_err <= l_post * delta_branch,
+        post_norm_err <= uq_norm + ub_norm,
+    ]
+
+    # Production certificate (`margin_cert.rs`): `f(z1) - f(z2) > 2 * s * B_raw`.
+    # Mutation bug: drop factor of 2 (`f(z1) - f(z2) > 1 * s * B_raw`), allowing `t2 > t1` argmax flips!
+    if mutated:
+        margin_certified = (fz1 - fz2) > s * b_raw
+    else:
+        margin_certified = (fz1 - fz2) > 2 * s * b_raw
+
+    lip_err = l_post * delta_branch
+    sandwich_min = z3.If(lip_err <= 2 * r_sphere, lip_err, 2 * r_sphere)
+
+    prop_contraction = z3.And(
+        5 * s < 1,
+        zabs(fz1 - ft1) <= s * b_raw,
+        zabs(fz2 - ft2) <= s * b_raw,
+        z3.Implies(b_raw > 0, z3.And(5 * zabs(fz1 - ft1) < b_raw, 5 * zabs(fz2 - ft2) < b_raw)),
+    )
+    prop_argmax_exact = z3.Implies(margin_certified, z3.And(ft1 > ft2, t1 > t2))
+    prop_sandwich_cap = z3.And(
+        post_norm_err <= sandwich_min,
+        sandwich_min <= 2 * r_sphere,
+        post_norm_err <= 2 * r_sphere,
+    )
+    return premises, [z3.Not(z3.And(prop_contraction, prop_argmax_exact, prop_sandwich_cap))]
+
+
+def build_k23_eym_zero_requant_loss_orthogonal_preservation(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K23: Factored EYM (`W_qat x + u (v^T x)`) preserves orthogonal-complement inputs with exact 0.0000 perturbation & zero-leak rank-1 projection."""
+    # Symbolic 2x2 QAT weight matrix `W_qat` (structurally isomorphic to `N x K`),
+    # rank-1 sidecar vectors `u, v`, orthogonal-complement input `x_orth` (`v^T x_orth == 0`),
+    # arbitrary input `x_any`, and non-zero bulk requantization perturbation `N_req` (`N_req x_orth != 0`).
+    w00, w01, w10, w11 = z3.Reals("eym23_w00 eym23_w01 eym23_w10 eym23_w11")
+    u0, u1, v0, v1 = z3.Reals("eym23_u0 eym23_u1 eym23_v0 eym23_v1")
+    xo0, xo1 = z3.Reals("eym23_xo0 eym23_xo1")
+    xa0, xa1 = z3.Reals("eym23_xa0 eym23_xa1")
+    n00, n01, n10, n11 = z3.Reals("eym23_n00 eym23_n01 eym23_n10 eym23_n11")
+
+    vtx_orth = v0 * xo0 + v1 * xo1
+    nx_orth_0 = n00 * xo0 + n01 * xo1
+    nx_orth_1 = n10 * xo0 + n11 * xo1
+
+    premises: list[z3.BoolRef] = [
+        vtx_orth == 0,
+        z3.Or(nx_orth_0 != 0, nx_orth_1 != 0),
+        u0 * u0 + u1 * u1 == 1,
+    ]
+
+    y_qat_0 = w00 * xo0 + w01 * xo1
+    y_qat_1 = w10 * xo0 + w11 * xo1
+
+    # Production factored EYM execution keeps `W_qat` untouched (`y_eym = W_qat x + u (v^T x)`).
+    # Mutation bug: full-matrix NVFP4 requantization adds non-zero bulk noise `N_req` to `W_qat`.
+    if mutated:
+        w_eff_00, w_eff_01 = w00 + n00, w01 + n01
+        w_eff_10, w_eff_11 = w10 + n10, w11 + n11
+    else:
+        w_eff_00, w_eff_01 = w00, w01
+        w_eff_10, w_eff_11 = w10, w11
+
+    y_eym_0 = (w_eff_00 * xo0 + w_eff_01 * xo1) + u0 * vtx_orth
+    y_eym_1 = (w_eff_10 * xo0 + w_eff_11 * xo1) + u1 * vtx_orth
+
+    # Rank-1 orthogonal projection edit `V_proj^T = -(u^T W_qat)` with unit `||u||^2 == 1`:
+    #   `u^T (W_eff + u V_proj^T) x_any == 0` identically for EVERY `x_any` (zero leakage!).
+    vp0 = -(u0 * w00 + u1 * w10)
+    vp1 = -(u0 * w01 + u1 * w11)
+    vpt_xa = vp0 * xa0 + vp1 * xa1
+    y_proj_0 = (w_eff_00 * xa0 + w_eff_01 * xa1) + u0 * vpt_xa
+    y_proj_1 = (w_eff_10 * xa0 + w_eff_11 * xa1) + u1 * vpt_xa
+    u_dot_y_proj = u0 * y_proj_0 + u1 * y_proj_1
+
+    prop_orth_exact = z3.And(y_eym_0 == y_qat_0, y_eym_1 == y_qat_1)
+    prop_proj_zero_leak = u_dot_y_proj == 0
+    return premises, [z3.Not(z3.And(prop_orth_exact, prop_proj_zero_leak))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -1471,6 +1705,33 @@ THEOREM_SPECS: tuple[
             "crates/spark-model/src/factory/qwen4_lmhead_bf16.rs",
         ),
         build_k20_spark_model_vision_ddtree_peel,
+    ),
+    (
+        "K21_DualPlaneNvfp4ResolutionAndEymErrorReduction",
+        "forall E2M1 step delta_hi>0, dims n<=262144, k<=65536 (16|k), and ||E_peeled||_2 < ||E_raw||_2: DualPlane W_hi+0.125*W_lo achieves exact 8x error reduction (delta_hi/16) at 17*n*k/16 bytes (8.5 bpw) with zero u64 overflow, and factored EYM strictly reduces output error for all ||x||_2 <= R",
+        (
+            "crates/spark-model/src/weight_map/dual_plane.rs",
+            "crates/atlas-quant/src/eym_spike_peel.rs",
+        ),
+        build_k21_dual_plane_nvfp4_and_eym_error_reduction,
+    ),
+    (
+        "K22_GlimmerSandwichNormAndSoftcapMarginExactness",
+        "forall Muse Glimmer logits (z1,z2,t1,t2) with |z_i-t_i|<=B_raw under c*tanh(s*z/c) (c=20, s=0.196116135): softcap contracts logit error >5x (<=s*B_raw), f(z1)-f(z2) > 2*s*B_raw guarantees exact BF16 argmax (f(t1)>f(t2) and t1>t2), and Sandwich-Norm post-branch error never exceeds 2*R_sphere",
+        (
+            "crates/spark-runtime/src/sampler/margin_cert.rs",
+            "kernels/gb10/muse-glimmer-1.5-30b/nvfp4/logit_softcap.cu",
+        ),
+        build_k22_glimmer_sandwich_norm_and_softcap_margin,
+    ),
+    (
+        "K23_EymZeroRequantLossOrthogonalPreservation",
+        "forall 2x2 QAT weight W_qat, rank-1 sidecar (u,v) with ||u||^2==1, orthogonal input v^T x==0 & arbitrary x_any: factored EYM W_qat x + u(v^T x) preserves W_qat x identically (0.0000 drift) and rank-1 projection V^T = -(u^T W_qat) yields exact u^T(W_qat+u V^T)x_any == 0",
+        (
+            "crates/atlas-quant/src/eym_spike_peel.rs",
+            "kernels/gb10/common/eym_spike_gemm.cu",
+        ),
+        build_k23_eym_zero_requant_loss_orthogonal_preservation,
     ),
 )
 
@@ -1858,6 +2119,45 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "crates/spark-server/src/api/disagg.rs",
         (r"vocab_size",),
     ),
+    (
+        "crates/spark-model/src/weight_map/dual_plane.rs",
+        (
+            r"pub\s+const\s+DUAL_PLANE_GROUP_SIZE:\s*usize\s*=\s*16",
+            r"pub\s+const\s+DUAL_PLANE_LO_SCALE:\s*f32\s*=\s*0\.125",
+            r"pub\s+const\s+DUAL_PLANE_BPW:\s*f32\s*=\s*8\.5",
+            r"pub\s+const\s+fn\s+storage_bytes\(n:\s*usize,\s*k:\s*usize\)\s*->\s*Option<usize>",
+        ),
+    ),
+    (
+        "crates/atlas-quant/src/eym_spike_peel.rs",
+        (
+            r"pub\s+struct\s+SpikePeelDecomposition",
+            r"pub\s+fn\s+reconstruct\(&self,\s*q_residual:\s*&\[f64\]\)",
+            r"pub\s+fn\s+forward\(&self,\s*q_residual:\s*&\[f64\],\s*x:\s*&\[f64\]\)",
+        ),
+    ),
+    (
+        "crates/spark-runtime/src/sampler/margin_cert.rs",
+        (
+            r"pub\s+fn\s+rmsnorm_output_norm_upper\(",
+            r"pub\s+fn\s+certify_greedy_argmax\(",
+            r"let\s+two_b_upper\s*=\s*mul_up\(2\.0,\s*error_radius_upper\)",
+            r"two_b_upper\.is_finite\(\)\s*&&\s*margin_lower\s*>\s*two_b_upper",
+        ),
+    ),
+    (
+        "kernels/gb10/common/eym_spike_gemm.cu",
+        (
+            r'extern\s+"C"\s+__global__\s+void\s+eym_spike_vt_proj_bf16\(',
+            r'extern\s+"C"\s+__global__\s+void\s+eym_spike_u_add_bf16\(',
+            r"static_cast<unsigned\s+long\s+long>\(m\)\s*\*\s*K",
+            r"static_cast<unsigned\s+long\s+long>\(m\)\s*\*\s*N\s*\+\s*n",
+        ),
+    ),
+    (
+        "kernels/gb10/muse-glimmer-1.5-30b/nvfp4/logit_softcap.cu",
+        (r'#include\s+"\.\./\.\./gemma-4-31b/nvfp4/logit_softcap\.cu"',),
+    ),
 )
 
 FORBIDDEN_SOURCE_PATTERNS: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -1943,7 +2243,7 @@ def verify_source_coupling() -> tuple[KrakenTheoremResult, dict[str, str]]:
             status="PROVED (SOURCE-COUPLED)",
             elapsed_ms=round(elapsed_ms, 2),
             statement=(
-                f"all {len(SOURCE_COUPLING_RULES)} live production Rust/YAML files (100% of bound_sources) "
+                f"all {len(SOURCE_COUPLING_RULES)} live production Rust/CUDA/YAML files (100% of bound_sources) "
                 "match their modeled formal guards and SHA-256 digests are recorded in TCB attestation"
             ),
             bound_sources=tuple(bound),

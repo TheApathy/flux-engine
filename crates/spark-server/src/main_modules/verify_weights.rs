@@ -10,15 +10,19 @@ use std::time::Instant;
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use spark_runtime::weights::weight_cert::{
-    DEFAULT_DEFLATE_RANK, VerifyWeightsOptions, WeightAttestationCertificate,
-    verify_checkpoint_weights, verify_weight_certificate,
+    DEFAULT_DEFLATE_RANK, EymExtractOptions, EymSidecarReport, VerifyWeightsOptions,
+    WeightAttestationCertificate, extract_eym_sidecar, verify_checkpoint_weights,
+    verify_weight_certificate,
 };
 
 const BYTES_PER_GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+const BYTES_PER_MIB: f64 = 1024.0 * 1024.0;
 const BYTES_PER_GB: f64 = 1_000_000_000.0;
+const DEFAULT_EYM_RANK: usize = 1;
+const DEFAULT_MIN_REL_FROB: f64 = 1e-4;
 
 /// CLI arguments for `flux-cli verify-weights`.
-#[derive(clap::Args, Debug, Clone, PartialEq, Eq)]
+#[derive(clap::Args, Debug, Clone, PartialEq)]
 pub struct VerifyWeightsArgs {
     /// Local checkpoint directory containing safetensors shards (indexed, single, or unindexed).
     #[arg(value_name = "MODEL_DIR")]
@@ -32,7 +36,7 @@ pub struct VerifyWeightsArgs {
     #[arg(long, value_name = "CERT_JSON_PATH")]
     pub verify_cert: Option<PathBuf>,
 
-    /// Optional reference BF16/F16/F32 checkpoint directory for Tier W2 spectral/Frobenius drift certification.
+    /// Optional reference BF16/F16/F32/NVFP4/MXFP8 checkpoint directory for Tier W2 spectral/Frobenius drift certification.
     #[arg(long, value_name = "BF16_DIR", conflicts_with = "verify_cert")]
     pub reference: Option<PathBuf>,
 
@@ -47,6 +51,27 @@ pub struct VerifyWeightsArgs {
     /// Fail closed if any BF16 normal value lies in the FTZ-danger range [0x0080..=0x04DF].
     #[arg(long, default_value_t = false)]
     pub fail_on_ftz_risk: bool,
+
+    /// Extract a BF16 CEGIS EYM low-rank repair sidecar `.safetensors` against `--reference`.
+    #[arg(
+        long,
+        value_name = "SIDECAR_SAFETENSORS_PATH",
+        requires = "reference",
+        conflicts_with = "verify_cert"
+    )]
+    pub extract_eym_sidecar: Option<PathBuf>,
+
+    /// Low-rank factor rank `R` used with `--extract-eym-sidecar`.
+    #[arg(long, default_value_t = DEFAULT_EYM_RANK, value_name = "R")]
+    pub eym_rank: usize,
+
+    /// Project `-(U^T W_ref)` for zero-requant-loss edit/abliteration recovery with `--extract-eym-sidecar`.
+    #[arg(long, default_value_t = false)]
+    pub orthogonal_project: bool,
+
+    /// Minimum relative Frobenius drift required to include a module in `--extract-eym-sidecar`.
+    #[arg(long, default_value_t = DEFAULT_MIN_REL_FROB, value_name = "F64")]
+    pub min_rel_frob: f64,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +83,8 @@ struct VerifyWeightsJsonOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     output_path: Option<String>,
     certificate: WeightAttestationCertificate,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    eym_sidecar: Option<EymSidecarReport>,
 }
 
 /// CLI arguments for `flux-cli verify-receipt`.
@@ -174,7 +201,15 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         }
         let elapsed_secs = start.elapsed().as_secs_f64();
         let throughput = throughput_gb_per_sec(cert.total_bytes, elapsed_secs);
-        emit_output("verify", &cert, elapsed_secs, throughput, None, args.json)?;
+        emit_output(
+            "verify",
+            &cert,
+            None,
+            elapsed_secs,
+            throughput,
+            None,
+            args.json,
+        )?;
         return Ok(());
     }
 
@@ -184,6 +219,27 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         fail_on_ftz_risk: args.fail_on_ftz_risk,
     };
     let cert = verify_checkpoint_weights(&args.model_dir, &options)?;
+
+    let eym_sidecar = if let Some(sidecar_path) = &args.extract_eym_sidecar {
+        let Some(ref_dir) = &args.reference else {
+            bail!("--extract-eym-sidecar requires --reference <REF_DIR>");
+        };
+        let eym_opts = EymExtractOptions {
+            rank: args.eym_rank,
+            orthogonal_project: args.orthogonal_project,
+            min_rel_frob: args.min_rel_frob,
+            max_modules: None,
+        };
+        Some(extract_eym_sidecar(
+            ref_dir,
+            &args.model_dir,
+            sidecar_path,
+            &eym_opts,
+        )?)
+    } else {
+        None
+    };
+
     let elapsed_secs = start.elapsed().as_secs_f64();
     let throughput = throughput_gb_per_sec(cert.total_bytes, elapsed_secs);
 
@@ -200,6 +256,7 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
     emit_output(
         "attest",
         &cert,
+        eym_sidecar,
         elapsed_secs,
         throughput,
         output_path_str,
@@ -210,6 +267,7 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
 fn emit_output(
     mode: &'static str,
     cert: &WeightAttestationCertificate,
+    eym_sidecar: Option<EymSidecarReport>,
     elapsed_secs: f64,
     throughput: f64,
     output_path: Option<String>,
@@ -223,6 +281,7 @@ fn emit_output(
             throughput_gb_per_sec: throughput,
             output_path,
             certificate: cert.clone(),
+            eym_sidecar,
         };
         println!(
             "{}",
@@ -232,7 +291,14 @@ fn emit_output(
     } else {
         print!(
             "{}",
-            format_human_summary(mode, cert, elapsed_secs, throughput, output_path.as_deref())
+            format_human_summary(
+                mode,
+                cert,
+                eym_sidecar.as_ref(),
+                elapsed_secs,
+                throughput,
+                output_path.as_deref(),
+            )
         );
     }
     Ok(())
@@ -265,11 +331,12 @@ pub(crate) fn format_param_count(elements: u64) -> String {
 pub(crate) fn format_human_summary(
     mode: &str,
     cert: &WeightAttestationCertificate,
+    eym_sidecar: Option<&EymSidecarReport>,
     elapsed_secs: f64,
     throughput_gb_s: f64,
     output_path: Option<&str>,
 ) -> String {
-    let mut out = String::with_capacity(512);
+    let mut out = String::with_capacity(768);
     let banner = if mode == "verify" {
         "Flux Weight Verification — CERTIFICATE VERIFIED"
     } else {
@@ -312,6 +379,32 @@ pub(crate) fn format_human_summary(
     if let Some(path) = output_path {
         let _ = writeln!(out, "Certificate:   {path}");
     }
+    if let Some(audit) = &cert.nvfp4_scale_audit {
+        let _ = writeln!(
+            out,
+            "NVFP4 Scale Audit: {} module(s), {} block scale(s)",
+            audit.nvfp4_module_count, audit.total_block_scales
+        );
+        let _ = writeln!(
+            out,
+            "  Saturated 448.0 Scales:     {}",
+            audit.saturated_448_block_scales
+        );
+        let _ = writeln!(
+            out,
+            "  Subnormal (2^-9) / Zero:    {} / {}",
+            audit.min_subnormal_block_scales, audit.zero_block_scales
+        );
+        if let (Some(min_s2), Some(max_s2)) = (audit.min_weight_scale_2, audit.max_weight_scale_2) {
+            let _ = writeln!(
+                out,
+                "  weight_scale_2 Range:       {min_s2:.6e} ..= {max_s2:.6e}"
+            );
+        }
+        if let Some(max_norm) = audit.max_norm_weight_inf {
+            let _ = writeln!(out, "  Max RMSNorm |w|_inf:        {max_norm:.6e}");
+        }
+    }
     if let Some(drift) = &cert.drift_report {
         let _ = writeln!(
             out,
@@ -343,6 +436,49 @@ pub(crate) fn format_human_summary(
             "  Max Element Abs Error:      {:.6e}",
             drift.max_abs_error
         );
+    }
+    if let Some(eym) = eym_sidecar {
+        let mode_label = if eym.orthogonal_project {
+            "orthogonal-project"
+        } else {
+            "standard"
+        };
+        let _ = writeln!(
+            out,
+            "EYM Sidecar:   {} module(s) extracted ({} unchanged, {} below threshold, rank={}, mode={mode_label})",
+            eym.modules_extracted, eym.modules_unchanged, eym.modules_below_threshold, eym.rank
+        );
+        let _ = writeln!(
+            out,
+            "  Output Artifact:            {} ({:.3} MiB)",
+            eym.output_path,
+            eym.output_bytes as f64 / BYTES_PER_MIB
+        );
+        if let Some(gap) = eym.mean_spectral_gap_ratio {
+            let _ = writeln!(out, "  Mean sv1/sv2 Spectral Gap:  {gap:.3}x");
+        }
+        let _ = writeln!(
+            out,
+            "  Max Spectral (Raw->Rep):    {:.6e} -> {:.6e} (BF16: {:.6e})",
+            eym.max_raw_spectral_upper,
+            eym.max_repaired_spectral_upper,
+            eym.max_bf16_repaired_spectral_upper
+        );
+        let _ = writeln!(
+            out,
+            "  Mean Spectral (Raw->Rep):   {:.6e} -> {:.6e} (BF16: {:.6e})",
+            eym.mean_raw_spectral_upper,
+            eym.mean_repaired_spectral_upper,
+            eym.mean_bf16_repaired_spectral_upper
+        );
+        let _ = writeln!(
+            out,
+            "  Mean Frobenius (Raw->BF16): {:.6e} -> {:.6e}",
+            eym.mean_raw_frobenius_upper, eym.mean_bf16_repaired_frobenius_upper
+        );
+        if let Some(leak) = eym.max_orthogonal_complement_leak_upper {
+            let _ = writeln!(out, "  Max Ortho Complement Leak:  {leak:.6e}");
+        }
     }
     out
 }
@@ -418,6 +554,13 @@ mod tests {
             "6",
             "--json",
             "--fail-on-ftz-risk",
+            "--extract-eym-sidecar",
+            "/tmp/eym.safetensors",
+            "--eym-rank",
+            "2",
+            "--orthogonal-project",
+            "--min-rel-frob",
+            "0.005",
         ])
         .unwrap();
         let EntryCommand::VerifyWeights(args) = parsed.command else {
@@ -430,6 +573,36 @@ mod tests {
         assert!(args.json);
         assert!(args.fail_on_ftz_risk);
         assert_eq!(args.verify_cert, None);
+        assert_eq!(
+            args.extract_eym_sidecar,
+            Some(PathBuf::from("/tmp/eym.safetensors"))
+        );
+        assert_eq!(args.eym_rank, 2);
+        assert!(args.orthogonal_project);
+        assert!((args.min_rel_frob - 0.005).abs() < 1e-12);
+
+        // Verify defaults when EYM flags are omitted.
+        let minimal =
+            EntryCli::try_parse_from(["flux-cli", "verify-weights", "/tmp/ckpt"]).unwrap();
+        let EntryCommand::VerifyWeights(min_args) = minimal.command else {
+            panic!("expected VerifyWeights subcommand");
+        };
+        assert_eq!(min_args.extract_eym_sidecar, None);
+        assert_eq!(min_args.eym_rank, 1);
+        assert!(!min_args.orthogonal_project);
+        assert!((min_args.min_rel_frob - 1e-4).abs() < 1e-12);
+
+        // --extract-eym-sidecar requires --reference.
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/ckpt",
+                "--extract-eym-sidecar",
+                "/tmp/eym.safetensors",
+            ])
+            .is_err()
+        );
 
         // --output conflicts with --verify-cert.
         assert!(
@@ -462,6 +635,10 @@ mod tests {
             deflate_rank: 2,
             json: false,
             fail_on_ftz_risk: true,
+            extract_eym_sidecar: None,
+            eym_rank: DEFAULT_EYM_RANK,
+            orthogonal_project: false,
+            min_rel_frob: DEFAULT_MIN_REL_FROB,
         })
         .unwrap();
         assert!(cert_path.is_file());
@@ -475,6 +652,10 @@ mod tests {
             deflate_rank: DEFAULT_DEFLATE_RANK,
             json: true,
             fail_on_ftz_risk: true,
+            extract_eym_sidecar: None,
+            eym_rank: DEFAULT_EYM_RANK,
+            orthogonal_project: false,
+            min_rel_frob: DEFAULT_MIN_REL_FROB,
         })
         .unwrap();
 
@@ -494,9 +675,130 @@ mod tests {
                 deflate_rank: DEFAULT_DEFLATE_RANK,
                 json: false,
                 fail_on_ftz_risk: false,
+                extract_eym_sidecar: None,
+                eym_rank: DEFAULT_EYM_RANK,
+                orthogonal_project: false,
+                min_rel_frob: DEFAULT_MIN_REL_FROB,
             })
             .is_err()
         );
+    }
+
+    fn write_nvfp4_model(dir: &Path, o_proj_packed: &[u8], scales: &[u8], scale2: f32) {
+        let mut header = Map::new();
+        let mut data = Vec::new();
+        let s2_bytes = scale2.to_le_bytes();
+        let norm_bytes: Vec<u8> = [0x3f80u16, 0x4000u16]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let entries: &[(&str, &str, &[usize], &[u8])] = &[
+            (
+                "layers.0.self_attn.o_proj.weight",
+                "U8",
+                &[4, 16],
+                o_proj_packed,
+            ),
+            (
+                "layers.0.self_attn.o_proj.weight_scale",
+                "F8_E4M3",
+                &[4, 2],
+                scales,
+            ),
+            (
+                "layers.0.self_attn.o_proj.weight_scale_2",
+                "F32",
+                &[1],
+                &s2_bytes,
+            ),
+            ("layers.0.input_layernorm.weight", "BF16", &[2], &norm_bytes),
+        ];
+        for &(name, dtype, shape, raw) in entries {
+            let start = data.len();
+            data.extend_from_slice(raw);
+            header.insert(
+                name.to_owned(),
+                json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [start, data.len()]
+                }),
+            );
+        }
+        let mut header_bytes = serde_json::to_vec(&Value::Object(header)).unwrap();
+        while !header_bytes.len().is_multiple_of(8) {
+            header_bytes.push(b' ');
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data);
+        fs::write(dir.join("model.safetensors"), out).unwrap();
+    }
+
+    #[test]
+    fn end_to_end_nvfp4_scale_audit_and_eym_sidecar_extraction() {
+        let ref_dir = TempDir::new("nvfp4-cli-ref");
+        let cand_dir = TempDir::new("nvfp4-cli-cand");
+        let out_dir = TempDir::new("nvfp4-cli-out");
+
+        let ref_packed = vec![0x22u8; 4 * 16];
+        let mut cand_packed = ref_packed.clone();
+        for b in &mut cand_packed[0..16] {
+            *b = 0x66;
+        }
+        let scales = vec![0x7eu8, 0x38, 0x01, 0x00, 0x38, 0x38, 0x38, 0x38];
+        write_nvfp4_model(ref_dir.path(), &ref_packed, &scales, 0.01);
+        write_nvfp4_model(cand_dir.path(), &cand_packed, &scales, 0.01);
+
+        let cert_path = out_dir.path().join("weights.cert.json");
+        let sidecar_path = out_dir.path().join("ablit.eym.safetensors");
+
+        run(VerifyWeightsArgs {
+            model_dir: cand_dir.path().to_path_buf(),
+            output: Some(cert_path.clone()),
+            verify_cert: None,
+            reference: Some(ref_dir.path().to_path_buf()),
+            deflate_rank: 2,
+            json: true,
+            fail_on_ftz_risk: false,
+            extract_eym_sidecar: Some(sidecar_path.clone()),
+            eym_rank: 1,
+            orthogonal_project: true,
+            min_rel_frob: 1e-4,
+        })
+        .unwrap();
+
+        assert!(cert_path.is_file());
+        assert!(sidecar_path.is_file());
+
+        let cert: WeightAttestationCertificate =
+            serde_json::from_str(&fs::read_to_string(&cert_path).unwrap()).unwrap();
+        let audit = cert.nvfp4_scale_audit.expect("NVFP4 scale audit populated");
+        assert_eq!(audit.nvfp4_module_count, 1);
+        assert_eq!(audit.saturated_448_block_scales, 1);
+        assert_eq!(audit.min_subnormal_block_scales, 1);
+        assert_eq!(audit.zero_block_scales, 1);
+        assert_eq!(audit.max_norm_weight_inf, Some(2.0));
+
+        // Verify human summary renders both NVFP4 Scale Audit and EYM Sidecar sections cleanly.
+        let sidecar_report = extract_eym_sidecar(
+            ref_dir.path(),
+            cand_dir.path(),
+            &sidecar_path,
+            &EymExtractOptions {
+                rank: 1,
+                orthogonal_project: true,
+                min_rel_frob: 1e-4,
+                max_modules: None,
+            },
+        )
+        .unwrap();
+        let summary = format_human_summary("attest", &cert, Some(&sidecar_report), 0.1, 1.0, None);
+        assert!(summary.contains("NVFP4 Scale Audit:"));
+        assert!(summary.contains("Saturated 448.0 Scales:"));
+        assert!(summary.contains("EYM Sidecar:"));
+        assert!(summary.contains("Max Ortho Complement Leak:"));
     }
 
     #[test]

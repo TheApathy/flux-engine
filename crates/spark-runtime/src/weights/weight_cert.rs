@@ -29,6 +29,14 @@ use super::loader::resolve_shard_path;
 /// Schema version tag emitted in `weights.cert.json`.
 pub const WEIGHT_CERT_SCHEMA: &str = "flux.weight_cert.v1";
 
+/// Schema version tag written to `__metadata__.schema` in CEGIS EYM sidecar `.safetensors` files.
+pub const EYM_SIDECAR_SCHEMA: &str = "flux.eym_sidecar.v1";
+
+/// Exact OCP FP4 E2M1 value lookup table indexed by 4-bit nibble (`0x0..=0xF`).
+pub const NVFP4_E2M1_LUT: [f64; 16] = [
+    0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0, -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
+];
+
 /// Maximum accepted safetensors JSON header size (64 MiB), matching `SafetensorsLoader`.
 const MAX_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 
@@ -56,8 +64,14 @@ pub const DEFAULT_DEFLATE_RANK: usize = 4;
 /// Maximum implicit power-iteration steps per singular triplet proposal.
 const MAX_POWER_ITERS: usize = 24;
 
+/// Maximum implicit power-iteration steps for CEGIS EYM spike extraction.
+const CEGIS_MAX_POWER_ITERS: usize = 40;
+
 /// Relative convergence tolerance on the untrusted Rayleigh quotient proposal.
 const POWER_ITER_REL_TOL: f64 = 1e-8;
+
+/// Tighter convergence tolerance for CEGIS EYM singular triplet extraction.
+const CEGIS_POWER_ITER_REL_TOL: f64 = 1e-10;
 
 // ──────────────────────────────────────────────────────────────────────────────
 // Tier W1: Kani-friendly 64-bit SWAR Zero-Poison Scanners
@@ -183,6 +197,184 @@ pub const fn fp8_e8m0_oct_all_valid(word: u64) -> bool {
 #[must_use]
 pub const fn f64_bits_finite(bits: u64) -> bool {
     (bits & 0x7ff0_0000_0000_0000) != 0x7ff0_0000_0000_0000
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// Exact Native NVFP4 & MXFP8 Decoders (Matches kernels/gb10 & qat_quantization_spec)
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Decode an OCP FP8 E4M3FN byte to exact IEEE-754 `f64`.
+///
+/// `0x7F` and `0xFF` decode to `f64::NAN`. Subnormals (`exp == 0`) decode as
+/// `(-1)^s * (m / 512.0)` (`2^-6 * m/8`); normals decode as `(-1)^s * (1 + m/8) * 2^(exp - 7)`.
+#[inline]
+#[must_use]
+pub fn decode_fp8_e4m3_f64(byte: u8) -> f64 {
+    let neg = (byte & 0x80) != 0;
+    let exp = (byte >> 3) & 0x0f;
+    let mant = byte & 0x07;
+    if exp == 0x0f && mant == 0x07 {
+        return f64::NAN;
+    }
+    let mag = if exp == 0 {
+        f64::from(mant) / 512.0
+    } else {
+        (1.0 + f64::from(mant) / 8.0) * 2.0_f64.powi(i32::from(exp) - 7)
+    };
+    if neg { -mag } else { mag }
+}
+
+/// Decode an OCP MX `F8_E8M0` exponent-only scale byte to exact IEEE-754 `f64`.
+///
+/// `0xFF` decodes to `f64::NAN`; all other bytes `0x00..=0xFE` decode to `2^(byte - 127)`.
+#[inline]
+#[must_use]
+pub fn decode_fp8_e8m0_f64(byte: u8) -> f64 {
+    if byte == 0xff {
+        return f64::NAN;
+    }
+    2.0_f64.powi(i32::from(byte) - 127)
+}
+
+/// Dequantize a ModelOpt NVFP4 2D tensor into exact row-major `[rows, cols]` `f64` values.
+///
+/// Layout:
+/// - `packed`: `U8` bytes `[rows, cols / 2]`, low nibble = even column, high nibble = odd column.
+/// - `block_scales`: `F8_E4M3` bytes `[rows, cols / 16]` (one E4M3FN scale per 16 weights).
+/// - `scale2`: per-tensor `F32` global scale (`weight_scale_2`).
+///
+/// Formula: `val = NVFP4_E2M1_LUT[nib] * decode_fp8_e4m3_f64(scale) * f64::from(scale2)`.
+///
+/// # Errors
+/// Fails closed on zero/misaligned shapes, length mismatches, or non-finite scales/outputs.
+pub fn dequantize_nvfp4_to_f64(
+    packed: &[u8],
+    block_scales: &[u8],
+    scale2: f32,
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f64>> {
+    ensure!(
+        rows > 0 && cols > 0 && cols.is_multiple_of(16),
+        "invalid NVFP4 logical shape [{rows}, {cols}]: cols must be a positive multiple of 16"
+    );
+    ensure!(scale2.is_finite(), "non-finite NVFP4 weight_scale_2");
+    let packed_cols = cols / 2;
+    let scale_cols = cols / 16;
+    let expected_packed = rows
+        .checked_mul(packed_cols)
+        .context("NVFP4 packed size overflow")?;
+    let expected_scales = rows
+        .checked_mul(scale_cols)
+        .context("NVFP4 scale size overflow")?;
+    ensure!(
+        packed.len() == expected_packed,
+        "NVFP4 packed buffer length {} != expected {expected_packed}",
+        packed.len()
+    );
+    ensure!(
+        block_scales.len() == expected_scales,
+        "NVFP4 scale buffer length {} != expected {expected_scales}",
+        block_scales.len()
+    );
+    let total = rows
+        .checked_mul(cols)
+        .context("NVFP4 total size overflow")?;
+    let mut out = Vec::with_capacity(total);
+    let s2 = f64::from(scale2);
+
+    for r in 0..rows {
+        let p_row = &packed[r * packed_cols..(r + 1) * packed_cols];
+        let s_row = &block_scales[r * scale_cols..(r + 1) * scale_cols];
+        for (blk, &s_byte) in s_row.iter().enumerate() {
+            let bs = decode_fp8_e4m3_f64(s_byte);
+            ensure!(
+                bs.is_finite(),
+                "non-finite NVFP4 FP8 E4M3 block scale 0x{s_byte:02x} at row {r} block {blk}"
+            );
+            let p_blk = &p_row[blk * 8..(blk + 1) * 8];
+            for &byte in p_blk {
+                let lo = usize::from(byte & 0x0f);
+                let hi = usize::from(byte >> 4);
+                let v_lo = NVFP4_E2M1_LUT[lo] * bs * s2;
+                let v_hi = NVFP4_E2M1_LUT[hi] * bs * s2;
+                ensure!(
+                    v_lo.is_finite() && v_hi.is_finite(),
+                    "non-finite NVFP4 dequantized value at row {r} block {blk}"
+                );
+                out.push(v_lo);
+                out.push(v_hi);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Dequantize an MXFP8 2D tensor into exact row-major `[rows, cols]` `f64` values.
+///
+/// Layout:
+/// - `weights_e4m3`: `F8_E4M3` bytes `[rows, cols]`.
+/// - `scales_e8m0`: `U8`/`F8_E8M0` bytes `[rows, cols / 32]` (one E8M0 scale per 32 weights).
+///
+/// Formula: `val = decode_fp8_e4m3_f64(weight) * decode_fp8_e8m0_f64(scale_inv)`.
+///
+/// # Errors
+/// Fails closed on zero/misaligned shapes, length mismatches, or non-finite weights/scales/outputs.
+pub fn dequantize_mxfp8_to_f64(
+    weights_e4m3: &[u8],
+    scales_e8m0: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<Vec<f64>> {
+    ensure!(
+        rows > 0 && cols > 0 && cols.is_multiple_of(32),
+        "invalid MXFP8 logical shape [{rows}, {cols}]: cols must be a positive multiple of 32"
+    );
+    let scale_cols = cols / 32;
+    let expected_weights = rows
+        .checked_mul(cols)
+        .context("MXFP8 weight size overflow")?;
+    let expected_scales = rows
+        .checked_mul(scale_cols)
+        .context("MXFP8 scale size overflow")?;
+    ensure!(
+        weights_e4m3.len() == expected_weights,
+        "MXFP8 weight buffer length {} != expected {expected_weights}",
+        weights_e4m3.len()
+    );
+    ensure!(
+        scales_e8m0.len() == expected_scales,
+        "MXFP8 scale buffer length {} != expected {expected_scales}",
+        scales_e8m0.len()
+    );
+    let mut out = Vec::with_capacity(expected_weights);
+
+    for r in 0..rows {
+        let w_row = &weights_e4m3[r * cols..(r + 1) * cols];
+        let s_row = &scales_e8m0[r * scale_cols..(r + 1) * scale_cols];
+        for (blk, &s_byte) in s_row.iter().enumerate() {
+            let scale = decode_fp8_e8m0_f64(s_byte);
+            ensure!(
+                scale.is_finite(),
+                "non-finite MXFP8 E8M0 scale 0x{s_byte:02x} at row {r} block {blk}"
+            );
+            let w_blk = &w_row[blk * 32..(blk + 1) * 32];
+            for &w_byte in w_blk {
+                let w = decode_fp8_e4m3_f64(w_byte);
+                ensure!(
+                    w.is_finite(),
+                    "non-finite MXFP8 E4M3 weight 0x{w_byte:02x} at row {r} block {blk}"
+                );
+                let val = w * scale;
+                ensure!(
+                    val.is_finite(),
+                    "non-finite MXFP8 dequantized value at row {r} block {blk}"
+                );
+                out.push(val);
+            }
+        }
+    }
+    Ok(out)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -335,6 +527,144 @@ pub struct CheckpointDriftReport {
     pub tensors: Vec<TensorDriftAttestation>,
 }
 
+/// NVFP4 block-scale dynamic-range and RMSNorm infinity-norm audit summary (Pillar 4).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Nvfp4ScaleAuditSummary {
+    /// Number of ModelOpt NVFP4 modules detected (`*.weight_scale_2` scalar `F32`).
+    pub nvfp4_module_count: u64,
+    /// Total FP8 E4M3 block scales scanned across NVFP4 `*.weight_scale` tensors.
+    pub total_block_scales: u64,
+    /// Count of exact zero (`0x00` / `0x80`) FP8 E4M3 block scales.
+    pub zero_block_scales: u64,
+    /// Count of minimum subnormal (`|x| == 2^-9`, `byte & 0x7F == 0x01`) block scales.
+    pub min_subnormal_block_scales: u64,
+    /// Count of saturated max (`|x| == 448.0`, `byte & 0x7F == 0x7E`) block scales.
+    pub saturated_448_block_scales: u64,
+    /// Minimum `weight_scale_2` scalar across all NVFP4 modules.
+    pub min_weight_scale_2: Option<f64>,
+    /// Maximum `weight_scale_2` scalar across all NVFP4 modules.
+    pub max_weight_scale_2: Option<f64>,
+    /// Maximum `|w|` across 1D floating-point RMSNorm/LayerNorm weight tensors
+    /// (for zero-centered `1 + w` RMSNorm layers, `||1 + w||_inf <= 1 + max_norm_weight_inf`).
+    pub max_norm_weight_inf: Option<f64>,
+}
+
+/// Configuration options for [`extract_eym_sidecar`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct EymExtractOptions {
+    /// Low-rank factor rank `R` to extract per drifted module.
+    pub rank: usize,
+    /// When `true`, construct exact orthogonal projection `W_ref + U Vt = (I - U_basis U_basis^T) W_ref`.
+    pub orthogonal_project: bool,
+    /// Minimum relative Frobenius drift `||W_target - W_ref||_F / ||W_ref||_F` required to extract a module.
+    pub min_rel_frob: f64,
+    /// Optional cap on the number of drifted modules extracted (canonical sorted order).
+    pub max_modules: Option<usize>,
+}
+
+impl Default for EymExtractOptions {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl EymExtractOptions {
+    /// Create default CEGIS EYM sidecar extraction options (`rank = 1`, `orthogonal_project = false`,
+    /// `min_rel_frob = 1e-4`, `max_modules = None`).
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            rank: 1,
+            orthogonal_project: false,
+            min_rel_frob: 1e-4,
+            max_modules: None,
+        }
+    }
+}
+
+/// Per-module CEGIS EYM spike extraction certificate inside [`EymSidecarReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EymModuleReport {
+    /// Logical module prefix (e.g. `model.language_model.layers.0.self_attn.o_proj`).
+    pub module_prefix: String,
+    /// Matrix row count `N`.
+    pub rows: usize,
+    /// Matrix column count `K`.
+    pub cols: usize,
+    /// Extracted low-rank factor rank `R`.
+    pub rank: usize,
+    /// Sound directed-rounding upper bound $\ge \|E\|_2$ before repair.
+    pub raw_spectral_upper: f64,
+    /// Sound directed-rounding upper bound $\ge \|E\|_F$ before repair.
+    pub raw_frobenius_upper: f64,
+    /// Relative Frobenius drift upper bound $\ge \|E\|_F / \|W_{\text{ref}}\|_F$.
+    pub relative_frobenius_upper: f64,
+    /// Signal-to-noise spectral gap $\sigma_1 / \sigma_2$ when $\sigma_2 > 0$.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spectral_gap_ratio: Option<f64>,
+    /// Sound directed-rounding upper bound $\ge \|E - U V^T\|_2$ (`f64` factors).
+    pub repaired_spectral_upper: f64,
+    /// Sound directed-rounding upper bound $\ge \|E - U V^T\|_F$ (`f64` factors).
+    pub repaired_frobenius_upper: f64,
+    /// Sound directed-rounding upper bound $\ge \|E - U_{\mathrm{bf16}} V^T_{\mathrm{bf16}}\|_2$.
+    pub bf16_repaired_spectral_upper: f64,
+    /// Sound directed-rounding upper bound $\ge \|E - U_{\mathrm{bf16}} V^T_{\mathrm{bf16}}\|_F$.
+    pub bf16_repaired_frobenius_upper: f64,
+    /// When `orthogonal_project == true`: directed-rounding upper bound on
+    /// $\|U_{\text{basis}}^T (W_{\text{ref}} + U V^T)\|_F$.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub orthogonal_complement_leak_upper: Option<f64>,
+}
+
+/// Summary report returned by [`extract_eym_sidecar`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EymSidecarReport {
+    /// Sidecar metadata schema (`"flux.eym_sidecar.v1"`).
+    pub schema: String,
+    /// Output `.safetensors` path written.
+    pub output_path: String,
+    /// Output `.safetensors` file size in bytes.
+    pub output_bytes: u64,
+    /// Requested low-rank factor rank `R`.
+    pub rank: usize,
+    /// Whether orthogonal projection recovery mode was enabled.
+    pub orthogonal_project: bool,
+    /// Minimum relative Frobenius threshold applied.
+    pub min_rel_frob: f64,
+    /// Number of drifted modules written to the sidecar.
+    pub modules_extracted: usize,
+    /// Number of matching modules skipped via byte-identical fast-path.
+    pub modules_unchanged: usize,
+    /// Number of drifted modules skipped with `relative_frobenius_upper < min_rel_frob`.
+    pub modules_below_threshold: usize,
+    /// Number of non-matching or non-2D tensors skipped.
+    pub modules_skipped: usize,
+    /// Maximum raw spectral drift upper bound across extracted modules.
+    pub max_raw_spectral_upper: f64,
+    /// Mean raw spectral drift upper bound across extracted modules.
+    pub mean_raw_spectral_upper: f64,
+    /// Maximum repaired spectral drift upper bound (`f64`) across extracted modules.
+    pub max_repaired_spectral_upper: f64,
+    /// Mean repaired spectral drift upper bound (`f64`) across extracted modules.
+    pub mean_repaired_spectral_upper: f64,
+    /// Maximum BF16 repaired spectral drift upper bound across extracted modules.
+    pub max_bf16_repaired_spectral_upper: f64,
+    /// Mean BF16 repaired spectral drift upper bound across extracted modules.
+    pub mean_bf16_repaired_spectral_upper: f64,
+    /// Mean raw Frobenius drift upper bound across extracted modules.
+    pub mean_raw_frobenius_upper: f64,
+    /// Mean BF16 repaired Frobenius drift upper bound across extracted modules.
+    pub mean_bf16_repaired_frobenius_upper: f64,
+    /// Mean `sv1 / sv2` spectral gap across extracted modules with defined gap.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean_spectral_gap_ratio: Option<f64>,
+    /// Maximum orthogonal complement leak upper bound across extracted modules (`orthogonal_project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_orthogonal_complement_leak_upper: Option<f64>,
+    /// Per-module extraction details sorted canonically by `module_prefix`.
+    pub modules: Vec<EymModuleReport>,
+}
+
 /// Complete tamper-evident checkpoint verification certificate (`weights.cert.json`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WeightAttestationCertificate {
@@ -367,6 +697,9 @@ pub struct WeightAttestationCertificate {
     /// Optional Tier W2 drift report populated when `--reference` is supplied.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub drift_report: Option<CheckpointDriftReport>,
+    /// Optional Pillar 4 NVFP4 scale-clipping & dynamic-range audit summary.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nvfp4_scale_audit: Option<Nvfp4ScaleAuditSummary>,
 }
 
 /// Compute the canonical domain-separated SHA-256 leaf digest for a single tensor.
@@ -512,6 +845,7 @@ pub fn verify_checkpoint_weights(
         bf16_ftz_danger_tensors: scan.bf16_ftz_danger_tensors,
         shards: scan.shards,
         drift_report,
+        nvfp4_scale_audit: scan.nvfp4_scale_audit,
     })
 }
 
@@ -698,8 +1032,46 @@ pub fn verify_weight_certificate(
         live.bf16_ftz_danger_scale_count,
         cert.bf16_ftz_danger_scale_count
     );
+    if let Some(expected_audit) = cert.nvfp4_scale_audit {
+        let actual_audit = live.nvfp4_scale_audit.context(
+            "certificate includes nvfp4_scale_audit, but live checkpoint has no NVFP4 scales",
+        )?;
+        ensure!(
+            actual_audit.nvfp4_module_count == expected_audit.nvfp4_module_count
+                && actual_audit.total_block_scales == expected_audit.total_block_scales
+                && actual_audit.zero_block_scales == expected_audit.zero_block_scales
+                && actual_audit.min_subnormal_block_scales
+                    == expected_audit.min_subnormal_block_scales
+                && actual_audit.saturated_448_block_scales
+                    == expected_audit.saturated_448_block_scales
+                && opt_f64_matches(
+                    actual_audit.min_weight_scale_2,
+                    expected_audit.min_weight_scale_2,
+                )
+                && opt_f64_matches(
+                    actual_audit.max_weight_scale_2,
+                    expected_audit.max_weight_scale_2,
+                )
+                && opt_f64_matches(
+                    actual_audit.max_norm_weight_inf,
+                    expected_audit.max_norm_weight_inf,
+                ),
+            "nvfp4_scale_audit mismatch: live={actual_audit:?}, cert={expected_audit:?}"
+        );
+    }
 
     Ok(())
+}
+
+fn opt_f64_matches(a: Option<f64>, b: Option<f64>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let scale = x.abs().max(y.abs()).max(1.0);
+            (x - y).abs() <= 1e-12 * scale
+        }
+        _ => false,
+    }
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -732,6 +1104,7 @@ struct CheckpointScanResult {
     bf16_ftz_danger_scale_count: u64,
     bf16_ftz_danger_tensors_truncated: bool,
     bf16_ftz_danger_tensors: Vec<FtzDangerTensor>,
+    nvfp4_scale_audit: Option<Nvfp4ScaleAuditSummary>,
 }
 
 fn discover_checkpoint_shards(model_dir: &Path) -> Result<CheckpointPlan> {
@@ -859,6 +1232,7 @@ fn scan_checkpoint_plan(plan: &CheckpointPlan) -> Result<CheckpointScanResult> {
     let mut bf16_ftz_danger_scale_count = 0u64;
     let mut bf16_ftz_danger_tensors: Vec<FtzDangerTensor> = Vec::new();
     let mut bf16_ftz_danger_tensors_truncated = false;
+    let mut audit_acc = Nvfp4ScaleAuditSummary::default();
 
     for planned in &plan.shards {
         let shard_scan = scan_single_shard(planned, &mut buffer, &mut seen_tensors)?;
@@ -890,12 +1264,19 @@ fn scan_checkpoint_plan(plan: &CheckpointPlan) -> Result<CheckpointScanResult> {
                 bf16_ftz_danger_tensors_truncated = true;
             }
         }
+        merge_nvfp4_scale_audit(&mut audit_acc, &shard_scan.nvfp4_scale_audit)?;
         shard_leaf_hashes.push(shard_scan.leaf_hash);
         shard_attestations.push(shard_scan.attestation);
     }
 
     ensure!(total_tensors > 0, "checkpoint contains zero tensors");
     let merkle_root = compute_merkle_root(&shard_leaf_hashes);
+    let nvfp4_scale_audit = if audit_acc.nvfp4_module_count > 0 || audit_acc.total_block_scales > 0
+    {
+        Some(audit_acc)
+    } else {
+        None
+    };
 
     Ok(CheckpointScanResult {
         shards: shard_attestations,
@@ -908,7 +1289,44 @@ fn scan_checkpoint_plan(plan: &CheckpointPlan) -> Result<CheckpointScanResult> {
         bf16_ftz_danger_scale_count,
         bf16_ftz_danger_tensors_truncated,
         bf16_ftz_danger_tensors,
+        nvfp4_scale_audit,
     })
+}
+
+fn merge_nvfp4_scale_audit(
+    dst: &mut Nvfp4ScaleAuditSummary,
+    src: &Nvfp4ScaleAuditSummary,
+) -> Result<()> {
+    dst.nvfp4_module_count = dst
+        .nvfp4_module_count
+        .checked_add(src.nvfp4_module_count)
+        .context("nvfp4_module_count overflows u64")?;
+    dst.total_block_scales = dst
+        .total_block_scales
+        .checked_add(src.total_block_scales)
+        .context("total_block_scales overflows u64")?;
+    dst.zero_block_scales = dst
+        .zero_block_scales
+        .checked_add(src.zero_block_scales)
+        .context("zero_block_scales overflows u64")?;
+    dst.min_subnormal_block_scales = dst
+        .min_subnormal_block_scales
+        .checked_add(src.min_subnormal_block_scales)
+        .context("min_subnormal_block_scales overflows u64")?;
+    dst.saturated_448_block_scales = dst
+        .saturated_448_block_scales
+        .checked_add(src.saturated_448_block_scales)
+        .context("saturated_448_block_scales overflows u64")?;
+    if let Some(v) = src.min_weight_scale_2 {
+        dst.min_weight_scale_2 = Some(dst.min_weight_scale_2.map_or(v, |cur| cur.min(v)));
+    }
+    if let Some(v) = src.max_weight_scale_2 {
+        dst.max_weight_scale_2 = Some(dst.max_weight_scale_2.map_or(v, |cur| cur.max(v)));
+    }
+    if let Some(v) = src.max_norm_weight_inf {
+        dst.max_norm_weight_inf = Some(dst.max_norm_weight_inf.map_or(v, |cur| cur.max(v)));
+    }
+    Ok(())
 }
 
 struct SingleShardScan {
@@ -918,6 +1336,7 @@ struct SingleShardScan {
     bf16_ftz_danger_count: u64,
     bf16_ftz_danger_scale_count: u64,
     bf16_ftz_danger_tensors: Vec<FtzDangerTensor>,
+    nvfp4_scale_audit: Nvfp4ScaleAuditSummary,
 }
 
 fn scan_single_shard(
@@ -1065,12 +1484,13 @@ fn scan_single_shard(
         planned.shard_name
     );
 
-    // Stream payload sequentially in 4 MiB chunks, verifying 100% of elements via SWAR
-    // and computing per-tensor + per-shard SHA-256 digests.
+    // Stream payload sequentially in 4 MiB chunks, verifying 100% of elements via SWAR,
+    // computing per-tensor + per-shard SHA-256 digests, and auditing NVFP4/RMSNorm dynamic ranges.
     let mut tensor_leaves: BTreeMap<String, [u8; 32]> = BTreeMap::new();
     let mut bf16_ftz_danger_count = 0u64;
     let mut bf16_ftz_danger_scale_count = 0u64;
     let mut bf16_ftz_danger_tensors: Vec<FtzDangerTensor> = Vec::new();
+    let mut nvfp4_scale_audit = Nvfp4ScaleAuditSummary::default();
 
     for name in &offset_keys {
         let info = infos.get(name).with_context(|| {
@@ -1085,6 +1505,17 @@ fn scan_single_shard(
         let mut tensor_digest = DigestContext::new(&SHA256);
         let mut base_element = 0u64;
         let mut tensor_ftz_count = 0u64;
+
+        let is_nvfp4_block_scale = name.ends_with(".weight_scale") && info.dtype == Dtype::F8_E4M3;
+        let is_nvfp4_scale2 = name.ends_with(".weight_scale_2")
+            && info.dtype == Dtype::F32
+            && (info.shape.is_empty() || info.shape == [1]);
+        let is_norm_weight = info.shape.len() == 1
+            && is_norm_weight_tensor_name(name)
+            && matches!(
+                info.dtype,
+                Dtype::BF16 | Dtype::F16 | Dtype::F32 | Dtype::F64
+            );
 
         while remaining > 0 {
             let take = remaining.min(buffer.len());
@@ -1103,6 +1534,29 @@ fn scan_single_shard(
             tensor_ftz_count = tensor_ftz_count
                 .checked_add(chunk_ftz)
                 .context("tensor FTZ count overflows u64")?;
+
+            if is_nvfp4_block_scale {
+                audit_nvfp4_block_scale_chunk(chunk, &mut nvfp4_scale_audit)?;
+            } else if is_nvfp4_scale2 && base_element == 0 && chunk.len() == 4 {
+                let s2 = f64::from(f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]));
+                nvfp4_scale_audit.nvfp4_module_count = nvfp4_scale_audit
+                    .nvfp4_module_count
+                    .checked_add(1)
+                    .context("nvfp4_module_count overflow")?;
+                nvfp4_scale_audit.min_weight_scale_2 = Some(
+                    nvfp4_scale_audit
+                        .min_weight_scale_2
+                        .map_or(s2, |cur| cur.min(s2)),
+                );
+                nvfp4_scale_audit.max_weight_scale_2 = Some(
+                    nvfp4_scale_audit
+                        .max_weight_scale_2
+                        .map_or(s2, |cur| cur.max(s2)),
+                );
+            } else if is_norm_weight {
+                audit_norm_weight_chunk(info.dtype, chunk, &mut nvfp4_scale_audit);
+            }
+
             base_element = base_element
                 .checked_add(u64::try_from(take / elem_bytes).context("chunk elements overflow")?)
                 .context("element index overflows u64")?;
@@ -1180,7 +1634,91 @@ fn scan_single_shard(
         bf16_ftz_danger_count,
         bf16_ftz_danger_scale_count,
         bf16_ftz_danger_tensors,
+        nvfp4_scale_audit,
     })
+}
+
+fn is_norm_weight_tensor_name(name: &str) -> bool {
+    if !name.ends_with(".weight") {
+        return false;
+    }
+    let lower = name.to_ascii_lowercase();
+    lower.contains("norm") || lower.contains(".ln_")
+}
+
+fn audit_nvfp4_block_scale_chunk(chunk: &[u8], audit: &mut Nvfp4ScaleAuditSummary) -> Result<()> {
+    audit.total_block_scales = audit
+        .total_block_scales
+        .checked_add(u64::try_from(chunk.len()).context("block scale chunk length overflow")?)
+        .context("total_block_scales overflow")?;
+    let mut zeros = 0u64;
+    let mut min_sub = 0u64;
+    let mut sat_448 = 0u64;
+    for &b in chunk {
+        match b & 0x7f {
+            0x00 => zeros += 1,
+            0x01 => min_sub += 1,
+            0x7e => sat_448 += 1,
+            _ => {}
+        }
+    }
+    audit.zero_block_scales = audit
+        .zero_block_scales
+        .checked_add(zeros)
+        .context("zero_block_scales overflow")?;
+    audit.min_subnormal_block_scales = audit
+        .min_subnormal_block_scales
+        .checked_add(min_sub)
+        .context("min_subnormal_block_scales overflow")?;
+    audit.saturated_448_block_scales = audit
+        .saturated_448_block_scales
+        .checked_add(sat_448)
+        .context("saturated_448_block_scales overflow")?;
+    Ok(())
+}
+
+fn audit_norm_weight_chunk(dtype: Dtype, chunk: &[u8], audit: &mut Nvfp4ScaleAuditSummary) {
+    let mut max_abs = audit.max_norm_weight_inf.unwrap_or(0.0_f64);
+    let mut saw_any = audit.max_norm_weight_inf.is_some();
+    match dtype {
+        Dtype::BF16 => {
+            for pair in chunk.chunks_exact(2) {
+                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                let v = f64::from(f32::from_bits(u32::from(bits) << 16)).abs();
+                max_abs = max_abs.max(v);
+                saw_any = true;
+            }
+        }
+        Dtype::F16 => {
+            for pair in chunk.chunks_exact(2) {
+                let bits = u16::from_le_bytes([pair[0], pair[1]]);
+                let v = f64::from(half::f16::from_bits(bits).to_f32()).abs();
+                max_abs = max_abs.max(v);
+                saw_any = true;
+            }
+        }
+        Dtype::F32 => {
+            for quad in chunk.chunks_exact(4) {
+                let v = f64::from(f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]])).abs();
+                max_abs = max_abs.max(v);
+                saw_any = true;
+            }
+        }
+        Dtype::F64 => {
+            for oct in chunk.chunks_exact(8) {
+                let v = f64::from_le_bytes([
+                    oct[0], oct[1], oct[2], oct[3], oct[4], oct[5], oct[6], oct[7],
+                ])
+                .abs();
+                max_abs = max_abs.max(v);
+                saw_any = true;
+            }
+        }
+        _ => {}
+    }
+    if saw_any {
+        audit.max_norm_weight_inf = Some(max_abs);
+    }
 }
 
 /// Verify 100% of elements in `chunk` for `dtype` using SWAR scanners.
@@ -1584,21 +2122,262 @@ fn is_float_certifiable_dtype(dtype: Dtype) -> bool {
     matches!(dtype, Dtype::BF16 | Dtype::F16 | Dtype::F32)
 }
 
-fn read_tensor_as_f32(loc: &TensorLocation, tensor_name: &str) -> Result<Vec<f32>> {
+#[derive(Clone)]
+enum LogicalMatrixSpec<'a> {
+    Float {
+        weight: &'a TensorLocation,
+        rows: usize,
+        cols: usize,
+    },
+    Nvfp4 {
+        weight: &'a TensorLocation,
+        scale: &'a TensorLocation,
+        scale2: &'a TensorLocation,
+        rows: usize,
+        cols: usize,
+    },
+    Mxfp8 {
+        weight: &'a TensorLocation,
+        scale_inv: &'a TensorLocation,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl LogicalMatrixSpec<'_> {
+    fn shape(&self) -> (usize, usize) {
+        match *self {
+            Self::Float { rows, cols, .. }
+            | Self::Nvfp4 { rows, cols, .. }
+            | Self::Mxfp8 { rows, cols, .. } => (rows, cols),
+        }
+    }
+
+    fn dtype_label(&self) -> Result<&'static str> {
+        match self {
+            Self::Float { weight, .. } => canonical_dtype_name(weight.dtype),
+            Self::Nvfp4 { .. } => Ok("NVFP4"),
+            Self::Mxfp8 { .. } => Ok("MXFP8"),
+        }
+    }
+}
+
+fn discover_logical_2d_matrices(
+    index: &BTreeMap<String, TensorLocation>,
+) -> (BTreeMap<String, LogicalMatrixSpec<'_>>, BTreeSet<String>) {
+    let mut matrices = BTreeMap::new();
+    let mut companions = BTreeSet::new();
+
+    // Pass 1: Detect packed quantized logical 2D weight matrices (ModelOpt NVFP4 and MXFP8)
+    // and mark their companion scale tensors so they are never treated as standalone matrices.
+    for (name, loc) in index {
+        let Some(prefix) = name.strip_suffix(".weight") else {
+            continue;
+        };
+        if loc.shape.len() != 2 || loc.shape[0] == 0 || loc.shape[1] == 0 {
+            continue;
+        }
+
+        // ModelOpt NVFP4: weight (U8 [N, K/2]) + weight_scale (F8_E4M3 [N, K/16]) + weight_scale_2 (F32 [] or [1]).
+        if loc.dtype == Dtype::U8 && loc.shape[1].is_multiple_of(8) {
+            let scale_name = format!("{prefix}.weight_scale");
+            let scale2_name = format!("{prefix}.weight_scale_2");
+            if let (Some(scale), Some(scale2), Some(cols)) = (
+                index.get(&scale_name),
+                index.get(&scale2_name),
+                loc.shape[1].checked_mul(2),
+            ) && scale.dtype == Dtype::F8_E4M3
+                && scale.shape == [loc.shape[0], loc.shape[1] / 8]
+                && scale2.dtype == Dtype::F32
+                && (scale2.shape.is_empty() || scale2.shape == [1])
+            {
+                matrices.insert(
+                    name.clone(),
+                    LogicalMatrixSpec::Nvfp4 {
+                        weight: loc,
+                        scale,
+                        scale2,
+                        rows: loc.shape[0],
+                        cols,
+                    },
+                );
+                companions.insert(scale_name);
+                companions.insert(scale2_name);
+                continue;
+            }
+        }
+
+        // MXFP8: weight (F8_E4M3 [N, K]) + weight_scale_inv (U8|F8_E8M0 [N, K/32]).
+        if loc.dtype == Dtype::F8_E4M3 && loc.shape[1].is_multiple_of(32) {
+            let scale_inv_name = format!("{prefix}.weight_scale_inv");
+            if let Some(scale_inv) = index.get(&scale_inv_name)
+                && matches!(scale_inv.dtype, Dtype::U8 | Dtype::F8_E8M0)
+                && scale_inv.shape == [loc.shape[0], loc.shape[1] / 32]
+            {
+                matrices.insert(
+                    name.clone(),
+                    LogicalMatrixSpec::Mxfp8 {
+                        weight: loc,
+                        scale_inv,
+                        rows: loc.shape[0],
+                        cols: loc.shape[1],
+                    },
+                );
+                companions.insert(scale_inv_name);
+            }
+        }
+    }
+
+    // Pass 2: Register dense floating-point 2D matrices (BF16/F16/F32) not already claimed.
+    for (name, loc) in index {
+        if matrices.contains_key(name) || companions.contains(name) {
+            continue;
+        }
+        if is_float_certifiable_dtype(loc.dtype)
+            && loc.shape.len() == 2
+            && loc.shape[0] > 0
+            && loc.shape[1] > 0
+        {
+            matrices.insert(
+                name.clone(),
+                LogicalMatrixSpec::Float {
+                    weight: loc,
+                    rows: loc.shape[0],
+                    cols: loc.shape[1],
+                },
+            );
+        }
+    }
+
+    (matrices, companions)
+}
+
+fn read_raw_tensor_bytes(loc: &TensorLocation) -> Result<Vec<u8>> {
     let mut file = File::open(&loc.shard_path)
         .with_context(|| format!("opening shard {}", loc.shard_path.display()))?;
     file.seek(SeekFrom::Start(loc.file_offset))?;
     let mut raw = vec![0u8; loc.byte_len];
     file.read_exact(&mut raw)?;
     evict_page_cache(&file);
+    Ok(raw)
+}
 
+fn tensor_locations_bytes_equal(a: &TensorLocation, b: &TensorLocation) -> Result<bool> {
+    if a.byte_len != b.byte_len || a.dtype != b.dtype || a.shape != b.shape {
+        return Ok(false);
+    }
+    if a.shard_path == b.shard_path && a.file_offset == b.file_offset {
+        return Ok(true);
+    }
+    let mut fa = File::open(&a.shard_path)
+        .with_context(|| format!("opening shard {}", a.shard_path.display()))?;
+    let mut fb = File::open(&b.shard_path)
+        .with_context(|| format!("opening shard {}", b.shard_path.display()))?;
+    fa.seek(SeekFrom::Start(a.file_offset))?;
+    fb.seek(SeekFrom::Start(b.file_offset))?;
+
+    const CMP_CHUNK: usize = 64 * 1024;
+    let mut buf_a = vec![0u8; a.byte_len.min(CMP_CHUNK)];
+    let mut buf_b = vec![0u8; a.byte_len.min(CMP_CHUNK)];
+    let mut remaining = a.byte_len;
+    while remaining > 0 {
+        let take = remaining.min(buf_a.len());
+        fa.read_exact(&mut buf_a[..take])?;
+        fb.read_exact(&mut buf_b[..take])?;
+        if buf_a[..take] != buf_b[..take] {
+            return Ok(false);
+        }
+        remaining -= take;
+    }
+    Ok(true)
+}
+
+fn logical_matrices_bytes_equal(
+    cand: &LogicalMatrixSpec<'_>,
+    reference: &LogicalMatrixSpec<'_>,
+) -> Result<bool> {
+    match (cand, reference) {
+        (
+            LogicalMatrixSpec::Float { weight: cw, .. },
+            LogicalMatrixSpec::Float { weight: rw, .. },
+        ) => tensor_locations_bytes_equal(cw, rw),
+        (
+            LogicalMatrixSpec::Nvfp4 {
+                weight: cw,
+                scale: cs,
+                scale2: cs2,
+                ..
+            },
+            LogicalMatrixSpec::Nvfp4 {
+                weight: rw,
+                scale: rs,
+                scale2: rs2,
+                ..
+            },
+        ) => Ok(tensor_locations_bytes_equal(cs2, rs2)?
+            && tensor_locations_bytes_equal(cs, rs)?
+            && tensor_locations_bytes_equal(cw, rw)?),
+        (
+            LogicalMatrixSpec::Mxfp8 {
+                weight: cw,
+                scale_inv: cs,
+                ..
+            },
+            LogicalMatrixSpec::Mxfp8 {
+                weight: rw,
+                scale_inv: rs,
+                ..
+            },
+        ) => Ok(tensor_locations_bytes_equal(cs, rs)? && tensor_locations_bytes_equal(cw, rw)?),
+        _ => Ok(false),
+    }
+}
+
+fn read_logical_matrix_as_f64(spec: &LogicalMatrixSpec<'_>, tensor_name: &str) -> Result<Vec<f64>> {
+    match *spec {
+        LogicalMatrixSpec::Float { weight, .. } => read_float_tensor_as_f64(weight, tensor_name),
+        LogicalMatrixSpec::Nvfp4 {
+            weight,
+            scale,
+            scale2,
+            rows,
+            cols,
+        } => {
+            let s2_raw = read_raw_tensor_bytes(scale2)?;
+            ensure!(
+                s2_raw.len() == 4,
+                "NVFP4 `{tensor_name}` weight_scale_2 expected 4 bytes, got {}",
+                s2_raw.len()
+            );
+            let s2 = f32::from_le_bytes([s2_raw[0], s2_raw[1], s2_raw[2], s2_raw[3]]);
+            let packed = read_raw_tensor_bytes(weight)?;
+            let block_scales = read_raw_tensor_bytes(scale)?;
+            dequantize_nvfp4_to_f64(&packed, &block_scales, s2, rows, cols)
+                .with_context(|| format!("NVFP4 dequantization failed for `{tensor_name}`"))
+        }
+        LogicalMatrixSpec::Mxfp8 {
+            weight,
+            scale_inv,
+            rows,
+            cols,
+        } => {
+            let weights_e4m3 = read_raw_tensor_bytes(weight)?;
+            let scales_e8m0 = read_raw_tensor_bytes(scale_inv)?;
+            dequantize_mxfp8_to_f64(&weights_e4m3, &scales_e8m0, rows, cols)
+                .with_context(|| format!("MXFP8 dequantization failed for `{tensor_name}`"))
+        }
+    }
+}
+
+fn read_float_tensor_as_f64(loc: &TensorLocation, tensor_name: &str) -> Result<Vec<f64>> {
+    let raw = read_raw_tensor_bytes(loc)?;
     let out = match loc.dtype {
         Dtype::BF16 => {
             ensure!(raw.len().is_multiple_of(2), "odd BF16 length");
             let mut vals = Vec::with_capacity(raw.len() / 2);
             for pair in raw.chunks_exact(2) {
                 let bits = u16::from_le_bytes([pair[0], pair[1]]);
-                let v = f32::from_bits(u32::from(bits) << 16);
+                let v = f64::from(f32::from_bits(u32::from(bits) << 16));
                 ensure!(
                     v.is_finite(),
                     "non-finite BF16 value in tensor `{tensor_name}` during W2 certification"
@@ -1612,7 +2391,7 @@ fn read_tensor_as_f32(loc: &TensorLocation, tensor_name: &str) -> Result<Vec<f32
             let mut vals = Vec::with_capacity(raw.len() / 2);
             for pair in raw.chunks_exact(2) {
                 let bits = u16::from_le_bytes([pair[0], pair[1]]);
-                let v = half::f16::from_bits(bits).to_f32();
+                let v = f64::from(half::f16::from_bits(bits).to_f32());
                 ensure!(
                     v.is_finite(),
                     "non-finite F16 value in tensor `{tensor_name}` during W2 certification"
@@ -1625,7 +2404,7 @@ fn read_tensor_as_f32(loc: &TensorLocation, tensor_name: &str) -> Result<Vec<f32
             ensure!(raw.len().is_multiple_of(4), "unaligned F32 length");
             let mut vals = Vec::with_capacity(raw.len() / 4);
             for quad in raw.chunks_exact(4) {
-                let v = f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]);
+                let v = f64::from(f32::from_le_bytes([quad[0], quad[1], quad[2], quad[3]]));
                 ensure!(
                     v.is_finite(),
                     "non-finite F32 value in tensor `{tensor_name}` during W2 certification"
@@ -1646,6 +2425,8 @@ fn certify_checkpoint_drift(
 ) -> Result<CheckpointDriftReport> {
     let cand_index = index_checkpoint_tensors(model_dir)?;
     let ref_index = index_checkpoint_tensors(reference_dir)?;
+    let (cand_matrices, cand_companions) = discover_logical_2d_matrices(&cand_index);
+    let (ref_matrices, _) = discover_logical_2d_matrices(&ref_index);
 
     let mut tensors = Vec::new();
     let mut tensors_skipped = 0usize;
@@ -1655,27 +2436,36 @@ fn certify_checkpoint_drift(
     let mut max_rel_frob = 0.0_f64;
     let mut max_abs = 0.0_f64;
 
-    for (name, cand_loc) in &cand_index {
-        let Some(ref_loc) = ref_index.get(name) else {
+    for name in cand_index.keys() {
+        if cand_companions.contains(name) {
+            continue;
+        }
+        let (Some(cand_spec), Some(ref_spec)) = (cand_matrices.get(name), ref_matrices.get(name))
+        else {
             tensors_skipped += 1;
             continue;
         };
-        if cand_loc.shape.len() != 2
-            || cand_loc.shape != ref_loc.shape
-            || cand_loc.shape[0] == 0
-            || cand_loc.shape[1] == 0
-            || !is_float_certifiable_dtype(cand_loc.dtype)
-            || !is_float_certifiable_dtype(ref_loc.dtype)
-        {
+        let (rows, cols) = cand_spec.shape();
+        if (rows, cols) != ref_spec.shape() {
             tensors_skipped += 1;
             continue;
         }
-        let rows = cand_loc.shape[0];
-        let cols = cand_loc.shape[1];
-        let ref_vals = read_tensor_as_f32(ref_loc, name)?;
-        let cand_vals = read_tensor_as_f32(cand_loc, name)?;
-        let bounds = certify_matrix_drift_f32(&ref_vals, &cand_vals, rows, cols, deflate_rank)
-            .with_context(|| format!("Tier W2 drift certification failed for `{name}`"))?;
+
+        // Smart byte-identical fast-path: skip dequantization and SVD completely when raw bytes match.
+        let bounds = if logical_matrices_bytes_equal(cand_spec, ref_spec)? {
+            CertifiedDriftBounds {
+                frobenius_upper: 0.0,
+                schur_spectral_upper: 0.0,
+                weyl_spectral_upper: 0.0,
+                max_abs_error: 0.0,
+                relative_frobenius_upper: 0.0,
+            }
+        } else {
+            let ref_vals = read_logical_matrix_as_f64(ref_spec, name)?;
+            let cand_vals = read_logical_matrix_as_f64(cand_spec, name)?;
+            certify_matrix_drift_f64(&ref_vals, &cand_vals, rows, cols, deflate_rank)
+                .with_context(|| format!("Tier W2 drift certification failed for `{name}`"))?
+        };
 
         max_weyl = max_weyl.max(bounds.weyl_spectral_upper);
         max_schur = max_schur.max(bounds.schur_spectral_upper);
@@ -1689,8 +2479,8 @@ fn certify_checkpoint_drift(
             tensor_name: name.clone(),
             rows,
             cols,
-            reference_dtype: canonical_dtype_name(ref_loc.dtype)?.to_owned(),
-            candidate_dtype: canonical_dtype_name(cand_loc.dtype)?.to_owned(),
+            reference_dtype: ref_spec.dtype_label()?.to_owned(),
+            candidate_dtype: cand_spec.dtype_label()?.to_owned(),
             bounds,
         });
     }
@@ -1706,6 +2496,341 @@ fn certify_checkpoint_drift(
         max_abs_error: max_abs,
         tensors,
     })
+}
+
+// ──────────────────────────────────────────────────────────────────────────────
+// CEGIS EYM Low-Rank Sidecar Extraction
+// ──────────────────────────────────────────────────────────────────────────────
+
+/// Extract a BF16 CEGIS Eckart-Young-Mirsky low-rank repair sidecar `.safetensors`
+/// comparing `target_dir` against `reference_dir` across all matching logical 2D weight
+/// matrices (`NVFP4`, `MXFP8`, `BF16`, `F16`, `F32`).
+///
+/// Byte-identical modules are skipped instantaneously without dequantization or SVD.
+/// Every drifted module with `relative_frobenius_upper >= opts.min_rel_frob` emits
+/// `<prefix>.eym_u` (`[N, R]`, `BF16`) and `<prefix>.eym_vt` (`[R, K]`, `BF16`), plus
+/// `__metadata__` recording schema `"flux.eym_sidecar.v1"`, rank, mode, module count,
+/// raw vs repaired spectral upper bounds, and mean `sv1/sv2` spectral gap.
+///
+/// # Errors
+/// Fails closed on invalid options, unreadable/malformed checkpoints, non-finite weights,
+/// or filesystem write failures.
+pub fn extract_eym_sidecar(
+    reference_dir: &Path,
+    target_dir: &Path,
+    output_safetensors: &Path,
+    opts: &EymExtractOptions,
+) -> Result<EymSidecarReport> {
+    ensure!(opts.rank > 0, "EYM extraction rank must be >= 1");
+    ensure!(
+        opts.min_rel_frob.is_finite() && opts.min_rel_frob >= 0.0,
+        "min_rel_frob must be finite and >= 0"
+    );
+
+    let ref_index = index_checkpoint_tensors(reference_dir)?;
+    let target_index = index_checkpoint_tensors(target_dir)?;
+    let (ref_matrices, _) = discover_logical_2d_matrices(&ref_index);
+    let (target_matrices, target_companions) = discover_logical_2d_matrices(&target_index);
+
+    let mut modules = Vec::new();
+    let mut sidecar_tensors: Vec<(String, Vec<usize>, Vec<u8>)> = Vec::new();
+    let mut modules_unchanged = 0usize;
+    let mut modules_below_threshold = 0usize;
+    let mut modules_skipped = 0usize;
+
+    for name in target_index.keys() {
+        if target_companions.contains(name) {
+            continue;
+        }
+        let (Some(target_spec), Some(ref_spec)) =
+            (target_matrices.get(name), ref_matrices.get(name))
+        else {
+            modules_skipped += 1;
+            continue;
+        };
+        let (rows, cols) = target_spec.shape();
+        if (rows, cols) != ref_spec.shape() {
+            modules_skipped += 1;
+            continue;
+        }
+        if let Some(cap) = opts.max_modules
+            && modules.len() >= cap
+        {
+            modules_skipped += 1;
+            continue;
+        }
+
+        // Byte-identical fast-path: skip untouched modules instantaneously.
+        if logical_matrices_bytes_equal(target_spec, ref_spec)? {
+            modules_unchanged += 1;
+            continue;
+        }
+
+        let ref_vals = read_logical_matrix_as_f64(ref_spec, name)?;
+        let target_vals = read_logical_matrix_as_f64(target_spec, name)?;
+        let (raw_frob_up, rel_frob_up, max_abs, best_row, raw_schur_up) =
+            quick_diff_stats_f64(&ref_vals, &target_vals, rows, cols)?;
+        if max_abs == 0.0 {
+            modules_unchanged += 1;
+            continue;
+        }
+        if rel_frob_up < opts.min_rel_frob {
+            modules_below_threshold += 1;
+            continue;
+        }
+
+        let eff_rank = opts.rank.min(rows).min(cols);
+        let diff_view = MatrixDiffView {
+            reference: &ref_vals,
+            target: &target_vals,
+            rows,
+            cols,
+        };
+        let raw_stats = RawDiffStats {
+            frobenius_upper: raw_frob_up,
+            schur_upper: raw_schur_up,
+            max_abs_error: max_abs,
+            best_row,
+        };
+        let extracted =
+            extract_cegis_eym_module_f64(&diff_view, eff_rank, opts.orthogonal_project, &raw_stats)
+                .with_context(|| format!("CEGIS EYM spike extraction failed for `{name}`"))?;
+
+        let prefix = name.strip_suffix(".weight").unwrap_or(name).to_owned();
+        sidecar_tensors.push((
+            format!("{prefix}.eym_u"),
+            vec![rows, eff_rank],
+            extracted.u_bf16_bytes,
+        ));
+        sidecar_tensors.push((
+            format!("{prefix}.eym_vt"),
+            vec![eff_rank, cols],
+            extracted.vt_bf16_bytes,
+        ));
+
+        modules.push(EymModuleReport {
+            module_prefix: prefix,
+            rows,
+            cols,
+            rank: eff_rank,
+            raw_spectral_upper: extracted.raw_spectral_upper,
+            raw_frobenius_upper: extracted.raw_frobenius_upper,
+            relative_frobenius_upper: rel_frob_up,
+            spectral_gap_ratio: extracted.spectral_gap_ratio,
+            repaired_spectral_upper: extracted.repaired_spectral_upper,
+            repaired_frobenius_upper: extracted.repaired_frobenius_upper,
+            bf16_repaired_spectral_upper: extracted.bf16_repaired_spectral_upper,
+            bf16_repaired_frobenius_upper: extracted.bf16_repaired_frobenius_upper,
+            orthogonal_complement_leak_upper: extracted.orthogonal_complement_leak_upper,
+        });
+    }
+
+    // Aggregate summary statistics.
+    let count = modules.len();
+    let count_f = count as f64;
+    let max_raw_spec = modules
+        .iter()
+        .map(|m| m.raw_spectral_upper)
+        .fold(0.0_f64, f64::max);
+    let mean_raw_spec = if count > 0 {
+        modules.iter().map(|m| m.raw_spectral_upper).sum::<f64>() / count_f
+    } else {
+        0.0
+    };
+    let max_rep_spec = modules
+        .iter()
+        .map(|m| m.repaired_spectral_upper)
+        .fold(0.0_f64, f64::max);
+    let mean_rep_spec = if count > 0 {
+        modules
+            .iter()
+            .map(|m| m.repaired_spectral_upper)
+            .sum::<f64>()
+            / count_f
+    } else {
+        0.0
+    };
+    let max_bf16_rep_spec = modules
+        .iter()
+        .map(|m| m.bf16_repaired_spectral_upper)
+        .fold(0.0_f64, f64::max);
+    let mean_bf16_rep_spec = if count > 0 {
+        modules
+            .iter()
+            .map(|m| m.bf16_repaired_spectral_upper)
+            .sum::<f64>()
+            / count_f
+    } else {
+        0.0
+    };
+    let mean_raw_frob = if count > 0 {
+        modules.iter().map(|m| m.raw_frobenius_upper).sum::<f64>() / count_f
+    } else {
+        0.0
+    };
+    let mean_bf16_rep_frob = if count > 0 {
+        modules
+            .iter()
+            .map(|m| m.bf16_repaired_frobenius_upper)
+            .sum::<f64>()
+            / count_f
+    } else {
+        0.0
+    };
+    let mut gap_sum = 0.0_f64;
+    let mut gap_count = 0usize;
+    for m in &modules {
+        if let Some(g) = m.spectral_gap_ratio {
+            gap_sum += g;
+            gap_count += 1;
+        }
+    }
+    let mean_spectral_gap_ratio = (gap_count > 0).then(|| gap_sum / gap_count as f64);
+    let max_orthogonal_complement_leak_upper = if opts.orthogonal_project && count > 0 {
+        modules
+            .iter()
+            .filter_map(|m| m.orthogonal_complement_leak_upper)
+            .reduce(f64::max)
+    } else {
+        None
+    };
+
+    // Build __metadata__ and write valid .safetensors sidecar.
+    let mut meta = BTreeMap::new();
+    meta.insert("schema".to_owned(), EYM_SIDECAR_SCHEMA.to_owned());
+    meta.insert("rank".to_owned(), opts.rank.to_string());
+    meta.insert(
+        "orthogonal_project".to_owned(),
+        opts.orthogonal_project.to_string(),
+    );
+    meta.insert("module_count".to_owned(), count.to_string());
+    meta.insert(
+        "max_raw_spectral_upper".to_owned(),
+        format!("{max_raw_spec:.8e}"),
+    );
+    meta.insert(
+        "mean_raw_spectral_upper".to_owned(),
+        format!("{mean_raw_spec:.8e}"),
+    );
+    meta.insert(
+        "max_repaired_spectral_upper".to_owned(),
+        format!("{max_rep_spec:.8e}"),
+    );
+    meta.insert(
+        "mean_repaired_spectral_upper".to_owned(),
+        format!("{mean_rep_spec:.8e}"),
+    );
+    meta.insert(
+        "max_bf16_repaired_spectral_upper".to_owned(),
+        format!("{max_bf16_rep_spec:.8e}"),
+    );
+    meta.insert(
+        "mean_bf16_repaired_spectral_upper".to_owned(),
+        format!("{mean_bf16_rep_spec:.8e}"),
+    );
+    if let Some(gap) = mean_spectral_gap_ratio {
+        meta.insert("mean_spectral_gap_ratio".to_owned(), format!("{gap:.6}"));
+    }
+    if let Some(leak) = max_orthogonal_complement_leak_upper {
+        meta.insert(
+            "max_orthogonal_complement_leak_upper".to_owned(),
+            format!("{leak:.8e}"),
+        );
+    }
+
+    let output_bytes = write_bf16_safetensors(output_safetensors, &meta, &sidecar_tensors)?;
+
+    Ok(EymSidecarReport {
+        schema: EYM_SIDECAR_SCHEMA.to_owned(),
+        output_path: output_safetensors.display().to_string(),
+        output_bytes,
+        rank: opts.rank,
+        orthogonal_project: opts.orthogonal_project,
+        min_rel_frob: opts.min_rel_frob,
+        modules_extracted: count,
+        modules_unchanged,
+        modules_below_threshold,
+        modules_skipped,
+        max_raw_spectral_upper: max_raw_spec,
+        mean_raw_spectral_upper: mean_raw_spec,
+        max_repaired_spectral_upper: max_rep_spec,
+        mean_repaired_spectral_upper: mean_rep_spec,
+        max_bf16_repaired_spectral_upper: max_bf16_rep_spec,
+        mean_bf16_repaired_spectral_upper: mean_bf16_rep_spec,
+        mean_raw_frobenius_upper: mean_raw_frob,
+        mean_bf16_repaired_frobenius_upper: mean_bf16_rep_frob,
+        mean_spectral_gap_ratio,
+        max_orthogonal_complement_leak_upper,
+        modules,
+    })
+}
+
+fn write_bf16_safetensors(
+    output_path: &Path,
+    metadata: &BTreeMap<String, String>,
+    tensors: &[(String, Vec<usize>, Vec<u8>)],
+) -> Result<u64> {
+    use std::io::Write as _;
+
+    if let Some(parent) = output_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for sidecar {}",
+                output_path.display()
+            )
+        })?;
+    }
+
+    let mut header = serde_json::Map::new();
+    let mut meta_obj = serde_json::Map::new();
+    for (k, v) in metadata {
+        meta_obj.insert(k.clone(), serde_json::Value::String(v.clone()));
+    }
+    header.insert(
+        "__metadata__".to_owned(),
+        serde_json::Value::Object(meta_obj),
+    );
+
+    let mut offset = 0usize;
+    for (name, shape, raw) in tensors {
+        let end = offset
+            .checked_add(raw.len())
+            .context("sidecar payload length overflows usize")?;
+        header.insert(
+            name.clone(),
+            serde_json::json!({
+                "dtype": "BF16",
+                "shape": shape,
+                "data_offsets": [offset, end]
+            }),
+        );
+        offset = end;
+    }
+
+    let mut header_bytes = serde_json::to_vec(&serde_json::Value::Object(header))
+        .context("failed to serialize sidecar safetensors header")?;
+    while !header_bytes.len().is_multiple_of(8) {
+        header_bytes.push(b' ');
+    }
+
+    let file = File::create(output_path)
+        .with_context(|| format!("failed to create sidecar file {}", output_path.display()))?;
+    let mut writer = std::io::BufWriter::new(file);
+    let header_len_u64 = u64::try_from(header_bytes.len()).context("header len overflow")?;
+    writer.write_all(&header_len_u64.to_le_bytes())?;
+    writer.write_all(&header_bytes)?;
+    for (_, _, raw) in tensors {
+        writer.write_all(raw)?;
+    }
+    writer.flush()?;
+
+    let total_bytes = 8u64
+        .checked_add(header_len_u64)
+        .and_then(|v| v.checked_add(u64::try_from(offset).ok()?))
+        .context("sidecar total byte count overflows u64")?;
+    Ok(total_bytes)
 }
 
 // ── Self-contained directed-rounding W2 primitives (mirrors `atlas_quant::weight_cert`) ──
@@ -1886,9 +3011,9 @@ impl Interval {
     }
 }
 
-fn certify_matrix_drift_f32(
-    reference: &[f32],
-    quantized: &[f32],
+fn certify_matrix_drift_f64(
+    reference: &[f64],
+    quantized: &[f64],
     rows: usize,
     cols: usize,
     deflate_rank: usize,
@@ -1903,6 +3028,43 @@ fn certify_matrix_drift_f32(
         quantized.len()
     );
 
+    let (frobenius_upper, relative_frobenius_upper, max_abs_error, best_row, schur_spectral_upper) =
+        quick_diff_stats_f64(reference, quantized, rows, cols)?;
+
+    let base_spectral_upper = frobenius_upper.min(schur_spectral_upper);
+    let max_rank = deflate_rank.min(rows).min(cols);
+    let weyl_spectral_upper = if max_rank == 0 || max_abs_error == 0.0 {
+        base_spectral_upper
+    } else {
+        match certified_weyl_deflation_upper_f64(
+            reference,
+            quantized,
+            rows,
+            cols,
+            max_rank,
+            max_abs_error,
+            best_row,
+        )? {
+            Some(weyl_raw) => base_spectral_upper.min(weyl_raw),
+            None => base_spectral_upper,
+        }
+    };
+
+    Ok(CertifiedDriftBounds {
+        frobenius_upper,
+        schur_spectral_upper,
+        weyl_spectral_upper,
+        max_abs_error,
+        relative_frobenius_upper,
+    })
+}
+
+fn quick_diff_stats_f64(
+    reference: &[f64],
+    target: &[f64],
+    rows: usize,
+    cols: usize,
+) -> Result<(f64, f64, f64, usize, f64)> {
     let mut frob_sq_up = 0.0_f64;
     let mut ref_sq_dn = 0.0_f64;
     let mut max_abs_error = 0.0_f64;
@@ -1916,17 +3078,17 @@ fn certify_matrix_drift_f32(
         let mut r_sum = 0.0_f64;
         for (k, col_l1) in col_l1_up.iter_mut().enumerate() {
             let idx = row_offset + k;
-            let r_val = f64::from(reference[idx]);
-            let q_val = f64::from(quantized[idx]);
+            let r_val = reference[idx];
+            let t_val = target[idx];
             ensure!(
-                r_val.is_finite() && q_val.is_finite(),
+                r_val.is_finite() && t_val.is_finite(),
                 "non-finite weight encountered in W2 certification"
             );
 
             let ref_sq = mul_down(r_val, r_val)?.max(0.0);
             ref_sq_dn = add_down(ref_sq_dn, ref_sq)?.max(0.0);
 
-            let e_up = abs_diff_up(r_val, q_val)?;
+            let e_up = abs_diff_up(t_val, r_val)?;
             max_abs_error = max_abs_error.max(e_up);
             frob_sq_up = add_up(frob_sq_up, mul_up(e_up, e_up)?)?;
             r_sum = add_up(r_sum, e_up)?;
@@ -1955,32 +3117,13 @@ fn certify_matrix_drift_f32(
         }
     };
 
-    let base_spectral_upper = frobenius_upper.min(schur_spectral_upper);
-    let max_rank = deflate_rank.min(rows).min(cols);
-    let weyl_spectral_upper = if max_rank == 0 || max_abs_error == 0.0 {
-        base_spectral_upper
-    } else {
-        match certified_weyl_deflation_upper(
-            reference,
-            quantized,
-            rows,
-            cols,
-            max_rank,
-            max_abs_error,
-            best_row,
-        )? {
-            Some(weyl_raw) => base_spectral_upper.min(weyl_raw),
-            None => base_spectral_upper,
-        }
-    };
-
-    Ok(CertifiedDriftBounds {
+    Ok((
         frobenius_upper,
-        schur_spectral_upper,
-        weyl_spectral_upper,
-        max_abs_error,
         relative_frobenius_upper,
-    })
+        max_abs_error,
+        best_row,
+        schur_spectral_upper,
+    ))
 }
 
 fn certified_factor_spectral_upper(cols: &[Vec<f64>], dim_rows: usize) -> Result<f64> {
@@ -2016,18 +3159,54 @@ fn certified_factor_spectral_upper(cols: &[Vec<f64>], dim_rows: usize) -> Result
     }
 }
 
-fn certified_weyl_deflation_upper(
-    reference: &[f32],
-    quantized: &[f32],
+struct MatrixDiffView<'a> {
+    reference: &'a [f64],
+    target: &'a [f64],
     rows: usize,
     cols: usize,
+}
+
+struct PowerIterConfig {
     max_rank: usize,
     scale: f64,
     best_row: usize,
-) -> Result<Option<f64>> {
+    max_iters: usize,
+    rel_tol: f64,
+}
+
+struct RawDiffStats {
+    frobenius_upper: f64,
+    schur_upper: f64,
+    max_abs_error: f64,
+    best_row: usize,
+}
+
+struct ExtractedTriplets {
+    u_cols: Vec<Vec<f64>>,
+    v_cols: Vec<Vec<f64>>,
+    sigmas: Vec<f64>,
+}
+
+fn extract_diff_triplets_f64(
+    diff: &MatrixDiffView<'_>,
+    cfg: &PowerIterConfig,
+) -> ExtractedTriplets {
+    let reference = diff.reference;
+    let target = diff.target;
+    let rows = diff.rows;
+    let cols = diff.cols;
+    let max_rank = cfg.max_rank;
+    let scale = cfg.scale;
+    let best_row = cfg.best_row;
+    let max_iters = cfg.max_iters;
+    let rel_tol = cfg.rel_tol;
     let inv_scale = 1.0 / scale;
-    if !inv_scale.is_finite() || inv_scale <= 0.0 {
-        return Ok(None);
+    if !inv_scale.is_finite() || inv_scale <= 0.0 || max_rank == 0 {
+        return ExtractedTriplets {
+            u_cols: Vec::new(),
+            v_cols: Vec::new(),
+            sigmas: Vec::new(),
+        };
     }
 
     let mut u_cols: Vec<Vec<f64>> = Vec::with_capacity(max_rank);
@@ -2042,18 +3221,12 @@ fn certified_weyl_deflation_upper(
         if comp == 0 {
             let row_start = best_row * cols;
             for k in 0..cols {
-                v_buf[k] = (f64::from(reference[row_start + k])
-                    - f64::from(quantized[row_start + k]))
-                    * inv_scale;
+                let e = (target[row_start + k] - reference[row_start + k]) * inv_scale;
+                v_buf[k] = e + 1e-3 * deterministic_seed(comp, k);
             }
         } else {
             for (k, slot) in v_buf.iter_mut().enumerate() {
-                let phase = ((comp.wrapping_add(1) as u64)
-                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                    .wrapping_add((k as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
-                    >> 11) as f64
-                    * (1.0 / ((1u64 << 53) as f64));
-                *slot = phase - 0.5;
+                *slot = deterministic_seed(comp, k);
             }
         }
         orthogonalize_twice(&mut v_buf, &v_cols);
@@ -2064,14 +3237,12 @@ fn certified_weyl_deflation_upper(
         let mut prev_sigma = 0.0_f64;
         let mut converged_sigma = 0.0_f64;
 
-        for iter in 0..MAX_POWER_ITERS {
+        for iter in 0..max_iters {
             for (i, u_slot) in u_buf.iter_mut().enumerate() {
                 let row_start = i * cols;
                 let mut acc = 0.0_f64;
                 for (k, &vk) in v_buf.iter().enumerate() {
-                    let e = (f64::from(reference[row_start + k])
-                        - f64::from(quantized[row_start + k]))
-                        * inv_scale;
+                    let e = (target[row_start + k] - reference[row_start + k]) * inv_scale;
                     acc += e * vk;
                 }
                 *u_slot = acc;
@@ -2100,11 +3271,9 @@ fn certified_weyl_deflation_upper(
                     continue;
                 }
                 let row_start = i * cols;
+                let ui_scaled = ui * inv_scale;
                 for (k, v_slot) in v_buf.iter_mut().enumerate() {
-                    let e = (f64::from(reference[row_start + k])
-                        - f64::from(quantized[row_start + k]))
-                        * inv_scale;
-                    *v_slot += e * ui;
+                    *v_slot += (target[row_start + k] - reference[row_start + k]) * ui_scaled;
                 }
             }
             for t in 0..u_cols.len() {
@@ -2126,9 +3295,7 @@ fn certified_weyl_deflation_upper(
             }
             converged_sigma = v_norm;
 
-            if iter >= 1
-                && (converged_sigma - prev_sigma).abs() <= POWER_ITER_REL_TOL * converged_sigma
-            {
+            if iter >= 1 && (converged_sigma - prev_sigma).abs() <= rel_tol * converged_sigma {
                 break;
             }
             prev_sigma = converged_sigma;
@@ -2144,17 +3311,46 @@ fn certified_weyl_deflation_upper(
         v_cols.push(v_buf.clone());
     }
 
-    if sigmas.is_empty() {
+    ExtractedTriplets {
+        u_cols,
+        v_cols,
+        sigmas,
+    }
+}
+
+fn certified_weyl_deflation_upper_f64(
+    reference: &[f64],
+    quantized: &[f64],
+    rows: usize,
+    cols: usize,
+    max_rank: usize,
+    scale: f64,
+    best_row: usize,
+) -> Result<Option<f64>> {
+    let diff = MatrixDiffView {
+        reference,
+        target: quantized,
+        rows,
+        cols,
+    };
+    let cfg = PowerIterConfig {
+        max_rank,
+        scale,
+        best_row,
+        max_iters: MAX_POWER_ITERS,
+        rel_tol: POWER_ITER_REL_TOL,
+    };
+    let triplets = extract_diff_triplets_f64(&diff, &cfg);
+    if triplets.sigmas.is_empty() {
         return Ok(None);
     }
 
-    let u_spec_up = certified_factor_spectral_upper(&u_cols, rows)?;
-    let v_spec_up = certified_factor_spectral_upper(&v_cols, cols)?;
-    let sigma_max = sigmas.iter().copied().fold(0.0_f64, f64::max);
+    let u_spec_up = certified_factor_spectral_upper(&triplets.u_cols, rows)?;
+    let v_spec_up = certified_factor_spectral_upper(&triplets.v_cols, cols)?;
+    let sigma_max = triplets.sigmas.iter().copied().fold(0.0_f64, f64::max);
     let er_spec_up = mul_up(mul_up(u_spec_up, sigma_max)?, v_spec_up)?;
 
-    let rank = sigmas.len();
-    let mut su_row = vec![Interval::ZERO; rank];
+    let mut su_row = vec![Interval::ZERO; triplets.sigmas.len()];
     let mut res_frob_sq_up = 0.0_f64;
 
     for (i, (ref_row, quant_row)) in reference
@@ -2162,12 +3358,15 @@ fn certified_weyl_deflation_upper(
         .zip(quantized.chunks_exact(cols))
         .enumerate()
     {
-        for (su_slot, (&sigma_j, u_col)) in su_row.iter_mut().zip(sigmas.iter().zip(&u_cols)) {
+        for (su_slot, (&sigma_j, u_col)) in su_row
+            .iter_mut()
+            .zip(triplets.sigmas.iter().zip(&triplets.u_cols))
+        {
             *su_slot = Interval::mul_points(sigma_j, u_col[i])?;
         }
         for (k, (&r_val, &q_val)) in ref_row.iter().zip(quant_row).enumerate() {
-            let mut res = Interval::sub_points(f64::from(r_val), f64::from(q_val))?;
-            for (su, v_col) in su_row.iter().zip(&v_cols) {
+            let mut res = Interval::sub_points(q_val, r_val)?;
+            for (su, v_col) in su_row.iter().zip(&triplets.v_cols) {
                 res = res.sub(su.mul_point(v_col[k])?)?;
             }
             let mag = res.abs_upper();
@@ -2177,6 +3376,367 @@ fn certified_weyl_deflation_upper(
 
     let res_frob_up = sqrt_up(res_frob_sq_up)?;
     Ok(Some(add_up(er_spec_up, res_frob_up)?))
+}
+
+struct ExtractedEymModule {
+    u_bf16_bytes: Vec<u8>,
+    vt_bf16_bytes: Vec<u8>,
+    raw_spectral_upper: f64,
+    raw_frobenius_upper: f64,
+    spectral_gap_ratio: Option<f64>,
+    repaired_spectral_upper: f64,
+    repaired_frobenius_upper: f64,
+    bf16_repaired_spectral_upper: f64,
+    bf16_repaired_frobenius_upper: f64,
+    orthogonal_complement_leak_upper: Option<f64>,
+}
+
+fn extract_cegis_eym_module_f64(
+    diff: &MatrixDiffView<'_>,
+    rank: usize,
+    orthogonal_project: bool,
+    raw: &RawDiffStats,
+) -> Result<ExtractedEymModule> {
+    let reference = diff.reference;
+    let target = diff.target;
+    let rows = diff.rows;
+    let cols = diff.cols;
+    let raw_frobenius_upper = raw.frobenius_upper;
+    let raw_schur_upper = raw.schur_upper;
+    let max_dim_rank = rows.min(cols);
+    let extract_count = rank.saturating_add(1).max(2).min(max_dim_rank);
+    let cfg = PowerIterConfig {
+        max_rank: extract_count,
+        scale: raw.max_abs_error,
+        best_row: raw.best_row,
+        max_iters: CEGIS_MAX_POWER_ITERS,
+        rel_tol: CEGIS_POWER_ITER_REL_TOL,
+    };
+    let triplets = extract_diff_triplets_f64(diff, &cfg);
+
+    let effective_rank = triplets.sigmas.len().min(rank);
+    let spectral_gap_ratio = if triplets.sigmas.len() >= 2 && triplets.sigmas[1] > 0.0 {
+        let r = triplets.sigmas[0] / triplets.sigmas[1];
+        r.is_finite().then_some(r)
+    } else {
+        None
+    };
+
+    let mut u = vec![0.0_f64; rows * rank];
+    let mut vt = vec![0.0_f64; rank * cols];
+    let mut u_basis_cols: Vec<Vec<f64>> = Vec::with_capacity(effective_rank);
+
+    if orthogonal_project {
+        for j in 0..effective_rank {
+            let mut col = triplets.u_cols[j].clone();
+            orthogonalize_twice(&mut col, &u_basis_cols);
+            if !normalize_in_place(&mut col) {
+                break;
+            }
+            u_basis_cols.push(col);
+        }
+        for (j, col) in u_basis_cols.iter().enumerate() {
+            for (i, &val) in col.iter().enumerate() {
+                u[i * rank + j] = val;
+            }
+            let vt_row = &mut vt[j * cols..(j + 1) * cols];
+            for (i, &ui) in col.iter().enumerate() {
+                if ui == 0.0 {
+                    continue;
+                }
+                let ref_row = &reference[i * cols..(i + 1) * cols];
+                for (dst, &rw) in vt_row.iter_mut().zip(ref_row) {
+                    *dst -= ui * rw;
+                }
+            }
+        }
+    } else {
+        for j in 0..effective_rank {
+            let s_half = triplets.sigmas[j].max(0.0).sqrt();
+            for i in 0..rows {
+                u[i * rank + j] = s_half * triplets.u_cols[j][i];
+            }
+            for k in 0..cols {
+                vt[j * cols + k] = s_half * triplets.v_cols[j][k];
+            }
+        }
+    }
+
+    let mut u_bf16_bytes = Vec::with_capacity(u.len() * 2);
+    let mut u_bf16_f64 = Vec::with_capacity(u.len());
+    for &val in &u {
+        let bits = f64_to_bf16_rne(val);
+        let decoded = f64::from(f32::from_bits(u32::from(bits) << 16));
+        ensure!(decoded.is_finite(), "BF16 overflow in EYM U factor");
+        u_bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+        u_bf16_f64.push(decoded);
+    }
+
+    let mut vt_bf16_bytes = Vec::with_capacity(vt.len() * 2);
+    let mut vt_bf16_f64 = Vec::with_capacity(vt.len());
+    for &val in &vt {
+        let bits = f64_to_bf16_rne(val);
+        let decoded = f64::from(f32::from_bits(u32::from(bits) << 16));
+        ensure!(decoded.is_finite(), "BF16 overflow in EYM Vt factor");
+        vt_bf16_bytes.extend_from_slice(&bits.to_le_bytes());
+        vt_bf16_f64.push(decoded);
+    }
+
+    let raw_er_spec_up = if !triplets.sigmas.is_empty() {
+        let u_spec_up = certified_factor_spectral_upper(&triplets.u_cols, rows)?;
+        let v_spec_up = certified_factor_spectral_upper(&triplets.v_cols, cols)?;
+        let sigma_max = triplets.sigmas.iter().copied().fold(0.0_f64, f64::max);
+        Some(mul_up(mul_up(u_spec_up, sigma_max)?, v_spec_up)?)
+    } else {
+        None
+    };
+
+    let next_idx = (triplets.sigmas.len() > effective_rank).then_some(effective_rank);
+    let next_er_spec_up = if let Some(idx) = next_idx {
+        let u_spec =
+            certified_factor_spectral_upper(std::slice::from_ref(&triplets.u_cols[idx]), rows)?;
+        let v_spec =
+            certified_factor_spectral_upper(std::slice::from_ref(&triplets.v_cols[idx]), cols)?;
+        Some(mul_up(mul_up(u_spec, triplets.sigmas[idx])?, v_spec)?)
+    } else {
+        None
+    };
+
+    let mut raw_weyl_res_sq_up = 0.0_f64;
+    let mut rep_frob_sq_up = 0.0_f64;
+    let mut rep_weyl_res_sq_up = 0.0_f64;
+    let mut rep_row_l1_up = vec![0.0_f64; rows];
+    let mut rep_col_l1_up = vec![0.0_f64; cols];
+
+    let mut bf16_frob_sq_up = 0.0_f64;
+    let mut bf16_weyl_res_sq_up = 0.0_f64;
+    let mut bf16_row_l1_up = vec![0.0_f64; rows];
+    let mut bf16_col_l1_up = vec![0.0_f64; cols];
+    let mut raw_su_row = vec![Interval::ZERO; triplets.sigmas.len()];
+
+    for i in 0..rows {
+        let row_off = i * cols;
+        let u_row = &u[i * rank..(i + 1) * rank];
+        let u_bf16_row = &u_bf16_f64[i * rank..(i + 1) * rank];
+
+        for (su_slot, (&sigma_t, u_col)) in raw_su_row
+            .iter_mut()
+            .zip(triplets.sigmas.iter().zip(&triplets.u_cols))
+        {
+            *su_slot = Interval::mul_points(sigma_t, u_col[i])?;
+        }
+        let next_su = match next_idx {
+            Some(idx) => Some(Interval::mul_points(
+                triplets.sigmas[idx],
+                triplets.u_cols[idx][i],
+            )?),
+            None => None,
+        };
+
+        let mut rep_r_sum = 0.0_f64;
+        let mut bf16_r_sum = 0.0_f64;
+        for k in 0..cols {
+            let e_iv = Interval::sub_points(target[row_off + k], reference[row_off + k])?;
+
+            if raw_er_spec_up.is_some() {
+                let mut raw_res = e_iv;
+                for (su, v_col) in raw_su_row.iter().zip(&triplets.v_cols) {
+                    raw_res = raw_res.sub(su.mul_point(v_col[k])?)?;
+                }
+                let mag = raw_res.abs_upper();
+                raw_weyl_res_sq_up = add_up(raw_weyl_res_sq_up, mul_up(mag, mag)?)?;
+            }
+
+            let mut rep_res = e_iv;
+            for j in 0..effective_rank {
+                rep_res = rep_res.sub(Interval::mul_points(u_row[j], vt[j * cols + k])?)?;
+            }
+            let rep_mag = rep_res.abs_upper();
+            rep_frob_sq_up = add_up(rep_frob_sq_up, mul_up(rep_mag, rep_mag)?)?;
+            rep_r_sum = add_up(rep_r_sum, rep_mag)?;
+            rep_col_l1_up[k] = add_up(rep_col_l1_up[k], rep_mag)?;
+
+            let mut bf16_res = e_iv;
+            for j in 0..effective_rank {
+                bf16_res = bf16_res.sub(Interval::mul_points(
+                    u_bf16_row[j],
+                    vt_bf16_f64[j * cols + k],
+                )?)?;
+            }
+            let bf16_mag = bf16_res.abs_upper();
+            bf16_frob_sq_up = add_up(bf16_frob_sq_up, mul_up(bf16_mag, bf16_mag)?)?;
+            bf16_r_sum = add_up(bf16_r_sum, bf16_mag)?;
+            bf16_col_l1_up[k] = add_up(bf16_col_l1_up[k], bf16_mag)?;
+
+            if let (Some(idx), Some(nsu)) = (next_idx, next_su) {
+                let term = nsu.mul_point(triplets.v_cols[idx][k])?;
+                let rep_w = rep_res.sub(term)?.abs_upper();
+                rep_weyl_res_sq_up = add_up(rep_weyl_res_sq_up, mul_up(rep_w, rep_w)?)?;
+                let bf16_w = bf16_res.sub(term)?.abs_upper();
+                bf16_weyl_res_sq_up = add_up(bf16_weyl_res_sq_up, mul_up(bf16_w, bf16_w)?)?;
+            }
+        }
+        rep_row_l1_up[i] = rep_r_sum;
+        bf16_row_l1_up[i] = bf16_r_sum;
+    }
+
+    let raw_base_spec = raw_frobenius_upper.min(raw_schur_upper);
+    let raw_spectral_upper = match raw_er_spec_up {
+        Some(er_spec) => raw_base_spec.min(add_up(er_spec, sqrt_up(raw_weyl_res_sq_up)?)?),
+        None => raw_base_spec,
+    };
+
+    let repaired_frobenius_upper = sqrt_up(rep_frob_sq_up)?;
+    let rep_inf = rep_row_l1_up.iter().copied().fold(0.0_f64, f64::max);
+    let rep_one = rep_col_l1_up.iter().copied().fold(0.0_f64, f64::max);
+    let rep_schur = sqrt_up(mul_up(rep_one, rep_inf)?)?;
+    let mut repaired_spectral_upper = repaired_frobenius_upper.min(rep_schur);
+    if let Some(next_er) = next_er_spec_up {
+        repaired_spectral_upper =
+            repaired_spectral_upper.min(add_up(next_er, sqrt_up(rep_weyl_res_sq_up)?)?);
+    }
+
+    let bf16_repaired_frobenius_upper = sqrt_up(bf16_frob_sq_up)?;
+    let bf16_inf = bf16_row_l1_up.iter().copied().fold(0.0_f64, f64::max);
+    let bf16_one = bf16_col_l1_up.iter().copied().fold(0.0_f64, f64::max);
+    let bf16_schur = sqrt_up(mul_up(bf16_one, bf16_inf)?)?;
+    let mut bf16_repaired_spectral_upper = bf16_repaired_frobenius_upper.min(bf16_schur);
+    if let Some(next_er) = next_er_spec_up {
+        bf16_repaired_spectral_upper =
+            bf16_repaired_spectral_upper.min(add_up(next_er, sqrt_up(bf16_weyl_res_sq_up)?)?);
+    }
+
+    let orthogonal_complement_leak_upper = if orthogonal_project {
+        Some(certify_ortho_leak_f64(
+            reference,
+            &u_basis_cols,
+            &u,
+            &vt,
+            rows,
+            cols,
+            rank,
+        )?)
+    } else {
+        None
+    };
+
+    Ok(ExtractedEymModule {
+        u_bf16_bytes,
+        vt_bf16_bytes,
+        raw_spectral_upper,
+        raw_frobenius_upper,
+        spectral_gap_ratio,
+        repaired_spectral_upper,
+        repaired_frobenius_upper,
+        bf16_repaired_spectral_upper,
+        bf16_repaired_frobenius_upper,
+        orthogonal_complement_leak_upper,
+    })
+}
+
+fn certify_ortho_leak_f64(
+    reference: &[f64],
+    u_basis_cols: &[Vec<f64>],
+    u_f64: &[f64],
+    vt_f64: &[f64],
+    rows: usize,
+    cols: usize,
+    rank: usize,
+) -> Result<f64> {
+    let k = u_basis_cols.len();
+    if k == 0 {
+        return Ok(0.0);
+    }
+    let mut gram = vec![Interval::ZERO; k * k];
+    for a in 0..k {
+        for b in 0..k {
+            let mut acc = Interval::ZERO;
+            for i in 0..rows {
+                acc = acc.add(Interval::mul_points(
+                    u_basis_cols[a][i],
+                    u_f64[i * rank + b],
+                )?)?;
+            }
+            gram[a * k + b] = acc;
+        }
+    }
+    let mut leak_sq_up = 0.0_f64;
+    let mut p_row = vec![Interval::ZERO; cols];
+    for a in 0..k {
+        p_row.fill(Interval::ZERO);
+        for (i, &ub) in u_basis_cols[a].iter().enumerate() {
+            if ub == 0.0 {
+                continue;
+            }
+            let ref_row = &reference[i * cols..(i + 1) * cols];
+            for (p_slot, &rw) in p_row.iter_mut().zip(ref_row) {
+                *p_slot = p_slot.add(Interval::mul_points(ub, rw)?)?;
+            }
+        }
+        for c in 0..cols {
+            let mut l_iv = p_row[c];
+            for b in 0..k {
+                l_iv = l_iv.add(gram[a * k + b].mul_point(vt_f64[b * cols + c])?)?;
+            }
+            let mag = l_iv.abs_upper();
+            leak_sq_up = add_up(leak_sq_up, mul_up(mag, mag)?)?;
+        }
+    }
+    sqrt_up(leak_sq_up)
+}
+
+#[inline]
+fn deterministic_seed(comp: usize, idx: usize) -> f64 {
+    let phase = ((comp.wrapping_add(1) as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((idx as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        >> 11) as f64
+        * (1.0 / ((1u64 << 53) as f64));
+    phase - 0.5
+}
+
+fn f64_to_bf16_rne(x: f64) -> u16 {
+    let bits = x.to_bits();
+    let sign = ((bits >> 63) as u16) << 15;
+    let exp = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+
+    if exp == 0x7ff {
+        return if frac != 0 {
+            sign | 0x7fc0
+        } else {
+            sign | 0x7f80
+        };
+    }
+    if exp == 0 {
+        return sign;
+    }
+
+    let bf16_exp = (exp - 1023) + 127;
+    if bf16_exp >= 255 {
+        return sign | 0x7f80;
+    }
+    if bf16_exp >= 1 {
+        let mant = (frac >> 45) as u16;
+        let round_bit = (frac >> 44) & 1;
+        let sticky = (frac & ((1u64 << 44) - 1)) != 0;
+        let round_up = round_bit == 1 && (sticky || (mant & 1) == 1);
+        let combined = ((bf16_exp as u16) << 7) | mant;
+        return sign | if round_up { combined + 1 } else { combined };
+    }
+
+    let shift = (1 - bf16_exp) as u32;
+    if shift > 8 {
+        return sign;
+    }
+    let sig = (1u64 << 52) | frac;
+    let rshift = 45 + shift;
+    let mant = (sig >> rshift) as u16;
+    let round_bit = (sig >> (rshift - 1)) & 1;
+    let sticky = (sig & ((1u64 << (rshift - 1)) - 1)) != 0;
+    let round_up = round_bit == 1 && (sticky || (mant & 1) == 1);
+    let rounded = if round_up { mant + 1 } else { mant };
+    sign | rounded
 }
 
 fn vec_l2_norm(v: &[f64]) -> f64 {
@@ -2703,5 +4263,445 @@ mod tests {
         let root_three = compute_merkle_root(&[h0, h1, h2]);
         let root_four_dup = compute_merkle_root(&[h0, h1, h2, h2]);
         assert_ne!(root_three, root_four_dup);
+    }
+
+    #[test]
+    fn nvfp4_and_mxfp8_decoders_are_bit_exact_and_fail_closed() {
+        // FP8 E4M3FN reference checks + exhaustive agreement with exact dyadic formula.
+        assert_eq!(decode_fp8_e4m3_f64(0x00), 0.0);
+        assert!(decode_fp8_e4m3_f64(0x80).is_sign_negative() && decode_fp8_e4m3_f64(0x80) == 0.0);
+        assert_eq!(decode_fp8_e4m3_f64(0x01), 1.0 / 512.0);
+        assert_eq!(decode_fp8_e4m3_f64(0x07), 7.0 / 512.0);
+        assert_eq!(decode_fp8_e4m3_f64(0x08), 8.0 / 512.0);
+        assert_eq!(decode_fp8_e4m3_f64(0x38), 1.0);
+        assert_eq!(decode_fp8_e4m3_f64(0xb8), -1.0);
+        assert_eq!(decode_fp8_e4m3_f64(0x7e), 448.0);
+        assert_eq!(decode_fp8_e4m3_f64(0xfe), -448.0);
+        assert!(decode_fp8_e4m3_f64(0x7f).is_nan());
+        assert!(decode_fp8_e4m3_f64(0xff).is_nan());
+
+        // FP8 E8M0 checks.
+        assert_eq!(decode_fp8_e8m0_f64(0x00), 2.0_f64.powi(-127));
+        assert_eq!(decode_fp8_e8m0_f64(0x7f), 1.0);
+        assert_eq!(decode_fp8_e8m0_f64(0x80), 2.0);
+        assert_eq!(decode_fp8_e8m0_f64(0xfe), 2.0_f64.powi(127));
+        assert!(decode_fp8_e8m0_f64(0xff).is_nan());
+
+        // NVFP4 exact dequantization: 1 row x 16 cols (8 packed bytes, 1 block scale).
+        // Pack all 16 E2M1 nibbles: byte j holds lo=2*j, hi=2*j+1.
+        let packed: Vec<u8> = (0u8..8).map(|j| (2 * j) | ((2 * j + 1) << 4)).collect();
+        let block_scales = [0x40u8]; // E4M3 2.0
+        let scale2 = 0.25_f32;
+        let deq = dequantize_nvfp4_to_f64(&packed, &block_scales, scale2, 1, 16).unwrap();
+        assert_eq!(deq.len(), 16);
+        for (idx, &val) in deq.iter().enumerate() {
+            let expected = NVFP4_E2M1_LUT[idx] * 2.0 * 0.25;
+            assert_eq!(val, expected, "NVFP4 mismatch at nibble {idx}");
+        }
+        // Fail closed on NaN block scale, NaN scale2, or invalid shape.
+        assert!(dequantize_nvfp4_to_f64(&packed, &[0x7f], scale2, 1, 16).is_err());
+        assert!(dequantize_nvfp4_to_f64(&packed, &block_scales, f32::NAN, 1, 16).is_err());
+        assert!(dequantize_nvfp4_to_f64(&packed, &block_scales, scale2, 1, 12).is_err());
+
+        // MXFP8 exact dequantization: 1 row x 32 cols (32 E4M3 weights, 1 E8M0 scale = 2^2 = 4.0).
+        let mut weights = [0x38u8; 32]; // 1.0
+        weights[0] = 0x3c; // 1.5
+        weights[31] = 0xc0; // -2.0
+        let scales = [129u8]; // 2^(129 - 127) = 4.0
+        let mx = dequantize_mxfp8_to_f64(&weights, &scales, 1, 32).unwrap();
+        assert_eq!(mx[0], 6.0);
+        assert_eq!(mx[1], 4.0);
+        assert_eq!(mx[31], -8.0);
+        // Fail closed on E8M0 NaN (0xFF) or E4M3 NaN (0x7F).
+        assert!(dequantize_mxfp8_to_f64(&weights, &[0xff], 1, 32).is_err());
+        let mut bad_w = weights;
+        bad_w[5] = 0x7f;
+        assert!(dequantize_mxfp8_to_f64(&bad_w, &scales, 1, 32).is_err());
+    }
+
+    #[test]
+    fn nvfp4_scale_audit_detects_saturation_subnormals_zeros_and_norm_inf() {
+        let dir = TempCheckpointDir::new("nvfp4-audit");
+        // Module 0: [2, 32] logical -> packed [2, 16], scales [2, 2] = 4 block scales.
+        // Module 1: [2, 32] logical -> packed [2, 16], scales [2, 2] = 4 block scales.
+        let packed_zero = vec![0x21u8; 2 * 16];
+        // Scales for module 0: zero (+0, -0), min subnormal (+2^-9, -2^-9)
+        let scales0 = [0x00u8, 0x80, 0x01, 0x81];
+        // Scales for module 1: saturated (+448, -448), normal (1.0, 2.0)
+        let scales1 = [0x7eu8, 0xfe, 0x38, 0x40];
+        let s2_0 = 0.0025_f32.to_le_bytes();
+        let s2_1 = 0.01_f32.to_le_bytes();
+        // BF16 RMSNorm weight: [0.5, -3.5, 1.0, 2.0] -> max |w| = 3.5.
+        let norm_bf16 = bf16_bytes(&[
+            f64_to_bf16_rne(0.5),
+            f64_to_bf16_rne(-3.5),
+            f64_to_bf16_rne(1.0),
+            f64_to_bf16_rne(2.0),
+        ]);
+
+        write_safetensors_file(
+            &dir.path().join("model.safetensors"),
+            &[
+                (
+                    "layers.0.mlp.down_proj.weight",
+                    "U8",
+                    &[2, 16],
+                    &packed_zero,
+                ),
+                (
+                    "layers.0.mlp.down_proj.weight_scale",
+                    "F8_E4M3",
+                    &[2, 2],
+                    &scales0,
+                ),
+                ("layers.0.mlp.down_proj.weight_scale_2", "F32", &[], &s2_0),
+                (
+                    "layers.1.mlp.down_proj.weight",
+                    "U8",
+                    &[2, 16],
+                    &packed_zero,
+                ),
+                (
+                    "layers.1.mlp.down_proj.weight_scale",
+                    "F8_E4M3",
+                    &[2, 2],
+                    &scales1,
+                ),
+                ("layers.1.mlp.down_proj.weight_scale_2", "F32", &[1], &s2_1),
+                ("layers.0.input_layernorm.weight", "BF16", &[4], &norm_bf16),
+            ],
+        );
+
+        let cert = verify_checkpoint_weights(dir.path(), &VerifyWeightsOptions::new()).unwrap();
+        let audit = cert
+            .nvfp4_scale_audit
+            .expect("nvfp4_scale_audit should be populated");
+        assert_eq!(audit.nvfp4_module_count, 2);
+        assert_eq!(audit.total_block_scales, 8);
+        assert_eq!(audit.zero_block_scales, 2);
+        assert_eq!(audit.min_subnormal_block_scales, 2);
+        assert_eq!(audit.saturated_448_block_scales, 2);
+        assert!((audit.min_weight_scale_2.unwrap() - f64::from(0.0025_f32)).abs() < 1e-12);
+        assert!((audit.max_weight_scale_2.unwrap() - f64::from(0.01_f32)).abs() < 1e-12);
+        assert_eq!(audit.max_norm_weight_inf, Some(3.5));
+
+        // Offline verification passes and catches tampered audit counts.
+        verify_weight_certificate(dir.path(), &cert).unwrap();
+        let mut tampered = cert.clone();
+        tampered
+            .nvfp4_scale_audit
+            .as_mut()
+            .unwrap()
+            .saturated_448_block_scales = 0;
+        assert!(verify_weight_certificate(dir.path(), &tampered).is_err());
+
+        // Legacy v1 JSON without `nvfp4_scale_audit` deserializes and verifies cleanly.
+        let mut legacy = cert.clone();
+        legacy.nvfp4_scale_audit = None;
+        let legacy_json = serde_json::to_string(&legacy).unwrap();
+        assert!(!legacy_json.contains("nvfp4_scale_audit"));
+        let decoded_legacy: WeightAttestationCertificate =
+            serde_json::from_str(&legacy_json).unwrap();
+        verify_weight_certificate(dir.path(), &decoded_legacy).unwrap();
+    }
+
+    #[test]
+    fn tier_w2_nvfp4_mxfp8_fast_skip_and_eym_sidecar_extraction() {
+        let ref_dir = TempCheckpointDir::new("nvfp4-w2-ref");
+        let cand_dir = TempCheckpointDir::new("nvfp4-w2-cand");
+        let bf16_ref_dir = TempCheckpointDir::new("bf16-w2-ref");
+        let sidecar_dir = TempCheckpointDir::new("eym-sidecar-out");
+
+        // Shared byte-identical NVFP4 module: layers.0.self_attn.q_proj ([4, 32]).
+        let q_packed = vec![0x32u8; 4 * 16];
+        let q_scales = vec![0x38u8; 4 * 2]; // 1.0
+        let s2_one = 1.0_f32.to_le_bytes();
+
+        // Drifted NVFP4 module: layers.0.self_attn.o_proj ([4, 32]).
+        // Reference has value 1.0 (nibble 2) everywhere; target perturbs row 0 to 4.0 (nibble 6)
+        // and row 1 to 2.0 (nibble 4) -> clean rank-1/low-rank edit.
+        let o_ref_packed = vec![0x22u8; 4 * 16];
+        let mut o_cand_packed = o_ref_packed.clone();
+        for slot in &mut o_cand_packed[0..16] {
+            *slot = 0x66; // row 0 -> 4.0
+        }
+        let o_scales = vec![0x38u8; 4 * 2]; // 1.0
+
+        // Drifted MXFP8 module: vision.layers.0.attn.proj ([2, 32]).
+        let mx_ref_w = vec![0x38u8; 2 * 32]; // 1.0
+        let mut mx_cand_w = mx_ref_w.clone();
+        for slot in &mut mx_cand_w[0..32] {
+            *slot = 0x40; // row 0 -> 2.0
+        }
+        let mx_scales = vec![127u8; 2]; // 2^0 = 1.0
+
+        write_safetensors_file(
+            &ref_dir.path().join("model.safetensors"),
+            &[
+                (
+                    "layers.0.self_attn.q_proj.weight",
+                    "U8",
+                    &[4, 16],
+                    &q_packed,
+                ),
+                (
+                    "layers.0.self_attn.q_proj.weight_scale",
+                    "F8_E4M3",
+                    &[4, 2],
+                    &q_scales,
+                ),
+                (
+                    "layers.0.self_attn.q_proj.weight_scale_2",
+                    "F32",
+                    &[1],
+                    &s2_one,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight",
+                    "U8",
+                    &[4, 16],
+                    &o_ref_packed,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight_scale",
+                    "F8_E4M3",
+                    &[4, 2],
+                    &o_scales,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight_scale_2",
+                    "F32",
+                    &[1],
+                    &s2_one,
+                ),
+                (
+                    "vision.layers.0.attn.proj.weight",
+                    "F8_E4M3",
+                    &[2, 32],
+                    &mx_ref_w,
+                ),
+                (
+                    "vision.layers.0.attn.proj.weight_scale_inv",
+                    "U8",
+                    &[2, 1],
+                    &mx_scales,
+                ),
+            ],
+        );
+        write_safetensors_file(
+            &cand_dir.path().join("model.safetensors"),
+            &[
+                (
+                    "layers.0.self_attn.q_proj.weight",
+                    "U8",
+                    &[4, 16],
+                    &q_packed,
+                ),
+                (
+                    "layers.0.self_attn.q_proj.weight_scale",
+                    "F8_E4M3",
+                    &[4, 2],
+                    &q_scales,
+                ),
+                (
+                    "layers.0.self_attn.q_proj.weight_scale_2",
+                    "F32",
+                    &[1],
+                    &s2_one,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight",
+                    "U8",
+                    &[4, 16],
+                    &o_cand_packed,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight_scale",
+                    "F8_E4M3",
+                    &[4, 2],
+                    &o_scales,
+                ),
+                (
+                    "layers.0.self_attn.o_proj.weight_scale_2",
+                    "F32",
+                    &[1],
+                    &s2_one,
+                ),
+                (
+                    "vision.layers.0.attn.proj.weight",
+                    "F8_E4M3",
+                    &[2, 32],
+                    &mx_cand_w,
+                ),
+                (
+                    "vision.layers.0.attn.proj.weight_scale_inv",
+                    "U8",
+                    &[2, 1],
+                    &mx_scales,
+                ),
+            ],
+        );
+
+        // 1. Tier W2 NVFP4-vs-NVFP4 + MXFP8-vs-MXFP8 with byte-identical fast-skip.
+        let w2_opts = VerifyWeightsOptions {
+            reference_dir: Some(ref_dir.path().to_path_buf()),
+            deflate_rank: 2,
+            fail_on_ftz_risk: false,
+        };
+        let cert = verify_checkpoint_weights(cand_dir.path(), &w2_opts).unwrap();
+        let drift = cert.drift_report.as_ref().expect("drift_report present");
+        assert_eq!(drift.tensors_compared, 3);
+        assert_eq!(drift.tensors_skipped, 0);
+
+        let by_name: BTreeMap<&str, &TensorDriftAttestation> = drift
+            .tensors
+            .iter()
+            .map(|t| (t.tensor_name.as_str(), t))
+            .collect();
+        // Byte-identical q_proj gets exact zero drift.
+        assert_eq!(
+            by_name["layers.0.self_attn.q_proj.weight"].candidate_dtype,
+            "NVFP4"
+        );
+        assert_eq!(
+            by_name["layers.0.self_attn.q_proj.weight"]
+                .bounds
+                .weyl_spectral_upper,
+            0.0
+        );
+        // Drifted o_proj: row 0 changed by +3.0 across 32 cols -> exact spectral/Frob = 3 * sqrt(32) = 16.97056...
+        let o_bounds = by_name["layers.0.self_attn.o_proj.weight"].bounds;
+        let expected_o = 3.0 * (32.0_f64).sqrt();
+        assert!(o_bounds.weyl_spectral_upper >= expected_o);
+        assert!(o_bounds.weyl_spectral_upper <= expected_o * 1.001);
+        // Drifted MXFP8: row 0 changed by +1.0 across 32 cols -> exact spectral/Frob = sqrt(32) = 5.65685...
+        assert_eq!(
+            by_name["vision.layers.0.attn.proj.weight"].candidate_dtype,
+            "MXFP8"
+        );
+        let mx_bounds = by_name["vision.layers.0.attn.proj.weight"].bounds;
+        let expected_mx = (32.0_f64).sqrt();
+        assert!(mx_bounds.weyl_spectral_upper >= expected_mx);
+        assert!(mx_bounds.weyl_spectral_upper <= expected_mx * 1.001);
+
+        // 2. Cross-format NVFP4 vs BF16 W2 comparison.
+        let bf16_o_ref = bf16_bytes(&vec![f64_to_bf16_rne(1.0); 4 * 32]);
+        write_safetensors_file(
+            &bf16_ref_dir.path().join("model.safetensors"),
+            &[(
+                "layers.0.self_attn.o_proj.weight",
+                "BF16",
+                &[4, 32],
+                &bf16_o_ref,
+            )],
+        );
+        let cross_cert = verify_checkpoint_weights(
+            cand_dir.path(),
+            &VerifyWeightsOptions {
+                reference_dir: Some(bf16_ref_dir.path().to_path_buf()),
+                deflate_rank: 2,
+                fail_on_ftz_risk: false,
+            },
+        )
+        .unwrap();
+        let cross_drift = cross_cert.drift_report.as_ref().unwrap();
+        assert_eq!(cross_drift.tensors_compared, 1);
+        assert_eq!(cross_drift.tensors[0].reference_dtype, "BF16");
+        assert_eq!(cross_drift.tensors[0].candidate_dtype, "NVFP4");
+        assert!(cross_drift.tensors[0].bounds.weyl_spectral_upper >= expected_o);
+
+        // 3. Extract CEGIS EYM sidecar (standard mode + orthogonal_project mode) and parse with safetensors.
+        let sidecar_std = sidecar_dir.path().join("eym_std.safetensors");
+        let rep_std = extract_eym_sidecar(
+            ref_dir.path(),
+            cand_dir.path(),
+            &sidecar_std,
+            &EymExtractOptions {
+                rank: 1,
+                orthogonal_project: false,
+                min_rel_frob: 1e-4,
+                max_modules: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_std.schema, EYM_SIDECAR_SCHEMA);
+        assert_eq!(rep_std.modules_unchanged, 1);
+        assert_eq!(rep_std.modules_extracted, 2);
+        assert!(rep_std.max_repaired_spectral_upper < 1e-10);
+        assert!(rep_std.max_bf16_repaired_spectral_upper < 0.2);
+
+        let raw_bytes = std::fs::read(&sidecar_std).unwrap();
+        assert_eq!(raw_bytes.len() as u64, rep_std.output_bytes);
+        let parsed = safetensors::SafeTensors::deserialize(&raw_bytes).unwrap();
+        let (_, meta) = safetensors::SafeTensors::read_metadata(&raw_bytes).unwrap();
+        let header_meta = meta.metadata().as_ref().expect("__metadata__ present");
+        assert_eq!(
+            header_meta.get("schema").map(String::as_str),
+            Some(EYM_SIDECAR_SCHEMA)
+        );
+        assert_eq!(
+            header_meta.get("module_count").map(String::as_str),
+            Some("2")
+        );
+        assert_eq!(
+            parsed
+                .tensor("layers.0.self_attn.o_proj.eym_u")
+                .unwrap()
+                .shape(),
+            &[4, 1]
+        );
+        assert_eq!(
+            parsed
+                .tensor("layers.0.self_attn.o_proj.eym_vt")
+                .unwrap()
+                .shape(),
+            &[1, 32]
+        );
+        assert_eq!(
+            parsed
+                .tensor("vision.layers.0.attn.proj.eym_u")
+                .unwrap()
+                .shape(),
+            &[2, 1]
+        );
+        assert_eq!(
+            parsed
+                .tensor("vision.layers.0.attn.proj.eym_vt")
+                .unwrap()
+                .shape(),
+            &[1, 32]
+        );
+
+        // Orthogonal-project mode certifies < 1e-6 complement leak.
+        let sidecar_ortho = sidecar_dir.path().join("eym_ortho.safetensors");
+        let rep_ortho = extract_eym_sidecar(
+            ref_dir.path(),
+            cand_dir.path(),
+            &sidecar_ortho,
+            &EymExtractOptions {
+                rank: 1,
+                orthogonal_project: true,
+                min_rel_frob: 1e-4,
+                max_modules: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_ortho.modules_extracted, 2);
+        assert!(
+            rep_ortho.max_orthogonal_complement_leak_upper.unwrap() < 1e-6,
+            "leak={:?}",
+            rep_ortho.max_orthogonal_complement_leak_upper
+        );
+        let ortho_bytes = std::fs::read(&sidecar_ortho).unwrap();
+        let (_, ortho_meta) = safetensors::SafeTensors::read_metadata(&ortho_bytes).unwrap();
+        assert_eq!(
+            ortho_meta
+                .metadata()
+                .as_ref()
+                .unwrap()
+                .get("orthogonal_project")
+                .map(String::as_str),
+            Some("true")
+        );
     }
 }

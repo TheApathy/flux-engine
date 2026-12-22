@@ -928,6 +928,8 @@ impl Qwen3AttentionLayer {
                 None
             },
             loop_loras: Vec::new(),
+            o_proj_eym: None,
+            eym_scratch: None,
         })
     }
 }

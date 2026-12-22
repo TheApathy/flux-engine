@@ -16,7 +16,7 @@ use crate::layers::ops;
 
 impl Qwen3AttentionLayer {
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn attention_forward_oproj(
+    pub(in crate::layers::qwen3_attention) fn attention_forward_oproj(
         &self,
         attn_out: DevicePtr,
         nq: u32,
@@ -110,6 +110,7 @@ impl Qwen3AttentionLayer {
         if let Some(lora) = self.active_loop_lora() {
             lora.add_o(attn_out, o_out, 1, stream)?;
         }
+        self.apply_o_proj_eym(ctx.gpu, attn_out, o_out, 1, stream)?;
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
         {

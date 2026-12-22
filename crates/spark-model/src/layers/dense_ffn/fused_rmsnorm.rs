@@ -141,14 +141,15 @@ pub(crate) fn fused_prefill_context_guards_allow(
 
 impl DenseFfnLayer {
     fn fused_prefill_context_eligible(&self, ctx: &ForwardContext, stream: u64) -> bool {
-        fused_prefill_context_guards_allow(
-            ctx.graph_capture,
-            ctx.gpu.stream_is_capturing(stream),
-            ctx.config.use_fp32_residual(),
-            &ctx.config.model_type,
-            ctx.config.tp_world_size,
-            self.bf16_weights.is_some(),
-        )
+        self.down_proj_eym.is_none()
+            && fused_prefill_context_guards_allow(
+                ctx.graph_capture,
+                ctx.gpu.stream_is_capturing(stream),
+                ctx.config.use_fp32_residual(),
+                &ctx.config.model_type,
+                ctx.config.tp_world_size,
+                self.bf16_weights.is_some(),
+            )
     }
 
     /// Launch `silu_mul_nvfp4_sm120` for either split `(gate, up)` or merged

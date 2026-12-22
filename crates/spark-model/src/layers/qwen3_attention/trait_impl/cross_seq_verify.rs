@@ -841,6 +841,7 @@ impl Qwen3AttentionLayer {
                 ),
             )?;
         }
+        self.apply_o_proj_eym(ctx.gpu, staging.raw_rows, o_out, rows, stream)?;
         if ctx.config.tp_world_size > 1
             && let Some(comm) = ctx.comm
         {

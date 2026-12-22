@@ -30,6 +30,13 @@ Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
       Full 8-diamond kernel lifting proving all 4 global loads and all 4 global
       stores emit 64-bit `mul.wide.u32` addressing with zero 32-bit overflow or
       wrap across `rows <= 262_144`, `cols <= 32_768` (`rows * cols <= 2^33`).
+  - PTX-EQ-6 (`eym_spike_gemm.cu` / `eym_spike_vt_proj_bf16` + `eym_spike_u_add_bf16`):
+      Lifts real `sm_121a` PTX prologues & epilogues across both EYM Spike
+      Peeling kernels, proving exact 64-bit `mul.wide.u32` addressing for
+      `x_row`, `v_row`, `tmp_r`, `u_row`, and `y_idx` with zero 32-bit wrap
+      across `M <= 65_536, N <= 262_144, K <= 65_536, R <= 64` (`M * N` up to
+      `17.18e9 > 2^32` elements / `34.36 GB`), plus exact early-exit (`r >= R ||
+      m >= M`, `m >= M`), `n < N`, and `beta == 0.0f` no-read guards.
 """
 
 from __future__ import annotations
@@ -74,6 +81,7 @@ BOUND_SOURCES: dict[str, tuple[str, ...]] = {
         "crates/spark-runtime/src/sampler/device_topk.rs",
     ),
     "PTX-EQ-5": ("kernels/gb10/common/transpose_u8.cu",),
+    "PTX-EQ-6": ("kernels/gb10/common/eym_spike_gemm.cu",),
 }
 
 SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
@@ -106,6 +114,16 @@ SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
         "transpose_u8",
         "in[(unsigned long long)r * cols + ix]",
         "out[(unsigned long long)c * rows + ox]",
+    ),
+    "kernels/gb10/common/eym_spike_gemm.cu": (
+        "eym_spike_vt_proj_bf16",
+        "eym_spike_u_add_bf16",
+        "if (r >= R || m >= M) return;",
+        "X + static_cast<unsigned long long>(m) * K",
+        "V_t + static_cast<unsigned long long>(r) * K",
+        "tmp_r[static_cast<unsigned long long>(m) * R + r]",
+        "U + static_cast<unsigned long long>(n) * R",
+        "static_cast<unsigned long long>(m) * N + n",
     ),
 }
 
@@ -437,6 +455,120 @@ $L__BB0_16:
 	ret;
 }
 """,
+    "eym_spike_gemm": """
+.visible .entry eym_spike_vt_proj_bf16(
+	.param .u64 .ptr .align 1 eym_spike_vt_proj_bf16_param_0,
+	.param .u64 .ptr .align 1 eym_spike_vt_proj_bf16_param_1,
+	.param .u64 .ptr .align 1 eym_spike_vt_proj_bf16_param_2,
+	.param .u32 eym_spike_vt_proj_bf16_param_3,
+	.param .u32 eym_spike_vt_proj_bf16_param_4,
+	.param .u32 eym_spike_vt_proj_bf16_param_5
+)
+{
+	.reg .pred 	%p<40>;
+	.reg .b16 	%rs<197>;
+	.reg .b32 	%r<210>;
+	.reg .b32 	%f<372>;
+	.reg .b64 	%rd<225>;
+	ld.param.u64 	%rd20, [eym_spike_vt_proj_bf16_param_0];
+	ld.param.u64 	%rd21, [eym_spike_vt_proj_bf16_param_1];
+	ld.param.u32 	%r61, [eym_spike_vt_proj_bf16_param_3];
+	ld.param.u32 	%r59, [eym_spike_vt_proj_bf16_param_4];
+	ld.param.u32 	%r60, [eym_spike_vt_proj_bf16_param_5];
+	mov.u32 	%r1, %ctaid.x;
+	mov.u32 	%r2, %ctaid.y;
+	setp.ge.u32 	%p1, %r1, %r60;
+	setp.ge.u32 	%p2, %r2, %r61;
+	or.pred  	%p3, %p2, %p1;
+	@%p3 bra 	$L__BB0_44;
+	cvta.to.global.u64 	%rd1, %rd20;
+	cvta.to.global.u64 	%rd2, %rd21;
+	mov.u32 	%r3, %tid.x;
+	and.b32  	%r4, %r3, 31;
+	mul.wide.u32 	%rd3, %r59, %r2;
+	shl.b64 	%rd23, %rd3, 1;
+	add.s64 	%rd4, %rd1, %rd23;
+	add.s64 	%rd24, %rd20, %rd23;
+	cvt.u64.u32 	%rd5, %r1;
+	mul.wide.u32 	%rd6, %r59, %r1;
+	shl.b64 	%rd25, %rd6, 1;
+	add.s64 	%rd7, %rd2, %rd25;
+	add.s64 	%rd26, %rd21, %rd25;
+	or.b64  	%rd27, %rd24, %rd26;
+	and.b64  	%rd28, %rd27, 15;
+	setp.eq.s64 	%p4, %rd28, 0;
+	@%p4 bra 	$L__BB0_16;
+$L__BB0_16:
+	ld.param.u64 	%rd220, [eym_spike_vt_proj_bf16_param_2];
+	mul.wide.u32 	%rd215, %r60, %r2;
+	add.s64 	%rd216, %rd215, %rd5;
+	cvta.to.global.u64 	%rd217, %rd220;
+	shl.b64 	%rd218, %rd216, 2;
+	add.s64 	%rd219, %rd217, %rd218;
+	st.global.f32 	[%rd219], %f36;
+$L__BB0_44:
+	ret;
+}
+.visible .entry eym_spike_u_add_bf16(
+	.param .u64 .ptr .align 1 eym_spike_u_add_bf16_param_0,
+	.param .u64 .ptr .align 1 eym_spike_u_add_bf16_param_1,
+	.param .u64 .ptr .align 1 eym_spike_u_add_bf16_param_2,
+	.param .u32 eym_spike_u_add_bf16_param_3,
+	.param .u32 eym_spike_u_add_bf16_param_4,
+	.param .u32 eym_spike_u_add_bf16_param_5,
+	.param .f32 eym_spike_u_add_bf16_param_6
+)
+{
+	.reg .pred 	%p<20>;
+	.reg .b16 	%rs<34>;
+	.reg .b32 	%r<58>;
+	.reg .b32 	%f<126>;
+	.reg .b64 	%rd<50>;
+	ld.param.u64 	%rd12, [eym_spike_u_add_bf16_param_0];
+	ld.param.u64 	%rd13, [eym_spike_u_add_bf16_param_1];
+	ld.param.u64 	%rd14, [eym_spike_u_add_bf16_param_2];
+	ld.param.u32 	%r28, [eym_spike_u_add_bf16_param_3];
+	ld.param.u32 	%r26, [eym_spike_u_add_bf16_param_4];
+	ld.param.u32 	%r27, [eym_spike_u_add_bf16_param_5];
+	ld.param.f32 	%f19, [eym_spike_u_add_bf16_param_6];
+	mov.u32 	%r1, %tid.x;
+	mov.u32 	%r29, %ctaid.x;
+	shl.b32 	%r30, %r29, 8;
+	add.s32 	%r2, %r30, %r1;
+	mov.u32 	%r3, %ctaid.y;
+	setp.ge.u32 	%p1, %r3, %r28;
+	@%p1 bra 	$L__BB1_24;
+	cvta.to.global.u64 	%rd15, %rd13;
+	cvt.u64.u32 	%rd1, %r27;
+	setp.ge.u32 	%p2, %r2, %r26;
+	cvt.u64.u32 	%rd2, %r2;
+	mul.wide.u32 	%rd16, %r27, %r2;
+	shl.b64 	%rd17, %rd16, 1;
+	add.s64 	%rd18, %rd15, %rd17;
+	selp.b64 	%rd3, 0, %rd18, %p2;
+	setp.eq.s32 	%p3, %r27, 0;
+	mov.f32 	%f123, 0f00000000;
+	@%p3 bra 	$L__BB1_20;
+$L__BB1_20:
+	setp.ge.u32 	%p18, %r2, %r26;
+	@%p18 bra 	$L__BB1_24;
+	mul.wide.u32 	%rd45, %r26, %r3;
+	add.s64 	%rd46, %rd45, %rd2;
+	setp.eq.ftz.f32 	%p19, %f19, 0f00000000;
+	cvta.to.global.u64 	%rd47, %rd14;
+	shl.b64 	%rd48, %rd46, 1;
+	add.s64 	%rd11, %rd47, %rd48;
+	@%p19 bra 	$L__BB1_23;
+	ld.global.u16 	%rs32, [%rd11];
+	{ cvt.f32.bf16 %f113, %rs32;}
+	fma.rn.ftz.f32 	%f123, %f19, %f113, %f123;
+$L__BB1_23:
+	{  cvt.rn.bf16.f32 %rs33, %f123;}
+	st.global.u16 	[%rd11], %rs33;
+$L__BB1_24:
+	ret;
+}
+""",
 }
 
 
@@ -532,7 +664,7 @@ def _compile_ptx(
 
 
 def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
-    """Compile all 5 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    """Compile all 6 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
     topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
     topk_driver.write_text(
         '#include "sampler_topk_candidates.cu"\n'
@@ -578,6 +710,12 @@ def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
         "transpose_u8": (
             common_dir / "transpose_u8.cu",
             tmp_dir / "transpose_u8.ptx",
+            FAST_MATH_FLAGS,
+            (),
+        ),
+        "eym_spike_gemm": (
+            common_dir / "eym_spike_gemm.cu",
+            tmp_dir / "eym_spike_gemm.ptx",
             FAST_MATH_FLAGS,
             (),
         ),
@@ -1591,6 +1729,426 @@ def verify_ptx_eq_5_transpose_64bit_addr(ptx_text: str) -> TheoremProofResult:
 
 
 # ---------------------------------------------------------------------------
+# Theorem PTX-EQ-6: `eym_spike_gemm.cu` 64-Bit Addressing & Boundary Guards
+# ---------------------------------------------------------------------------
+
+
+def _extract_eym_vt_proj_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, str, str, str]:
+    """Structurally extract prologue (`r>=R || m>=M`, `x_row`, `v_row`) & epilogue (`tmp_r` store) from `eym_spike_vt_proj_bf16`."""
+    instrs = fn.instrs
+    if len(fn.params) != 6:
+        raise RuntimeError(f"Expected 6 params in eym_spike_vt_proj_bf16, got {len(fn.params)}")
+    tmp_param = fn.params[2].name
+
+    # 1. Locate early-exit guard (`or.pred <p>, ...` followed by `@<p> bra <exit>`)
+    guard_pred = ""
+    guard_bra_idx = None
+    for i in range(len(instrs) - 1):
+        ins = instrs[i]
+        nxt = instrs[i + 1]
+        if (
+            ins.label is None
+            and ins.opcode == "or.pred"
+            and nxt.label is None
+            and nxt.base_op == "bra"
+            and nxt.guard_pred == ins.operands[0]
+        ):
+            guard_pred = ins.operands[0]
+            guard_bra_idx = i + 1
+            break
+    if guard_bra_idx is None:
+        raise RuntimeError("Could not locate `r >= R || m >= M` early-exit guard in eym_spike_vt_proj_bf16")
+
+    # 2. Locate `x_row` and `v_row` `mul.wide.u32` -> `shl.b64 ..., 1` -> `add.s64` and end at `setp.eq.s64 ..., 0`
+    wide_muls: list[int] = []
+    pro_end_idx = None
+    for i in range(guard_bra_idx + 1, min(len(instrs), guard_bra_idx + 30)):
+        ins = instrs[i]
+        if ins.label is not None:
+            break
+        if ins.opcode == "mul.wide.u32":
+            wide_muls.append(i)
+        if ins.opcode == "setp.eq.s64" and ins.operands[2] == "0":
+            pro_end_idx = i + 1
+            break
+    if len(wide_muls) < 2 or pro_end_idx is None:
+        raise RuntimeError(
+            "Could not locate `x_row`/`v_row` `mul.wide.u32` prologue in eym_spike_vt_proj_bf16"
+        )
+
+    def _trace_row_ptr(mul_idx: int) -> str:
+        mul_dst = instrs[mul_idx].operands[0]
+        shl_dst = ""
+        for j in range(mul_idx + 1, pro_end_idx):
+            jins = instrs[j]
+            if jins.opcode == "shl.b64" and jins.operands[1] == mul_dst and jins.operands[2] == "1":
+                shl_dst = jins.operands[0]
+            elif shl_dst and jins.opcode == "add.s64" and shl_dst in jins.operands[1:]:
+                return jins.operands[0]
+        raise RuntimeError(f"Could not trace `shl.b64 -> add.s64` row pointer from instr #{mul_idx}")
+
+    x_row_reg = _trace_row_ptr(wide_muls[0])
+    v_row_reg = _trace_row_ptr(wide_muls[1])
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end_idx, name="eym_spike_vt_proj_bf16_prologue")
+
+    # 3. Locate epilogue (`ld.param.u64 ..., [param_2]` -> `mul.wide.u32` -> `st.global.f32` -> `ret`)
+    epi_start = None
+    for i in range(pro_end_idx, len(instrs)):
+        ins = instrs[i]
+        if ins.label is None and ins.opcode == "ld.param.u64" and tmp_param in ins.operands[1]:
+            epi_start = i
+            break
+    if epi_start is None:
+        raise RuntimeError(f"Could not locate `ld.param.u64 [{tmp_param}]` epilogue in eym_spike_vt_proj_bf16")
+    epi_slice = lifter.slice_ptx_function(
+        fn, epi_start, len(instrs), name="eym_spike_vt_proj_bf16_epilogue"
+    )
+    return pro_slice, epi_slice, guard_pred, x_row_reg, v_row_reg
+
+
+def _extract_eym_u_add_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, str, str]:
+    """Structurally extract prologue (`m>=M`, `u_row`) & epilogue (`n<N`, `y_idx`, `beta`) from `eym_spike_u_add_bf16`."""
+    instrs = fn.instrs
+    if len(fn.params) != 7:
+        raise RuntimeError(f"Expected 7 params in eym_spike_u_add_bf16, got {len(fn.params)}")
+
+    # 1. Prologue: index 0 through first `selp.b64 <u_row>, 0, <addr>, <p_oob>`
+    m_guard_pred = ""
+    u_row_reg = ""
+    pro_end_idx = None
+    for i, ins in enumerate(instrs):
+        if ins.label is not None:
+            break
+        if not m_guard_pred and ins.base_op == "bra" and ins.guard_pred is not None:
+            m_guard_pred = ins.guard_pred
+        if ins.opcode == "selp.b64":
+            u_row_reg = ins.operands[0]
+            pro_end_idx = i + 1
+            break
+    if not m_guard_pred or not u_row_reg or pro_end_idx is None:
+        raise RuntimeError("Could not locate `m >= M` / `u_row` `selp.b64` prologue in eym_spike_u_add_bf16")
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end_idx, name="eym_spike_u_add_bf16_prologue")
+
+    # 2. Epilogue: walk back from final `st.global.u16` to the `setp.ge.u32` block header before `mul.wide.u32`
+    st_idx = None
+    for i in range(len(instrs) - 1, pro_end_idx - 1, -1):
+        if instrs[i].label is None and instrs[i].opcode == "st.global.u16":
+            st_idx = i
+            break
+    if st_idx is None:
+        raise RuntimeError("Could not locate final `st.global.u16` in eym_spike_u_add_bf16")
+
+    epi_start = None
+    for i in range(st_idx - 1, pro_end_idx - 1, -1):
+        if instrs[i].label is None and instrs[i].opcode == "setp.ge.u32":
+            epi_start = i - 1 if (i > 0 and instrs[i - 1].label is not None) else i
+            break
+    if epi_start is None:
+        raise RuntimeError("Could not locate `n >= N` epilogue guard in eym_spike_u_add_bf16")
+    epi_slice = lifter.slice_ptx_function(
+        fn, epi_start, len(instrs), name="eym_spike_u_add_bf16_epilogue"
+    )
+    return pro_slice, epi_slice, m_guard_pred, u_row_reg
+
+
+def verify_ptx_eq_6_eym_spike_64bit_addr(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    vt_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "eym_spike_vt_proj_bf16"))
+    u_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "eym_spike_u_add_bf16"))
+
+    vt_pro, vt_epi, vt_guard_pred, x_row_reg, v_row_reg = _extract_eym_vt_proj_slices(vt_fn)
+    u_pro, u_epi, u_m_guard_pred, u_row_reg = _extract_eym_u_add_slices(u_fn)
+
+    # Confirm actual 64-bit `mul.wide.u32` emissions across all 4 addressing slices:
+    #   vt_pro: 2 (x_row, v_row), vt_epi: 1 (tmp_r), u_pro: 1 (u_row), u_epi: 1 (y_idx) => 5 total.
+    wide_counts = [
+        sum(1 for ins in sl.instrs if ins.label is None and ins.opcode == "mul.wide.u32")
+        for sl in (vt_pro, vt_epi, u_pro, u_epi)
+    ]
+    if wide_counts != [2, 1, 1, 1]:
+        raise AssertionError(
+            f"Expected [2, 1, 1, 1] `mul.wide.u32` emissions across EYM slices, got {wide_counts}"
+        )
+
+    # Shared symbolic 32-bit matrix dims & pointers across both kernels
+    x_base = z3.BitVec("X_base", 64)
+    vt_base = z3.BitVec("Vt_base", 64)
+    tmp_base = z3.BitVec("tmp_r_base", 64)
+    u_base = z3.BitVec("U_base", 64)
+    y_base = z3.BitVec("Y_base", 64)
+    M = z3.BitVec("M", 32)
+    N = z3.BitVec("N", 32)
+    K = z3.BitVec("K", 32)
+    R = z3.BitVec("R", 32)
+    beta = z3.BitVec("beta", 32)
+
+    # Kernel 1 launch coords: r = blockIdx.x, m = blockIdx.y, tid = threadIdx.x
+    vt_ctaid_x = z3.BitVec("vt_ctaid_x", 32)
+    vt_ctaid_y = z3.BitVec("vt_ctaid_y", 32)
+    vt_tid_x = z3.BitVec("vt_tid_x", 32)
+
+    # Kernel 2 launch coords: n = blockIdx.x * 256 + threadIdx.x, m = blockIdx.y
+    u_ctaid_x = z3.BitVec("u_ctaid_x", 32)
+    u_ctaid_y = z3.BitVec("u_ctaid_y", 32)
+    u_tid_x = z3.BitVec("u_tid_x", 32)
+
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+    premises = [
+        z3.ULE(M, BV32(65_536, 32)),
+        z3.ULE(N, BV32(262_144, 32)),
+        z3.ULE(K, BV32(65_536, 32)),
+        z3.ULE(R, BV32(64, 32)),
+        z3.ULT(vt_tid_x, BV32(256, 32)),
+        z3.ULE(vt_ctaid_x, BV32(64, 32)),
+        z3.ULE(vt_ctaid_y, BV32(65_536, 32)),
+        z3.ULT(u_tid_x, BV32(256, 32)),
+        z3.ULE(u_ctaid_x, BV32(1024, 32)),  # ceil(262144 / 256) = 1024
+        z3.ULE(u_ctaid_y, BV32(65_536, 32)),
+    ]
+
+    vt_pnames = [p.name for p in vt_fn.params]
+    u_pnames = [p.name for p in u_fn.params]
+
+    # --- Lift Kernel 1 (`eym_spike_vt_proj_bf16`) prologue + epilogue ---
+    res_vt_pro = lifter.PtxSymbolicExecutor(
+        vt_pro,
+        params={
+            vt_pnames[0]: x_base,
+            vt_pnames[1]: vt_base,
+            vt_pnames[2]: tmp_base,
+            vt_pnames[3]: M,
+            vt_pnames[4]: K,
+            vt_pnames[5]: R,
+        },
+        special_regs={
+            "%ctaid.x": vt_ctaid_x,
+            "%ctaid.y": vt_ctaid_y,
+            "%tid.x": vt_tid_x,
+        },
+    ).execute()
+    res_vt_epi = lifter.PtxSymbolicExecutor(
+        vt_epi,
+        params={vt_pnames[2]: tmp_base},
+        init_regs=dict(res_vt_pro.exit_state.regs),
+    ).execute()
+    vt_stores = [a for a in res_vt_epi.global_accesses if a.kind == "store"]
+    if len(vt_stores) != 1:
+        raise RuntimeError(f"Expected 1 global store in eym_spike_vt_proj_bf16 epilogue, got {len(vt_stores)}")
+
+    # --- Lift Kernel 2 (`eym_spike_u_add_bf16`) prologue + epilogue ---
+    res_u_pro = lifter.PtxSymbolicExecutor(
+        u_pro,
+        params={
+            u_pnames[0]: tmp_base,
+            u_pnames[1]: u_base,
+            u_pnames[2]: y_base,
+            u_pnames[3]: M,
+            u_pnames[4]: N,
+            u_pnames[5]: R,
+            u_pnames[6]: beta,
+        },
+        special_regs={
+            "%ctaid.x": u_ctaid_x,
+            "%ctaid.y": u_ctaid_y,
+            "%tid.x": u_tid_x,
+        },
+    ).execute()
+
+    def _lift_u_epilogue(
+        target_epi: lifter.PtxFunction,
+    ) -> tuple[lifter.GlobalMemAccess, lifter.GlobalMemAccess, int]:
+        res_epi = lifter.PtxSymbolicExecutor(
+            target_epi,
+            init_regs=dict(res_u_pro.exit_state.regs),
+        ).execute()
+        loads = [a for a in res_epi.global_accesses if a.kind == "load"]
+        stores = [a for a in res_epi.global_accesses if a.kind == "store"]
+        if len(loads) != 1 or len(stores) != 1:
+            raise RuntimeError(
+                f"Expected 1 global load and 1 global store in eym_spike_u_add_bf16 epilogue, "
+                f"got {len(loads)}/{len(stores)}"
+            )
+        return loads[0], stores[0], res_epi.instructions_lifted
+
+    u_y_load, u_y_store, n_u_epi = _lift_u_epilogue(u_epi)
+    n_lifted = (
+        res_vt_pro.instructions_lifted
+        + res_vt_epi.instructions_lifted
+        + res_u_pro.instructions_lifted
+        + n_u_epi
+    )
+
+    # Mathematical 64-bit address specifications
+    vt_r64 = z3.ZeroExt(32, vt_ctaid_x)
+    vt_m64 = z3.ZeroExt(32, vt_ctaid_y)
+    K64 = z3.ZeroExt(32, K)
+    R64 = z3.ZeroExt(32, R)
+    N64 = z3.ZeroExt(32, N)
+
+    u_n32 = (u_ctaid_x << 8) + u_tid_x
+    u_n64 = z3.ZeroExt(32, u_n32)
+    u_m64 = z3.ZeroExt(32, u_ctaid_y)
+
+    spec_vt_exit = z3.Or(z3.UGE(vt_ctaid_x, R), z3.UGE(vt_ctaid_y, M))
+    spec_x_row_off = (vt_m64 * K64) * BV64(2, 64)
+    spec_v_row_off = (vt_r64 * K64) * BV64(2, 64)
+    spec_tmp_off = (vt_m64 * R64 + vt_r64) * BV64(4, 64)
+
+    spec_u_exit_m = z3.UGE(u_ctaid_y, M)
+    spec_u_in_n = z3.ULT(u_n32, N)
+    spec_u_row_off = (u_n64 * R64) * BV64(2, 64)
+    spec_u_row = z3.If(spec_u_in_n, u_base + spec_u_row_off, BV64(0, 64))
+    spec_y_elem = u_m64 * N64 + u_n64
+    spec_y_off = spec_y_elem * BV64(2, 64)
+
+    # Anti-vacuity witness explicitly inside BOTH > 2^32 (64-bit required) regimes:
+    #   (m_vt * K) * 2 >= 2^32 (8.59 GB X tensor) AND m_u * N >= 2^32 (17.18e9 elements / 34.36 GB Y tensor)!
+    over_4g_witness = z3.And(
+        z3.ULT(vt_ctaid_x, R),
+        z3.ULT(vt_ctaid_y, M),
+        z3.UGE(spec_x_row_off, BV64(1 << 32, 64)),
+        z3.ULT(u_ctaid_y, M),
+        spec_u_in_n,
+        z3.UGE(u_m64 * N64, BV64(1 << 32, 64)),
+    )
+    witness = _check_anti_vacuity(
+        "PTX-EQ-6",
+        [*premises, over_4g_witness],
+        lambda m: (
+            f"M={m[M].as_long()}, N={m[N].as_long()}, K={m[K].as_long()}, R={m[R].as_long()}, "
+            f"x_row_bytes={m.eval(spec_x_row_off).as_long()} (>2^32), "
+            f"y_elem={m.eval(spec_y_elem).as_long()} (>2^32), "
+            f"y_bytes={m.eval(spec_y_off).as_long()} (>2^33)"
+        ),
+    )
+
+    # 6a: Bit-exact lifted PTX early-exit guards & 64-bit `mul.wide.u32` addressing across BOTH kernels
+    lifted_vt_exit = res_vt_pro.exit_state.regs[vt_guard_pred]
+    lifted_x_row = res_vt_pro.exit_state.regs[x_row_reg]
+    lifted_v_row = res_vt_pro.exit_state.regs[v_row_reg]
+    lifted_tmp_addr = vt_stores[0].addr
+
+    lifted_u_exit_m = res_u_pro.exit_state.regs[u_m_guard_pred]
+    lifted_u_row = res_u_pro.exit_state.regs[u_row_reg]
+
+    prop_vt_exact = z3.And(
+        lifted_vt_exit == spec_vt_exit,
+        z3.Implies(
+            z3.Not(spec_vt_exit),
+            z3.And(
+                lifted_x_row == x_base + spec_x_row_off,
+                lifted_v_row == vt_base + spec_v_row_off,
+                lifted_tmp_addr == tmp_base + spec_tmp_off,
+                # Zero 64-bit wrap (top 31 bits of byte offsets strictly 0; fits < 2^33 = 8.59 GB)
+                z3.Extract(63, 33, spec_x_row_off) == BV32(0, 31),
+                z3.Extract(63, 23, spec_v_row_off) == z3.BitVecVal(0, 41),
+                z3.Extract(63, 24, spec_tmp_off) == z3.BitVecVal(0, 40),
+            ),
+        ),
+    )
+    prop_u_exact = z3.And(
+        lifted_u_exit_m == spec_u_exit_m,
+        z3.Implies(
+            z3.Not(spec_u_exit_m),
+            z3.And(
+                lifted_u_row == spec_u_row,
+                u_y_store.path_cond == spec_u_in_n,
+                z3.Implies(spec_u_in_n, u_y_store.addr == y_base + spec_y_off),
+                z3.Implies(u_y_load.path_cond, spec_u_in_n),
+                z3.Implies(u_y_load.path_cond, u_y_load.addr == y_base + spec_y_off),
+                # When beta == 0.0f (`0x00000000`), Y is never read; when beta == 1.0f, Y is read iff n < N.
+                z3.Implies(beta == BV32(0x00000000, 32), z3.Not(u_y_load.path_cond)),
+                z3.Implies(beta == BV32(0x3F800000, 32), u_y_load.path_cond == spec_u_in_n),
+                # Zero 64-bit wrap (top 29 bits of byte offset strictly 0; fits < 2^35 = 34.36 GB)
+                z3.Implies(
+                    spec_u_in_n,
+                    z3.And(
+                        z3.Extract(63, 25, spec_u_row_off) == z3.BitVecVal(0, 39),
+                        z3.Extract(63, 35, spec_y_off) == z3.BitVecVal(0, 29),
+                    ),
+                ),
+            ),
+        ),
+    )
+    _prove_unsat("PTX-EQ-6", premises, z3.Not(z3.And(prop_vt_exact, prop_u_exact)))
+
+    # 6b: Decidable Tarski real-closed field (`nlsat`) proof of strict mathematical in-bounds indexing
+    rm, rn, rk, rr, M_r, N_r, K_r, R_r = z3.Reals("rm rn rk rr M_r N_r K_r R_r")
+    _prove_unsat(
+        "PTX-EQ-6",
+        [
+            1 <= M_r,
+            M_r <= 65_536,
+            1 <= N_r,
+            N_r <= 262_144,
+            1 <= K_r,
+            K_r <= 65_536,
+            1 <= R_r,
+            R_r <= 64,
+            0 <= rm,
+            rm <= M_r - 1,
+            0 <= rn,
+            rn <= N_r - 1,
+            0 <= rk,
+            rk <= K_r - 1,
+            0 <= rr,
+            rr <= R_r - 1,
+        ],
+        z3.Not(
+            z3.And(
+                rm * K_r + rk < M_r * K_r,
+                rr * K_r + rk < R_r * K_r,
+                rm * R_r + rr < M_r * R_r,
+                rn * R_r + rr < N_r * R_r,
+                rm * N_r + rn < M_r * N_r,
+                M_r * N_r * 2 <= (1 << 35),
+            )
+        ),
+    )
+
+    # Stage-3 PTX-Level Mutation: demote `mul.wide.u32` (`m * N` in `eym_spike_u_add_bf16` epilogue)
+    # into 32-bit truncating `mul.lo.u32` + `cvt.u64.u32` -> 32-bit wrap corrupts `Y[y_idx]`!
+    mut_u_epi, mut_desc = lifter.mutate_demote_mul_wide_to_lo(u_epi, occurrence=0)
+    _m_load, m_store, _ = _lift_u_epilogue(mut_u_epi)
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-6",
+        [*premises, z3.Not(spec_u_exit_m), spec_u_in_n],
+        m_store.addr != y_base + spec_y_off,
+        lambda m: (
+            f"M={m[M].as_long()}, N={m[N].as_long()}, m={m[u_ctaid_y].as_long()}, n={m.eval(u_n32).as_long()} -> "
+            f"mutated Y byte offset={m.eval(m_store.addr - y_base).as_long()} "
+            f"vs true 64-bit byte offset={m.eval(spec_y_off).as_long()} (32-bit m*N wrap!)"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-6",
+        kernel_source="kernels/gb10/common/eym_spike_gemm.cu",
+        ptx_entry="eym_spike_vt_proj_bf16 + eym_spike_u_add_bf16",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "confirmed_5_mul_wide_u32_emissions_across_vt_proj_and_u_add",
+            "exact_64bit_x_row_v_row_tmp_r_u_row_y_idx_zero_wrap_up_to_34_36GB",
+            "exact_early_exit_r_ge_R_or_m_ge_M_and_n_lt_N_and_beta_zero_no_read_guards",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Suite Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -1609,6 +2167,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_topk_fast = OFFLINE_PTX_FIXTURES["topk_cand_key_f32_fast"]
         ptx_topk_ieee = OFFLINE_PTX_FIXTURES["topk_cand_key_f32_ieee"]
         ptx_transpose = OFFLINE_PTX_FIXTURES["transpose_u8"]
+        ptx_eym_spike = OFFLINE_PTX_FIXTURES["eym_spike_gemm"]
     else:
         nvcc_version = _detect_nvcc_version()
         if nvcc_version is None:
@@ -1627,6 +2186,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_topk_fast = bundle["topk_fast"]
         ptx_topk_ieee = bundle["topk_ieee"]
         ptx_transpose = bundle["transpose_u8"]
+        ptx_eym_spike = bundle["eym_spike_gemm"]
 
     proofs = [
         verify_ptx_eq_1_fq15_5trit(ptx_fq15),
@@ -1634,6 +2194,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         verify_ptx_eq_3_sliding_window(ptx_paged),
         verify_ptx_eq_4_selection_key(ptx_topk_fast, ptx_topk_ieee),
         verify_ptx_eq_5_transpose_64bit_addr(ptx_transpose),
+        verify_ptx_eq_6_eym_spike_64bit_addr(ptx_eym_spike),
     ]
 
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)

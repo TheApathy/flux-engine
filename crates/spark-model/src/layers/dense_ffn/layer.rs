@@ -373,6 +373,10 @@ pub struct DenseFfnLayer {
     pub(super) w4a16_gemv_sparse_cols_k: KernelHandle,
     /// Decode-only Hadamard-64 QTIP dense FFN sidecar (`ATLAS_DENSE_FFN_QTIP_DIR`).
     pub(super) qtip_sidecar: Option<super::qtip_sidecar::DenseFfnQtipSidecar>,
+    /// Optional EYM low-rank BF16 spike sidecar (`y += U (V^T x)`) for `down_proj`.
+    pub(super) down_proj_eym: Option<crate::weight_map::eym_sidecar::EymSpikeWeights>,
+    /// Model-wide shared CUDA-graph-safe FP32 scratch slab for EYM spike evaluation.
+    pub(super) eym_scratch: Option<Arc<crate::weight_map::eym_sidecar::EymSpikeScratch>>,
     /// Lazily-allocated per-layer keep_idx / keep_len device scratch for the
     /// sparse draft path. `Mutex` because `forward_draft_sparse` takes `&self`.
     sparse_draft_scratch: Mutex<Option<SparseDraftScratch>>,
@@ -760,6 +764,8 @@ impl DenseFfnLayer {
                 "w4a16_gemv_sparse_cols",
             ),
             qtip_sidecar: None,
+            down_proj_eym: None,
+            eym_scratch: None,
             sparse_draft_scratch: Mutex::new(None),
         })
     }
@@ -930,6 +936,41 @@ impl DenseFfnLayer {
     #[must_use]
     pub fn has_qtip_sidecar(&self) -> bool {
         self.qtip_sidecar.is_some()
+    }
+
+    /// Attach an EYM low-rank BF16 spike sidecar and shared FP32 scratch slab to `down_proj`.
+    pub fn set_down_proj_eym(
+        &mut self,
+        spike: crate::weight_map::eym_sidecar::EymSpikeWeights,
+        scratch: Arc<crate::weight_map::eym_sidecar::EymSpikeScratch>,
+    ) {
+        self.down_proj_eym = Some(spike);
+        self.eym_scratch = Some(scratch);
+    }
+
+    /// True when this layer has an EYM low-rank spike sidecar attached to `down_proj`.
+    #[must_use]
+    pub fn has_down_proj_eym(&self) -> bool {
+        self.down_proj_eym.is_some()
+    }
+
+    /// Apply the attached `down_proj` EYM spike (`output += U (V^T act_bf16)`) when present.
+    #[inline]
+    pub(super) fn apply_down_proj_eym(
+        &self,
+        gpu: &dyn GpuBackend,
+        act_bf16: DevicePtr,
+        output_bf16: DevicePtr,
+        m: usize,
+        stream: u64,
+    ) -> Result<()> {
+        if let Some(ref spike) = self.down_proj_eym {
+            let scratch = self.eym_scratch.as_deref().ok_or_else(|| {
+                anyhow::anyhow!("DenseFfnLayer down_proj_eym set without eym_scratch")
+            })?;
+            scratch.apply_bf16(gpu, act_bf16, output_bf16, spike, m, stream)?;
+        }
+        Ok(())
     }
 
     /// Whether this layer can execute batched `forward_kgamma` (quantized W4/W3
@@ -1256,6 +1297,7 @@ impl DenseFfnLayer {
             inter,
             stream,
         )?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
         Ok(output)
     }
 }

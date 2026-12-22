@@ -12,6 +12,8 @@
 //! - `W4A16_NVFP4` (`weight`/`weight_scale`/`weight_scale_2`, no `input_scale`) on `embed_tokens`,
 //!   `lm_head`, and `self_attn.{q,k,v,o,gate}_proj`; `NVFP4` on `mlp.{gate,up,down}_proj`.
 
+use std::sync::Arc;
+
 use anyhow::{Context, Result};
 use atlas_core::config::{ModelConfig, MuseGlimmerAttnKind};
 use spark_runtime::gpu::{DevicePtr, GpuBackend};
@@ -120,6 +122,20 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         let transpose_ffn = crate::layers::ffn_m16_transposed_enabled();
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         let flashinfer_ffn = crate::layers::prefill_ffn_flashinfer_enabled()?;
+
+        let eym_sidecar = crate::weight_map::eym_sidecar::EymSpikeSidecar::load_from_env(gpu)?;
+        let eym_scratch = match eym_sidecar.as_ref() {
+            Some(sidecar) => Some(Arc::new(
+                crate::weight_map::eym_sidecar::EymSpikeScratch::new(
+                    gpu,
+                    crate::weight_map::eym_sidecar::EYM_SPIKE_DEFAULT_MAX_M,
+                    sidecar.max_rank(),
+                )?,
+            )),
+            None => None,
+        };
+        let mut attached_o_eym = 0usize;
+        let mut attached_down_eym = 0usize;
 
         let mut layers: Vec<Box<dyn TransformerLayer>> =
             Vec::with_capacity(config.num_hidden_layers);
@@ -235,6 +251,13 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
                 ffn_layer.set_transposed_weights(gate_t, up_t, down_t);
                 ffn_layer.alloc_splitk_workspace(gpu, h.max(inter) as u32, Some(&shared_splitk))?;
             }
+            if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_ref(), eym_scratch.as_ref())
+                && let Some(spike) =
+                    sidecar.take_for_module(&format!("{lp}.mlp.down_proj"), h, inter)?
+            {
+                ffn_layer.set_down_proj_eym(spike, Arc::clone(scratch));
+                attached_down_eym += 1;
+            }
 
             let layer_kv_dtype = layer_kv_dtypes
                 .get(i)
@@ -257,6 +280,13 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
             layer.set_attn_scale_override(attn_scale);
             layer.set_post_sublayer_norms(post_attn_out_norm, post_ffn_out_norm);
             layer.set_post_norm_eps(mg.post_norm_eps);
+            if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_ref(), eym_scratch.as_ref())
+                && let Some(spike) =
+                    sidecar.take_for_module(&format!("{lp}.self_attn.o_proj"), h, q_dim)?
+            {
+                layer.set_o_proj_eym(spike, Arc::clone(scratch));
+                attached_o_eym += 1;
+            }
             if transpose_ffn {
                 let qt = q_nvfp4.transpose_for_gemm_cached(
                     gpu,
@@ -323,6 +353,12 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
                     config.num_hidden_layers
                 );
             }
+        }
+        if let Some(ref sidecar) = eym_sidecar {
+            tracing::info!(
+                "Muse Glimmer 1.5: attached EYM spike sidecar to {attached_o_eym} o_proj + {attached_down_eym} down_proj layers (max_rank={})",
+                sidecar.max_rank(),
+            );
         }
         gpu.synchronize(stream)?;
         Ok(layers)

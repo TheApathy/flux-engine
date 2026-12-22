@@ -444,4 +444,8 @@ pub struct Qwen3AttentionLayer {
     pub(super) fp8_calibration: Option<Fp8KvCalibration>,
     /// Per-pass rank-r LoRAs for `Looped-Qwen3.8-Flash-Next` (`Issue #18`).
     pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::AttnPassLora>>>,
+    /// Optional EYM low-rank BF16 spike sidecar (`y += U (V^T x)`) for `o_proj`.
+    pub(super) o_proj_eym: Option<crate::weight_map::eym_sidecar::EymSpikeWeights>,
+    /// Model-wide shared CUDA-graph-safe FP32 scratch slab for EYM spike evaluation.
+    pub(super) eym_scratch: Option<std::sync::Arc<crate::weight_map::eym_sidecar::EymSpikeScratch>>,
 }

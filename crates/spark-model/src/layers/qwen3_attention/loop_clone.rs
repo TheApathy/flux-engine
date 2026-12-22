@@ -255,6 +255,8 @@ impl Qwen3AttentionLayer {
             fp8_fp8_gemm_t_m128_k: self.fp8_fp8_gemm_t_m128_k,
             fp8_calibration: None,
             loop_loras: self.loop_loras.clone(),
+            o_proj_eym: self.o_proj_eym,
+            eym_scratch: self.eym_scratch.clone(),
         })
     }
 }

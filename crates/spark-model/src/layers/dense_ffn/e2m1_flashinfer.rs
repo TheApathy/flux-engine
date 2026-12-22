@@ -1316,6 +1316,9 @@ impl DenseFfnLayer {
         };
         use ops::flashinfer_sm121::{FlashInferSm121Buffers, FlashInferSm121Shape};
 
+        if self.down_proj_eym.is_some() {
+            return Ok(false);
+        }
         let requested = crate::layers::prefill_ffn_flashinfer_enabled()?;
         let exact_qwen38_dense = ctx.config.model_type == "qwen3_5"
             && ctx.config.num_experts == 0

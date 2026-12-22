@@ -97,11 +97,13 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
             return Ok(output);
         }
 
         // Decode-only Hadamard-64 QTIP dense FFN sidecar (`ATLAS_DENSE_FFN_QTIP_DIR`).
         if self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && let Some(ref qtip) = self.qtip_sidecar
         {
             let output = ctx.buffers.moe_output();
@@ -160,6 +162,18 @@ impl DenseFfnLayer {
                 )?;
                 anyhow::Result::<()>::Ok(())
             })?;
+            if self.down_proj_eym.is_some() {
+                ops::silu_mul(
+                    ctx.gpu,
+                    self.act_mul,
+                    gate_out,
+                    up_out,
+                    gate_out,
+                    inter,
+                    stream,
+                )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
+            }
             return Ok(output);
         }
 
@@ -218,7 +232,7 @@ impl DenseFfnLayer {
 
         let output = ctx.buffers.moe_output();
         match self.activation {
-            FfnActivation::SiLU => {
+            FfnActivation::SiLU if self.down_proj_eym.is_none() => {
                 // Fused SiLU(gate)*up + down_proj: [1, inter] → [1, H]
                 crate::kprof!(ctx.gpu, stream, "ffn_down_silu_m1", {
                     ops::w4a16_decode_gemv_silu_input(
@@ -236,6 +250,37 @@ impl DenseFfnLayer {
                     )?;
                     anyhow::Result::<()>::Ok(())
                 })?;
+            }
+            FfnActivation::SiLU => {
+                // EYM spike requires materialized BF16 act = SiLU(gate)*up → gate_out.
+                crate::kprof!(ctx.gpu, stream, "ffn_silu_mul_m1", {
+                    ops::silu_mul(
+                        ctx.gpu,
+                        self.act_mul,
+                        gate_out,
+                        up_out,
+                        gate_out,
+                        inter,
+                        stream,
+                    )?;
+                    anyhow::Result::<()>::Ok(())
+                })?;
+                crate::kprof!(ctx.gpu, stream, "ffn_down_m1", {
+                    ops::w4a16_decode_gemv(
+                        ctx.gpu,
+                        self.w4a16_gemv,
+                        self.w4a16_gemv_sw,
+                        self.gemv_sw,
+                        gate_out,
+                        &self.weights.down_proj,
+                        output,
+                        h,
+                        inter,
+                        stream,
+                    )?;
+                    anyhow::Result::<()>::Ok(())
+                })?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
             }
             FfnActivation::GeLU => {
                 // GELU(gate)*up → gate_out, then down_proj GEMV
@@ -266,6 +311,7 @@ impl DenseFfnLayer {
                     )?;
                     anyhow::Result::<()>::Ok(())
                 })?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
             }
         }
 
@@ -335,6 +381,7 @@ impl DenseFfnLayer {
                         inter,
                         stream,
                     )?;
+                    self.apply_down_proj_eym(ctx.gpu, gate_out, output_row, 1, stream)?;
                 }
                 Ok(())
             }
@@ -384,6 +431,7 @@ impl DenseFfnLayer {
                     inter,
                     stream,
                 )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, rows as usize, stream)?;
                 Ok(())
             }
             Bf16SmallBatchRoute::MissingKernels | Bf16SmallBatchRoute::NotBf16 => {
@@ -401,6 +449,7 @@ impl DenseFfnLayer {
             return self.forward_bf16_small_batch(input, 2, bf16w, ctx, stream);
         }
         if self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && let Some(ref qtip) = self.qtip_sidecar
         {
             return qtip.forward(ctx.gpu, input, ctx.buffers.moe_output(), 2, stream);
@@ -444,6 +493,7 @@ impl DenseFfnLayer {
             inter,
             stream,
         )?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, 2, stream)?;
 
         Ok(())
     }
@@ -455,6 +505,7 @@ impl DenseFfnLayer {
             return self.forward_bf16_small_batch(input, 3, bf16w, ctx, stream);
         }
         if self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
             && let Some(ref qtip) = self.qtip_sidecar
         {
             return qtip.forward(ctx.gpu, input, ctx.buffers.moe_output(), 3, stream);
@@ -540,6 +591,7 @@ impl DenseFfnLayer {
                 )?;
                 anyhow::Result::<()>::Ok(())
             })?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out_buf, output, 3, stream)?;
             return Ok(());
         }
 
@@ -616,6 +668,7 @@ impl DenseFfnLayer {
             )?;
             anyhow::Result::<()>::Ok(())
         })?;
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, 3, stream)?;
 
         Ok(())
     }
@@ -643,5 +696,245 @@ mod tests {
             select_bf16_small_batch_route(true, KernelHandle(0), KernelHandle(0)),
             Bf16SmallBatchRoute::MissingKernels
         );
+    }
+
+    #[test]
+    fn down_proj_eym_keeps_default_fused_decode_and_materializes_act_when_attached() {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use atlas_core::config::ModelConfig;
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::gpu::{GpuBackend, KernelArg};
+
+        use crate::layers::dense_ffn::DenseFfnWeights;
+        use crate::weight_map::QuantizedWeight;
+        use crate::weight_map::eym_sidecar::{
+            EYM_SPIKE_KERNEL_MODULE, EYM_SPIKE_U_ADD_KERNEL, EYM_SPIKE_VT_PROJ_KERNEL,
+            EymSpikeScratch, EymSpikeWeights,
+        };
+        use spark_runtime::buffers::BufferArena;
+
+        struct TraceGpu {
+            inner: MockGpuBackend,
+            names: Mutex<HashMap<u64, (String, String)>>,
+            handles: Mutex<HashMap<(String, String), u64>>,
+            next_id: AtomicU64,
+            launched: Mutex<Vec<(String, String, [u32; 3], Vec<DevicePtr>)>>,
+        }
+
+        impl TraceGpu {
+            fn new() -> Self {
+                Self {
+                    inner: MockGpuBackend::new(),
+                    names: Mutex::new(HashMap::new()),
+                    handles: Mutex::new(HashMap::new()),
+                    next_id: AtomicU64::new(1),
+                    launched: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_launched(&self) -> Vec<(String, String, [u32; 3], Vec<DevicePtr>)> {
+                std::mem::take(&mut *self.launched.lock().expect("launched lock"))
+            }
+        }
+
+        impl GpuBackend for TraceGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                params: &mut [*mut c_void],
+            ) -> Result<()> {
+                self.inner
+                    .launch(func, grid, block, shared_mem, stream, params)
+            }
+            fn launch_typed(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                args: &[KernelArg<'_>],
+            ) -> Result<()> {
+                let (m, f) = self
+                    .names
+                    .lock()
+                    .expect("names lock")
+                    .get(&func.0)
+                    .cloned()
+                    .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
+                let ptrs = args
+                    .iter()
+                    .filter_map(|a| match a {
+                        KernelArg::Buffer(p) => Some(*p),
+                        KernelArg::Bytes(_) => None,
+                    })
+                    .collect();
+                self.launched
+                    .lock()
+                    .expect("launched lock")
+                    .push((m, f, grid, ptrs));
+                self.inner
+                    .launch_typed(func, grid, block, shared_mem, stream, args)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+                let key = (module.to_owned(), func_name.to_owned());
+                let mut handles = self.handles.lock().expect("handles lock");
+                let id = *handles.entry(key.clone()).or_insert_with(|| {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    self.names.lock().expect("names lock").insert(id, key);
+                    id
+                });
+                Ok(KernelHandle(id))
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+        }
+
+        let gpu = TraceGpu::new();
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 128;
+        cfg.num_attention_heads = 2;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 32;
+        cfg.num_experts = 0;
+        let buffers = BufferArena::new(&cfg, 8, 64, 16, 1, &gpu).expect("arena");
+        let ctx = ForwardContext {
+            buffers: &buffers,
+            gpu: &gpu,
+            config: &cfg,
+            attn_metadata: None,
+            profile: false,
+            comm: None,
+            graph_capture: false,
+            ddtree_parent_ids_dev: None,
+            tree_aware_attn: None,
+            ssm_multi_seq_ptr_table_override: None,
+            self_spec_sparse_draft: None,
+            ffn_defer: None,
+        };
+
+        let mk_weight = || QuantizedWeight {
+            weight: gpu.alloc(1024).expect("w"),
+            weight_scale: gpu.alloc(256).expect("ws"),
+            weight_scale_2: 1.0,
+            input_scale: DevicePtr::NULL,
+        };
+        let mut layer = DenseFfnLayer::new_with_activation(
+            DenseFfnWeights {
+                gate_proj: mk_weight(),
+                up_proj: mk_weight(),
+                down_proj: mk_weight(),
+            },
+            FfnActivation::SiLU,
+            &gpu,
+        )
+        .expect("layer");
+        let input = gpu.alloc(8 * cfg.hidden_size * 2).expect("input");
+
+        // 1. Default OFF: fused decode path, 0 EYM launches.
+        let _ = layer.forward(input, &ctx, 0).expect("default decode");
+        let off_launches = gpu.take_launched();
+        assert_eq!(off_launches.len(), 2, "expected fused 2-launch M=1 SiLU");
+        assert!(off_launches[1].1.starts_with("w4a16_gemv_silu_input"));
+        assert!(
+            !off_launches
+                .iter()
+                .any(|(m, ..)| m == EYM_SPIKE_KERNEL_MODULE)
+        );
+
+        // 2. Attach down_proj EYM spike (rank=4, scratch max_m=4).
+        let scratch = Arc::new(EymSpikeScratch::new(&gpu, 4, 4).expect("scratch"));
+        let spike = EymSpikeWeights {
+            u: gpu.alloc(cfg.hidden_size * 4 * 2).expect("u"),
+            vt: gpu.alloc(4 * cfg.intermediate_size * 2).expect("vt"),
+            n: cfg.hidden_size,
+            k: cfg.intermediate_size,
+            rank: 4,
+        };
+        layer.set_down_proj_eym(spike, Arc::clone(&scratch));
+
+        // M=1 SiLU decode must materialize act_buf via moe_silu_mul, run non-fused down GEMV,
+        // and launch both EYM kernels on (gate_out, moe_output).
+        let out = layer.forward(input, &ctx, 0).expect("eym decode");
+        assert_eq!(out, buffers.moe_output());
+        let on_launches = gpu.take_launched();
+        assert_eq!(on_launches.len(), 5);
+        assert_eq!(on_launches[1].1, "moe_silu_mul");
+        assert!(on_launches[2].1.starts_with("w4a16_gemv"));
+        assert!(!on_launches[2].1.contains("silu_input"));
+        assert_eq!(on_launches[3].0, EYM_SPIKE_KERNEL_MODULE);
+        assert_eq!(on_launches[3].1, EYM_SPIKE_VT_PROJ_KERNEL);
+        assert_eq!(on_launches[3].2, [4, 1, 1]);
+        assert_eq!(on_launches[3].3[0], buffers.expert_gate_out());
+        assert_eq!(on_launches[4].0, EYM_SPIKE_KERNEL_MODULE);
+        assert_eq!(on_launches[4].1, EYM_SPIKE_U_ADD_KERNEL);
+        assert_eq!(on_launches[4].3[2], buffers.moe_output());
+
+        // 3. Prefill with M=6 > scratch.max_m=4 chunks EYM into 2 strips (4 + 2).
+        layer
+            .forward_prefill(input, 6, &ctx, 0)
+            .expect("eym prefill");
+        let prefill_launches = gpu.take_launched();
+        let eym_launches: Vec<_> = prefill_launches
+            .iter()
+            .filter(|(m, ..)| m == EYM_SPIKE_KERNEL_MODULE)
+            .collect();
+        assert_eq!(
+            eym_launches.len(),
+            4,
+            "6 rows / max_m=4 -> 2 strips * 2 kernels"
+        );
+        assert_eq!(eym_launches[0].2, [4, 4, 1]);
+        assert_eq!(eym_launches[1].2, [1, 4, 1]);
+        assert_eq!(eym_launches[2].2, [4, 2, 1]);
+        assert_eq!(eym_launches[3].2, [1, 2, 1]);
     }
 }

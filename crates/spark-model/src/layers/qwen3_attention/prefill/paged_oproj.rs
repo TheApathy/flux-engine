@@ -24,6 +24,22 @@ impl Qwen3AttentionLayer {
         ctx: &ForwardContext,
         stream: u64,
     ) -> Result<DevicePtr> {
+        let o_out = self.prefill_attention_paged_oproj_base(attn_out, n, h, nq, hd, ctx, stream)?;
+        self.apply_o_proj_eym(ctx.gpu, attn_out, o_out, n as usize, stream)?;
+        Ok(o_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prefill_attention_paged_oproj_base(
+        &self,
+        attn_out: DevicePtr,
+        n: u32,
+        h: u32,
+        nq: u32,
+        hd: u32,
+        ctx: &ForwardContext,
+        stream: u64,
+    ) -> Result<DevicePtr> {
         #[cfg(all(feature = "cuda", target_os = "linux"))]
         if let Some(output) =
             self.try_flashinfer_projection_output(attn_out, n, h, nq, hd, ctx, stream)?
@@ -519,5 +535,286 @@ mod attn_gate_prefill_route_tests {
             select_attn_gate_nvfp4_prefill_route(AttnGatePrefillRouteInput { h: 6640, ..base }),
             AttnGateNvfp4PrefillRoute::ExactFallback
         );
+    }
+
+    #[test]
+    fn o_proj_eym_dispatches_on_decode_and_prefill_only_when_attached() {
+        use std::collections::HashMap;
+        use std::ffi::c_void;
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use atlas_core::config::ModelConfig;
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelArg, KernelHandle};
+        use spark_runtime::kv_cache::KvCacheDtype;
+
+        use crate::layer::ForwardContext;
+        use crate::layers::FfnComponent;
+        use crate::layers::qwen3_attention::Qwen3AttentionLayer;
+        use crate::weight_map::eym_sidecar::{
+            EYM_SPIKE_KERNEL_MODULE, EYM_SPIKE_U_ADD_KERNEL, EYM_SPIKE_VT_PROJ_KERNEL,
+            EymSpikeScratch, EymSpikeWeights,
+        };
+        use crate::weight_map::{AttentionWeights, DenseWeight, QuantizedWeight};
+        use spark_runtime::buffers::BufferArena;
+
+        struct TraceGpu {
+            inner: MockGpuBackend,
+            names: Mutex<HashMap<u64, (String, String)>>,
+            handles: Mutex<HashMap<(String, String), u64>>,
+            next_id: AtomicU64,
+            launched: Mutex<Vec<(String, String, [u32; 3], Vec<DevicePtr>)>>,
+        }
+
+        impl TraceGpu {
+            fn new() -> Self {
+                Self {
+                    inner: MockGpuBackend::new(),
+                    names: Mutex::new(HashMap::new()),
+                    handles: Mutex::new(HashMap::new()),
+                    next_id: AtomicU64::new(1),
+                    launched: Mutex::new(Vec::new()),
+                }
+            }
+            fn take_launched(&self) -> Vec<(String, String, [u32; 3], Vec<DevicePtr>)> {
+                std::mem::take(&mut *self.launched.lock().expect("launched lock"))
+            }
+        }
+
+        impl GpuBackend for TraceGpu {
+            fn alloc(&self, bytes: usize) -> anyhow::Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> anyhow::Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> anyhow::Result<()> {
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> anyhow::Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> anyhow::Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> anyhow::Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn launch(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                params: &mut [*mut c_void],
+            ) -> anyhow::Result<()> {
+                self.inner
+                    .launch(func, grid, block, shared_mem, stream, params)
+            }
+            fn launch_typed(
+                &self,
+                func: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                args: &[KernelArg<'_>],
+            ) -> anyhow::Result<()> {
+                let (m, f) = self
+                    .names
+                    .lock()
+                    .expect("names lock")
+                    .get(&func.0)
+                    .cloned()
+                    .unwrap_or_else(|| ("unknown".to_owned(), "unknown".to_owned()));
+                let ptrs = args
+                    .iter()
+                    .filter_map(|a| match a {
+                        KernelArg::Buffer(p) => Some(*p),
+                        KernelArg::Bytes(_) => None,
+                    })
+                    .collect();
+                self.launched
+                    .lock()
+                    .expect("launched lock")
+                    .push((m, f, grid, ptrs));
+                self.inner
+                    .launch_typed(func, grid, block, shared_mem, stream, args)
+            }
+            fn synchronize(&self, stream: u64) -> anyhow::Result<()> {
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn kernel(&self, module: &str, func_name: &str) -> anyhow::Result<KernelHandle> {
+                let key = (module.to_owned(), func_name.to_owned());
+                let mut handles = self.handles.lock().expect("handles lock");
+                let id = *handles.entry(key.clone()).or_insert_with(|| {
+                    let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+                    self.names.lock().expect("names lock").insert(id, key);
+                    id
+                });
+                Ok(KernelHandle(id))
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> anyhow::Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> anyhow::Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> anyhow::Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> anyhow::Result<usize> {
+                self.inner.free_memory()
+            }
+            fn set_kernel_max_dynamic_shared_memory(
+                &self,
+                _func: KernelHandle,
+                _bytes: u32,
+            ) -> anyhow::Result<()> {
+                Ok(())
+            }
+        }
+
+        let gpu = TraceGpu::new();
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 128;
+        cfg.num_attention_heads = 2;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 32;
+        cfg.num_experts = 0;
+        let buffers = BufferArena::new(&cfg, 8, 64, 16, 1, &gpu).expect("arena");
+        let ctx = ForwardContext {
+            buffers: &buffers,
+            gpu: &gpu,
+            config: &cfg,
+            attn_metadata: None,
+            profile: false,
+            comm: None,
+            graph_capture: false,
+            ddtree_parent_ids_dev: None,
+            tree_aware_attn: None,
+            ssm_multi_seq_ptr_table_override: None,
+            self_spec_sparse_draft: None,
+            ffn_defer: None,
+        };
+
+        let o_weight = QuantizedWeight {
+            weight: gpu.alloc(1024).expect("w"),
+            weight_scale: gpu.alloc(256).expect("ws"),
+            weight_scale_2: 1.0,
+            input_scale: DevicePtr::NULL,
+        };
+        let attn = AttentionWeights {
+            q_proj: DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            k_proj: DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            v_proj: DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            o_proj: o_weight,
+            q_norm: DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            k_norm: DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            q_norm_full: None,
+            k_norm_full: None,
+            k_scale: 1.0,
+            v_scale: 1.0,
+        };
+        let mut layer = Qwen3AttentionLayer::new_ungated(
+            DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            attn,
+            DenseWeight {
+                weight: DevicePtr::NULL,
+            },
+            FfnComponent::None,
+            0,
+            None,
+            None,
+            None,
+            &gpu,
+            KvCacheDtype::Bf16,
+            0,
+            &cfg,
+        )
+        .expect("attn layer");
+
+        let attn_out = buffers.attn_output();
+
+        // 1. Default OFF: 0 EYM launches on decode & prefill.
+        let _ = layer
+            .attention_forward_oproj(attn_out, 2, 32, 64, &ctx, 0)
+            .expect("decode o_proj off");
+        let _ = layer
+            .prefill_attention_paged_oproj(attn_out, 5, 64, 2, 32, &ctx, 0)
+            .expect("prefill o_proj off");
+        assert!(
+            !gpu.take_launched()
+                .iter()
+                .any(|(m, ..)| m == EYM_SPIKE_KERNEL_MODULE)
+        );
+
+        // 2. Attach o_proj EYM spike (rank=6, scratch max_m=3).
+        let scratch = Arc::new(EymSpikeScratch::new(&gpu, 3, 6).expect("scratch"));
+        let spike = EymSpikeWeights {
+            u: gpu.alloc(64 * 6 * 2).expect("u"),
+            vt: gpu.alloc(6 * 64 * 2).expect("vt"),
+            n: 64,
+            k: 64,
+            rank: 6,
+        };
+        layer.set_o_proj_eym(spike, Arc::clone(&scratch));
+
+        // Decode M=1: o_proj + vt_proj + u_add.
+        let o_dec = layer
+            .attention_forward_oproj(attn_out, 2, 32, 64, &ctx, 0)
+            .expect("decode o_proj eym");
+        let dec_launches = gpu.take_launched();
+        assert_eq!(dec_launches.len(), 3);
+        assert_eq!(dec_launches[1].0, EYM_SPIKE_KERNEL_MODULE);
+        assert_eq!(dec_launches[1].1, EYM_SPIKE_VT_PROJ_KERNEL);
+        assert_eq!(dec_launches[1].2, [6, 1, 1]);
+        assert_eq!(dec_launches[1].3[0], attn_out);
+        assert_eq!(dec_launches[2].0, EYM_SPIKE_KERNEL_MODULE);
+        assert_eq!(dec_launches[2].1, EYM_SPIKE_U_ADD_KERNEL);
+        assert_eq!(dec_launches[2].3[2], o_dec);
+
+        // Prefill M=5 > max_m=3 -> 2 strips (3 + 2) right after o_proj.
+        let o_pre = layer
+            .prefill_attention_paged_oproj(attn_out, 5, 64, 2, 32, &ctx, 0)
+            .expect("prefill o_proj eym");
+        let pre_launches = gpu.take_launched();
+        let eym_pre: Vec<_> = pre_launches
+            .iter()
+            .filter(|(m, ..)| m == EYM_SPIKE_KERNEL_MODULE)
+            .collect();
+        assert_eq!(eym_pre.len(), 4);
+        assert_eq!(eym_pre[0].2, [6, 3, 1]);
+        assert_eq!(eym_pre[0].3[0], attn_out);
+        assert_eq!(eym_pre[1].2, [1, 3, 1]);
+        assert_eq!(eym_pre[1].3[2], o_pre);
+        assert_eq!(eym_pre[2].2, [6, 2, 1]);
+        assert_eq!(eym_pre[2].3[0], attn_out.offset(3 * 64 * 2));
+        assert_eq!(eym_pre[3].2, [1, 2, 1]);
+        assert_eq!(eym_pre[3].3[2], o_pre.offset(3 * 64 * 2));
     }
 }

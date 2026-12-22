@@ -2199,6 +2199,7 @@ impl Qwen3AttentionLayer {
                 }
             }
         }
+        self.apply_o_proj_eym(fwd.gpu, attn_out, o_out, n, stream)?;
         Ok(o_out)
     }
 }
