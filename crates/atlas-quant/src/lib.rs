@@ -48,3 +48,4 @@ pub mod swiglu_gauge;
 pub mod tans;
 pub mod traits;
 pub mod trellis;
+pub mod weight_cert;

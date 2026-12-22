@@ -8,6 +8,8 @@
 // `xgrammar-rs`, while the algorithmic core lives in the modules below.
 
 #![deny(clippy::all)]
+// `#[cfg(kani)]` is injected by AWS Kani; allow `unexpected_cfgs` cleanly under standard cargo/clippy.
+#![allow(unexpected_cfgs)]
 // Index-based loops and same-named submodules (`fsm::fsm`,
 // `compiler::compiler`) are kept where they mirror the C++ source's
 // structure 1:1 — that traceability is deliberate for a line-by-line
@@ -72,3 +74,6 @@ impl VocabType {
     /// Vendored alias for [`VocabType::ByteLevel`].
     pub const BYTE_LEVEL: VocabType = VocabType::ByteLevel;
 }
+
+#[cfg(kani)]
+mod kani_proofs;

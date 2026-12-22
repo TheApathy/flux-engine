@@ -1,0 +1,1718 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: AGPL-3.0-only
+"""Compiled `sm_121a` PTX-to-Z3 functional equivalence verifier ("Micro-Kraken").
+
+Compiles live production CUDA kernels from `kernels/gb10/**` using verbatim
+`nvcc -ptx -arch=sm_121a --use_fast_math -O3` (with an `--offline-selftest`
+mode using captured real `sm_121a` PTX for CPU-only CI hosts), lifts the actual
+emitted PTX instructions directly into Z3 `BitVec` / IEEE-754 `FP32` (with
+explicit `.ftz` subnormal flushing and sound `±2 ULP` `div.approx`/`rcp.approx`
+models), and proves bit-exact functional equivalence across all inputs plus
+Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
+
+  - PTX-EQ-1 (`fq15_ternary_moe.cu` / `fq15_base3_gemv_sm121`):
+      Branchless `/3` 5-trit decode exact bijection for `0..=242` in `{-1,0,+1}^5`
+      and boundedness/exact base-3 identity across all 256 byte values.
+  - PTX-EQ-2 (`dense_gemv_fp8w.cu` / `quantize_bf16_to_fp8`):
+      FTZ post-division scale/inv_scale guard + Step-2 zero-weight quantization
+      under `--use_fast_math`: `inv_scale` is finite across all 65,536 BF16 bit
+      patterns, `scale` is finite & strictly positive across all 65,534 non-Inf
+      BF16 bit patterns, `0.0 * inv_scale` never NaNs, and `+0.0` maps to `0x00`.
+  - PTX-EQ-3 (`paged_decode_attn_fp8.cu` / `paged_decode_attn_fp8`):
+      `sliding_window` start-index clamp exact equivalence and zero-underflow
+      safety across all `2^64` `(seq_len: u32, sliding_window: u32)` pairs.
+  - PTX-EQ-4 (`sampler_topk_candidates.cu` / `topk_cand_key_f32`):
+      Order-preserving IEEE-754 `f32 -> u64` selection key bit-exact equivalence
+      with Rust `device_topk::selection_key` across all `2^32` `f32` bit patterns
+      (both `--use_fast_math` FTZ PTX and pure IEEE-754 non-FTZ PTX) + strict
+      monotonicity and canonical lower-id tie-breaking (including `-0.0 == +0.0`).
+  - PTX-EQ-5 (`transpose_u8.cu` / `transpose_u8`):
+      Full 8-diamond kernel lifting proving all 4 global loads and all 4 global
+      stores emit 64-bit `mul.wide.u32` addressing with zero 32-bit overflow or
+      wrap across `rows <= 262_144`, `cols <= 32_768` (`rows * cols <= 2^33`).
+"""
+
+from __future__ import annotations
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass
+import hashlib
+import json
+from pathlib import Path
+import platform
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from typing import Callable
+
+import z3
+
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+
+import ptx_z3_lifter as lifter  # noqa: E402
+
+
+ROOT = SCRIPT_DIR.parents[1]
+_NVCC_ON_PATH = shutil.which("nvcc")
+NVCC = Path(_NVCC_ON_PATH) if _NVCC_ON_PATH else Path("/usr/local/cuda/bin/nvcc")
+
+ARCH = "sm_121a"
+FAST_MATH_FLAGS = ("-ptx", f"-arch={ARCH}", "--use_fast_math", "-O3")
+IEEE_MATH_FLAGS = ("-ptx", f"-arch={ARCH}", "-O3")
+
+BOUND_SOURCES: dict[str, tuple[str, ...]] = {
+    "PTX-EQ-1": ("kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu",),
+    "PTX-EQ-2": ("kernels/gb10/common/dense_gemv_fp8w.cu",),
+    "PTX-EQ-3": ("kernels/gb10/common/paged_decode_attn_fp8.cu",),
+    "PTX-EQ-4": (
+        "kernels/gb10/common/sampler_topk_candidates.cu",
+        "crates/spark-runtime/src/sampler/device_topk.rs",
+    ),
+    "PTX-EQ-5": ("kernels/gb10/common/transpose_u8.cu",),
+}
+
+SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
+    "kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu": (
+        "fq15_base3_gemv_sm121",
+        "(c * 171u) >> 9",
+        "(int)(c - q0 * 3u) - 1",
+    ),
+    "kernels/gb10/common/dense_gemv_fp8w.cu": (
+        "quantize_bf16_to_fp8",
+        "(max_val > 0.0f) ? (max_val / 448.0f) : 1.0f",
+        "if (scale > 0.0f)",
+        "inv_scale = 0.0f;",
+    ),
+    "kernels/gb10/common/paged_decode_attn_fp8.cu": (
+        "paged_decode_attn_fp8",
+        "(sliding_window > 0 && seq_len > sliding_window) ? (seq_len - sliding_window) : 0u",
+    ),
+    "kernels/gb10/common/sampler_topk_candidates.cu": (
+        "topk_cand_key_f32",
+        "__fadd_rn(__fdiv_rn(v, temperature), 0.0f)",
+        "(bits & 0x80000000u) ? ~bits : (bits | 0x80000000u)",
+    ),
+    "crates/spark-runtime/src/sampler/device_topk.rs": (
+        "pub fn selection_key(id: u32, raw: f32, temperature: f32) -> Option<u64>",
+        "if bits & 0x8000_0000 != 0",
+        "Some((u64::from(ord) << 32) | u64::from(!id))",
+    ),
+    "kernels/gb10/common/transpose_u8.cu": (
+        "transpose_u8",
+        "in[(unsigned long long)r * cols + ix]",
+        "out[(unsigned long long)c * rows + ox]",
+    ),
+}
+
+
+# ---------------------------------------------------------------------------
+# Captured Real `sm_121a` PTX Fixtures (`nvcc` 13.0.88, `--use_fast_math -O3`)
+# Used ONLY when `--offline-selftest` is requested on CPU-only CI runners.
+# ---------------------------------------------------------------------------
+
+OFFLINE_PTX_FIXTURES: dict[str, str] = {
+    "fq15_base3_5trit": """
+.visible .entry fq15_base3_gemv_sm121(
+	.param .u64 .ptr .align 1 fq15_base3_gemv_sm121_param_0
+)
+{
+	.reg .b16 	%rs<8>;
+	.reg .b32 	%r<60>;
+	.reg .b32 	%f<40>;
+	.reg .b64 	%rd<30>;
+	ld.global.nc.u8 	%rs5, [%rd23];
+	cvt.u16.u8 	%rs6, %rs5;
+	cvt.u32.u16 	%r36, %rs6;
+	mul.wide.u16 	%r37, %rs6, 171;
+	shr.u32 	%r38, %r37, 9;
+	mad.lo.s32 	%r39, %r38, -3, %r36;
+	add.s32 	%r40, %r39, -1;
+	mul.lo.s32 	%r41, %r38, 171;
+	shr.u32 	%r42, %r41, 9;
+	mad.lo.s32 	%r43, %r42, -3, %r38;
+	add.s32 	%r44, %r43, -1;
+	mul.lo.s32 	%r45, %r42, 171;
+	shr.u32 	%r46, %r45, 9;
+	mad.lo.s32 	%r47, %r46, -3, %r42;
+	add.s32 	%r48, %r47, -1;
+	mul.lo.s32 	%r49, %r46, 171;
+	shr.u32 	%r50, %r49, 9;
+	mad.lo.s32 	%r51, %r50, -3, %r46;
+	add.s32 	%r52, %r51, -1;
+	add.s32 	%r53, %r50, -1;
+	cvt.rn.f32.s32 	%f23, %r40;
+	cvt.rn.f32.s32 	%f26, %r44;
+	cvt.rn.f32.s32 	%f29, %r48;
+	cvt.rn.f32.s32 	%f32, %r52;
+	cvt.rn.f32.s32 	%f35, %r53;
+	ret;
+}
+""",
+    "quantize_bf16_to_fp8": """
+.visible .entry quantize_bf16_to_fp8(
+	.param .u64 .ptr .align 1 quantize_bf16_to_fp8_param_0,
+	.param .u64 .ptr .align 1 quantize_bf16_to_fp8_param_1,
+	.param .u64 .ptr .align 1 quantize_bf16_to_fp8_param_2,
+	.param .u32 quantize_bf16_to_fp8_param_3,
+	.param .u32 quantize_bf16_to_fp8_param_4
+)
+{
+	.reg .pred 	%p<60>;
+	.reg .b16 	%rs<5>;
+	.reg .b32 	%r<75>;
+	.reg .b32 	%f<120>;
+	.reg .b64 	%rd<20>;
+$L__BB0_20:
+	setp.leu.ftz.f32 	%p55, %f114, 0f00000000;
+	mov.f32 	%f115, 0f3F800000;
+	@%p55 bra 	$L__BB0_22;
+	mov.f32 	%f95, 0f43E00000;
+	div.approx.ftz.f32 	%f115, %f114, %f95;
+$L__BB0_22:
+	setp.gt.ftz.f32 	%p56, %f115, 0f00000000;
+	rcp.approx.ftz.f32 	%f96, %f115;
+	selp.f32 	%f97, %f115, 0f3F800000, %p56;
+	selp.f32 	%f98, %f96, 0f00000000, %p56;
+	cvta.to.global.u64 	%rd11, %rd6;
+	mul.wide.u32 	%rd12, %r1, 4;
+	add.s64 	%rd13, %rd11, %rd12;
+	st.global.f32 	[%rd13], %f97;
+	st.shared.f32 	[_ZZ20quantize_bf16_to_fp8E6smem_q], %f98;
+$L__BB0_23:
+	bar.sync 	0;
+	ld.shared.f32 	%f20, [_ZZ20quantize_bf16_to_fp8E6smem_q];
+$L__BB0_25:
+	{ cvt.f32.bf16 %f99, %rs2;}
+	mul.ftz.f32 	%f102, %f20, %f99;
+	max.ftz.f32 	%f103, %f102, 0fC3E00000;
+	min.ftz.f32 	%f100, %f103, 0f43E00000;
+	mov.f32 	%f101, 0f00000000;
+	{cvt.rn.satfinite.e4m3x2.f32 %rs3, %f101, %f100;}
+	st.global.u8 	[%rd18], %rs3;
+	ret;
+}
+""",
+    "paged_decode_attn_fp8": """
+.visible .entry paged_decode_attn_fp8(
+	.param .u32 paged_decode_attn_fp8_param_22
+)
+{
+	.reg .pred 	%p<12>;
+	.reg .b32 	%r<500>;
+	ld.param.u32 	%r58, [paged_decode_attn_fp8_param_22];
+	setp.ne.s32 	%p8, %r58, 0;
+	setp.gt.u32 	%p9, %r6, %r58;
+	sub.s32 	%r67, %r6, %r58;
+	selp.b32 	%r68, %r67, 0, %p9;
+	selp.b32 	%r69, %r68, 0, %p8;
+	sub.s32 	%r70, %r6, %r69;
+	add.s32 	%r71, %r70, 7;
+	shr.u32 	%r72, %r71, 3;
+	mad.lo.s32 	%r73, %r72, %r4, %r69;
+	add.s32 	%r74, %r73, %r72;
+	min.u32 	%r10, %r74, %r6;
+	min.u32 	%r491, %r73, %r6;
+	ret;
+}
+""",
+    "topk_cand_key_f32_fast": """
+.visible .entry ptx_verify_topk_cand_key_f32(
+	.param .f32 ptx_verify_topk_cand_key_f32_param_0,
+	.param .u32 ptx_verify_topk_cand_key_f32_param_1,
+	.param .f32 ptx_verify_topk_cand_key_f32_param_2,
+	.param .u64 .ptr .align 1 ptx_verify_topk_cand_key_f32_param_3
+)
+{
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<7>;
+	.reg .b32 	%f<9>;
+	.reg .b64 	%rd<10>;
+
+	ld.param.f32 	%f1, [ptx_verify_topk_cand_key_f32_param_0];
+	ld.param.u32 	%r1, [ptx_verify_topk_cand_key_f32_param_1];
+	ld.param.f32 	%f2, [ptx_verify_topk_cand_key_f32_param_2];
+	ld.param.u64 	%rd3, [ptx_verify_topk_cand_key_f32_param_3];
+	abs.ftz.f32 	%f3, %f1;
+	setp.equ.ftz.f32 	%p1, %f3, 0f7F800000;
+	mov.b64 	%rd9, 0;
+	@%p1 bra 	$L__BB7_2;
+	div.rn.ftz.f32 	%f4, %f1, %f2;
+	mov.f32 	%f5, 0f00000000;
+	add.rn.ftz.f32 	%f6, %f4, %f5;
+	mov.b32 	%r2, %f6;
+	not.b32 	%r3, %r2;
+	abs.ftz.f32 	%f7, %f6;
+	neg.ftz.f32 	%f8, %f7;
+	mov.b32 	%r4, %f8;
+	setp.lt.s32 	%p2, %r2, 0;
+	selp.b32 	%r5, %r3, %r4, %p2;
+	cvt.u64.u32 	%rd5, %r5;
+	shl.b64 	%rd6, %rd5, 32;
+	not.b32 	%r6, %r1;
+	cvt.u64.u32 	%rd7, %r6;
+	or.b64  	%rd9, %rd6, %rd7;
+$L__BB7_2:
+	cvta.to.global.u64 	%rd8, %rd3;
+	st.global.u64 	[%rd8], %rd9;
+	ret;
+}
+""",
+    "topk_cand_key_f32_ieee": """
+.visible .entry ptx_verify_topk_cand_key_f32(
+	.param .f32 ptx_verify_topk_cand_key_f32_param_0,
+	.param .u32 ptx_verify_topk_cand_key_f32_param_1,
+	.param .f32 ptx_verify_topk_cand_key_f32_param_2,
+	.param .u64 .ptr .align 1 ptx_verify_topk_cand_key_f32_param_3
+)
+{
+	.reg .pred 	%p<3>;
+	.reg .b32 	%r<7>;
+	.reg .b32 	%f<9>;
+	.reg .b64 	%rd<10>;
+
+	ld.param.f32 	%f1, [ptx_verify_topk_cand_key_f32_param_0];
+	ld.param.u32 	%r1, [ptx_verify_topk_cand_key_f32_param_1];
+	ld.param.f32 	%f2, [ptx_verify_topk_cand_key_f32_param_2];
+	ld.param.u64 	%rd3, [ptx_verify_topk_cand_key_f32_param_3];
+	abs.f32 	%f3, %f1;
+	setp.equ.f32 	%p1, %f3, 0f7F800000;
+	mov.b64 	%rd9, 0;
+	@%p1 bra 	$L__BB7_2;
+	div.rn.f32 	%f4, %f1, %f2;
+	mov.f32 	%f5, 0f00000000;
+	add.rn.f32 	%f6, %f4, %f5;
+	mov.b32 	%r2, %f6;
+	not.b32 	%r3, %r2;
+	abs.f32 	%f7, %f6;
+	neg.f32 	%f8, %f7;
+	mov.b32 	%r4, %f8;
+	setp.lt.s32 	%p2, %r2, 0;
+	selp.b32 	%r5, %r3, %r4, %p2;
+	cvt.u64.u32 	%rd5, %r5;
+	shl.b64 	%rd6, %rd5, 32;
+	not.b32 	%r6, %r1;
+	cvt.u64.u32 	%rd7, %r6;
+	or.b64  	%rd9, %rd6, %rd7;
+$L__BB7_2:
+	cvta.to.global.u64 	%rd8, %rd3;
+	st.global.u64 	[%rd8], %rd9;
+	ret;
+}
+""",
+    "transpose_u8": """
+.visible .entry transpose_u8(
+	.param .u64 .ptr .align 1 transpose_u8_param_0,
+	.param .u64 .ptr .align 1 transpose_u8_param_1,
+	.param .u32 transpose_u8_param_2,
+	.param .u32 transpose_u8_param_3
+)
+{
+	.reg .pred 	%p<25>;
+	.reg .b16 	%rs<13>;
+	.reg .b32 	%r<32>;
+	.reg .b64 	%rd<34>;
+	.shared .align 1 .b8 _ZZ12transpose_u8E4tile[1056];
+	ld.param.u64 	%rd5, [transpose_u8_param_0];
+	ld.param.u64 	%rd6, [transpose_u8_param_1];
+	ld.param.u32 	%r16, [transpose_u8_param_2];
+	ld.param.u32 	%r17, [transpose_u8_param_3];
+	cvta.to.global.u64 	%rd1, %rd5;
+	cvta.to.global.u64 	%rd2, %rd6;
+	mov.u32 	%r18, %ctaid.x;
+	shl.b32 	%r1, %r18, 5;
+	mov.u32 	%r2, %tid.x;
+	add.s32 	%r19, %r1, %r2;
+	mov.u32 	%r20, %ctaid.y;
+	shl.b32 	%r3, %r20, 5;
+	mov.u32 	%r4, %tid.y;
+	add.s32 	%r5, %r3, %r4;
+	setp.ge.u32 	%p1, %r19, %r17;
+	cvt.u64.u32 	%rd3, %r19;
+	mov.u32 	%r21, _ZZ12transpose_u8E4tile;
+	add.s32 	%r6, %r21, %r2;
+	setp.ge.u32 	%p2, %r5, %r16;
+	mad.lo.s32 	%r7, %r4, 33, %r6;
+	or.pred  	%p3, %p1, %p2;
+	@%p3 bra 	$L__BB0_2;
+	mul.wide.u32 	%rd7, %r5, %r17;
+	add.s64 	%rd8, %rd7, %rd3;
+	add.s64 	%rd9, %rd1, %rd8;
+	ld.global.nc.u8 	%rs1, [%rd9];
+	cvt.u16.u8 	%rs2, %rs1;
+	st.shared.u8 	[%r7], %rs2;
+$L__BB0_2:
+	cvt.u32.u64 	%r22, %rd3;
+	setp.ge.u32 	%p4, %r22, %r17;
+	add.s32 	%r8, %r5, 8;
+	setp.ge.u32 	%p5, %r8, %r16;
+	or.pred  	%p6, %p4, %p5;
+	@%p6 bra 	$L__BB0_4;
+	mul.wide.u32 	%rd10, %r8, %r17;
+	add.s64 	%rd11, %rd10, %rd3;
+	add.s64 	%rd12, %rd1, %rd11;
+	ld.global.nc.u8 	%rs3, [%rd12];
+	cvt.u16.u8 	%rs4, %rs3;
+	st.shared.u8 	[%r7+264], %rs4;
+$L__BB0_4:
+	setp.ge.u32 	%p7, %r22, %r17;
+	add.s32 	%r9, %r5, 16;
+	setp.ge.u32 	%p8, %r9, %r16;
+	or.pred  	%p9, %p7, %p8;
+	@%p9 bra 	$L__BB0_6;
+	mul.wide.u32 	%rd13, %r9, %r17;
+	add.s64 	%rd14, %rd13, %rd3;
+	add.s64 	%rd15, %rd1, %rd14;
+	ld.global.nc.u8 	%rs5, [%rd15];
+	cvt.u16.u8 	%rs6, %rs5;
+	st.shared.u8 	[%r7+528], %rs6;
+$L__BB0_6:
+	setp.ge.u32 	%p10, %r22, %r17;
+	add.s32 	%r10, %r5, 24;
+	setp.ge.u32 	%p11, %r10, %r16;
+	or.pred  	%p12, %p10, %p11;
+	@%p12 bra 	$L__BB0_8;
+	mul.wide.u32 	%rd16, %r10, %r17;
+	add.s64 	%rd17, %rd16, %rd3;
+	add.s64 	%rd18, %rd1, %rd17;
+	ld.global.nc.u8 	%rs7, [%rd18];
+	cvt.u16.u8 	%rs8, %rs7;
+	st.shared.u8 	[%r7+792], %rs8;
+$L__BB0_8:
+	bar.sync 	0;
+	add.s32 	%r25, %r3, %r2;
+	add.s32 	%r11, %r1, %r4;
+	setp.ge.u32 	%p13, %r25, %r16;
+	shl.b32 	%r27, %r2, 5;
+	cvt.u64.u32 	%rd4, %r25;
+	setp.ge.u32 	%p14, %r11, %r17;
+	add.s32 	%r28, %r27, %r4;
+	add.s32 	%r12, %r6, %r28;
+	or.pred  	%p15, %p14, %p13;
+	@%p15 bra 	$L__BB0_10;
+	ld.shared.u8 	%rs9, [%r12];
+	mul.wide.u32 	%rd19, %r11, %r16;
+	add.s64 	%rd20, %rd19, %rd4;
+	add.s64 	%rd21, %rd2, %rd20;
+	st.global.u8 	[%rd21], %rs9;
+$L__BB0_10:
+	cvt.u32.u64 	%r29, %rd4;
+	setp.ge.u32 	%p16, %r29, %r16;
+	add.s32 	%r13, %r11, 8;
+	setp.ge.u32 	%p17, %r13, %r17;
+	or.pred  	%p18, %p17, %p16;
+	@%p18 bra 	$L__BB0_12;
+	ld.shared.u8 	%rs10, [%r12+8];
+	mul.wide.u32 	%rd23, %r13, %r16;
+	add.s64 	%rd24, %rd23, %rd4;
+	add.s64 	%rd25, %rd2, %rd24;
+	st.global.u8 	[%rd25], %rs10;
+$L__BB0_12:
+	setp.ge.u32 	%p19, %r29, %r16;
+	add.s32 	%r14, %r11, 16;
+	setp.ge.u32 	%p20, %r14, %r17;
+	or.pred  	%p21, %p20, %p19;
+	@%p21 bra 	$L__BB0_14;
+	ld.shared.u8 	%rs11, [%r12+16];
+	mul.wide.u32 	%rd27, %r14, %r16;
+	add.s64 	%rd28, %rd27, %rd4;
+	add.s64 	%rd29, %rd2, %rd28;
+	st.global.u8 	[%rd29], %rs11;
+$L__BB0_14:
+	setp.ge.u32 	%p22, %r29, %r16;
+	add.s32 	%r15, %r11, 24;
+	setp.ge.u32 	%p23, %r15, %r17;
+	or.pred  	%p24, %p23, %p22;
+	@%p24 bra 	$L__BB0_16;
+	ld.shared.u8 	%rs12, [%r12+24];
+	mul.wide.u32 	%rd31, %r15, %r16;
+	add.s64 	%rd32, %rd31, %rd4;
+	add.s64 	%rd33, %rd2, %rd32;
+	st.global.u8 	[%rd33], %rs12;
+$L__BB0_16:
+	ret;
+}
+""",
+}
+
+
+# ---------------------------------------------------------------------------
+# Attestation Data Structures & Helpers
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class TheoremProofResult:
+    theorem: str
+    kernel_source: str
+    ptx_entry: str
+    ptx_instructions_lifted: int
+    premises_satisfiable: bool
+    anti_vacuity_witness: str
+    theorem_proved: bool
+    mutation_caught: bool
+    mutation_description: str
+    mutation_counterexample: str
+    solver_ms: float
+    subchecks: tuple[str, ...]
+    status: str
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(65536), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _detect_nvcc_version() -> str | None:
+    if not NVCC.is_file():
+        return None
+    try:
+        proc = subprocess.run(
+            [str(NVCC), "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or proc.stderr).splitlines() if ln.strip()]
+        for ln in lines:
+            if "release" in ln:
+                return ln
+        return lines[0] if lines else None
+    except OSError:
+        return None
+
+
+def _verify_source_coupling() -> dict[str, str]:
+    digests: dict[str, str] = {}
+    for rel_path, anchors in SOURCE_COUPLING_ANCHORS.items():
+        full = ROOT / rel_path
+        if not full.is_file():
+            raise FileNotFoundError(f"Bound production source missing: {rel_path}")
+        text = full.read_text(encoding="utf-8")
+        for anchor in anchors:
+            if anchor not in text:
+                raise AssertionError(
+                    f"Source-coupling anchor missing in {rel_path}: {anchor!r}"
+                )
+        digests[rel_path] = _sha256_file(full)
+    return digests
+
+
+def _compile_ptx(
+    cu_path: Path,
+    out_ptx: Path,
+    flags: tuple[str, ...],
+    include_dirs: tuple[Path, ...] = (),
+) -> str:
+    cmd = [str(NVCC), *flags]
+    for inc in include_dirs:
+        cmd.extend(["-I", str(inc)])
+    cmd.extend([str(cu_path), "-o", str(out_ptx)])
+    proc = subprocess.run(
+        cmd,
+        capture_output=True,
+        text=True,
+        timeout=120,
+        check=False,
+    )
+    if proc.returncode != 0 or not out_ptx.is_file():
+        raise RuntimeError(
+            f"nvcc PTX compilation failed for {cu_path.name} (rc={proc.returncode}):\n"
+            f"{proc.stdout}\n{proc.stderr}"
+        )
+    return out_ptx.read_text(encoding="utf-8")
+
+
+def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
+    """Compile all 5 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
+    topk_driver.write_text(
+        '#include "sampler_topk_candidates.cu"\n'
+        'extern "C" __global__ void ptx_verify_topk_cand_key_f32(\n'
+        "    float v, unsigned int id, float temperature, unsigned long long* out\n"
+        ") {\n"
+        "    *out = topk_cand_key_f32(v, id, temperature);\n"
+        "}\n",
+        encoding="utf-8",
+    )
+    common_dir = ROOT / "kernels" / "gb10" / "common"
+    jobs: dict[str, tuple[Path, Path, tuple[str, ...], tuple[Path, ...]]] = {
+        "fq15": (
+            ROOT / "kernels" / "gb10" / "deepseek-v4.1" / "cb3" / "fq15_ternary_moe.cu",
+            tmp_dir / "fq15_ternary_moe.ptx",
+            FAST_MATH_FLAGS,
+            (),
+        ),
+        "dense_gemv_fp8w": (
+            common_dir / "dense_gemv_fp8w.cu",
+            tmp_dir / "dense_gemv_fp8w.ptx",
+            FAST_MATH_FLAGS,
+            (),
+        ),
+        "paged_decode_attn_fp8": (
+            common_dir / "paged_decode_attn_fp8.cu",
+            tmp_dir / "paged_decode_attn_fp8.ptx",
+            FAST_MATH_FLAGS,
+            (),
+        ),
+        "topk_fast": (
+            topk_driver,
+            tmp_dir / "topk_fast.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "topk_ieee": (
+            topk_driver,
+            tmp_dir / "topk_ieee.ptx",
+            IEEE_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "transpose_u8": (
+            common_dir / "transpose_u8.cu",
+            tmp_dir / "transpose_u8.ptx",
+            FAST_MATH_FLAGS,
+            (),
+        ),
+    }
+
+    compiled: dict[str, str] = {}
+    with ThreadPoolExecutor(max_workers=len(jobs)) as pool:
+        futs = {
+            key: pool.submit(_compile_ptx, src, out, flags, incs)
+            for key, (src, out, flags, incs) in jobs.items()
+        }
+        for key, fut in futs.items():
+            compiled[key] = fut.result()
+    return compiled
+
+
+def _check_anti_vacuity(
+    theorem: str,
+    premises: list[z3.BoolRef],
+    witness_fn: Callable[[z3.ModelRef], str],
+) -> str:
+    s = z3.Solver()
+    s.add(*premises)
+    res = s.check()
+    if res != z3.sat:
+        raise AssertionError(
+            f"ANTI-VACUITY FAILURE in {theorem}: premises alone returned {res}"
+        )
+    return witness_fn(s.model())
+
+
+def _prove_unsat(
+    theorem: str,
+    premises: list[z3.BoolRef],
+    negated_goal: z3.BoolRef,
+) -> None:
+    s = z3.Solver()
+    s.add(*premises)
+    s.add(negated_goal)
+    res = s.check()
+    if res != z3.unsat:
+        detail = str(s.model()) if res == z3.sat else str(res)
+        raise AssertionError(
+            f"THEOREM PROOF FAILURE in {theorem}: expected unsat, got {res}: {detail}"
+        )
+
+
+def _check_mutation_sat(
+    theorem: str,
+    premises: list[z3.BoolRef],
+    negated_goal: z3.BoolRef,
+    ce_fn: Callable[[z3.ModelRef], str],
+) -> str:
+    s = z3.Solver()
+    s.add(*premises)
+    s.add(negated_goal)
+    res = s.check()
+    if res != z3.sat:
+        raise AssertionError(
+            f"MUTATION-SENSITIVITY FAILURE in {theorem}: mutated PTX returned {res} (expected sat)"
+        )
+    return ce_fn(s.model())
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-1: `fq15_ternary_moe.cu` Branchless `/3` 5-Trit Decode
+# ---------------------------------------------------------------------------
+
+
+def _extract_fq15_5trit_slice(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, str, tuple[str, ...]]:
+    """Structurally extract the 5-trit branchless `/3` decode block from `fq15_base3_gemv_sm121`."""
+    instrs = fn.instrs
+    mul171_indices = [
+        i
+        for i, ins in enumerate(instrs)
+        if ins.label is None and ins.opcode == "mul.wide.u16" and "171" in ins.operands
+    ]
+    if not mul171_indices:
+        raise RuntimeError("Could not locate `mul.wide.u16 ..., 171` in fq15_base3_gemv_sm121")
+
+    for anchor in mul171_indices:
+        # Look forward in the same basic block for the 5 `cvt.rn.f32.s32` trit consumers.
+        trit_regs: list[str] = []
+        last_add_idx = anchor
+        for j in range(anchor + 1, min(len(instrs), anchor + 45)):
+            ins = instrs[j]
+            if ins.label is not None or ins.base_op == "bra":
+                break
+            if ins.opcode == "add.s32" and "-1" in ins.operands:
+                last_add_idx = j
+            if ins.opcode == "cvt.rn.f32.s32":
+                trit_regs.append(ins.operands[1])
+                if len(trit_regs) == 5:
+                    break
+        if len(trit_regs) != 5:
+            continue
+        # Trace back 1-3 instructions to find the `cvt.u16.u8 %rs_u16, %rs_raw` feeding `mul.wide.u16`.
+        src_u16 = instrs[anchor].operands[1]
+        start_idx = anchor
+        in_byte_reg = src_u16
+        for k in range(anchor - 1, max(-1, anchor - 6), -1):
+            ins = instrs[k]
+            if ins.label is not None:
+                break
+            if ins.opcode == "cvt.u16.u8" and ins.operands[0] == src_u16:
+                start_idx = k
+                in_byte_reg = ins.operands[1]
+                break
+        sliced = lifter.slice_ptx_function(
+            fn, start_idx, last_add_idx + 1, name="fq15_base3_5trit_decode"
+        )
+        return sliced, in_byte_reg, tuple(trit_regs)
+
+    raise RuntimeError("Could not locate full 5-trit decode block in fq15_base3_gemv_sm121")
+
+
+def verify_ptx_eq_1_fq15_5trit(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    entry_txt = lifter.extract_ptx_function_text(ptx_text, "fq15_base3_gemv_sm121")
+    fn = lifter.parse_ptx_function(entry_txt)
+    slice_fn, in_byte_reg, trit_regs = _extract_fq15_5trit_slice(fn)
+
+    def _run_slice(target_fn: lifter.PtxFunction, c8: z3.BitVecRef) -> tuple[list[z3.BitVecRef], int]:
+        ex = lifter.PtxSymbolicExecutor(
+            target_fn,
+            init_regs={in_byte_reg: z3.ZeroExt(8, c8)},
+        )
+        res = ex.execute()
+        trits = [res.exit_state.regs[r] for r in trit_regs]
+        return trits, res.instructions_lifted
+
+    c = z3.BitVec("c", 8)
+    trits, n_lifted = _run_slice(slice_fn, c)
+    t0_r, t1_r, t2_r, t3_r, t4_r = trits
+
+    # Second symbolic copy for explicit injectivity over 0..=242
+    c1 = z3.BitVec("c1", 8)
+    c2 = z3.BitVec("c2", 8)
+    trits1, _ = _run_slice(slice_fn, c1)
+    trits2, _ = _run_slice(slice_fn, c2)
+
+    one32 = z3.BitVecVal(1, 32)
+    neg1_32 = z3.BitVecVal(-1, 32)
+    two32 = z3.BitVecVal(2, 32)
+
+    recon = (
+        (t0_r + one32)
+        + z3.BitVecVal(3, 32) * (t1_r + one32)
+        + z3.BitVecVal(9, 32) * (t2_r + one32)
+        + z3.BitVecVal(27, 32) * (t3_r + one32)
+        + z3.BitVecVal(81, 32) * (t4_r + one32)
+    )
+    in_0_242 = z3.ULE(c, z3.BitVecVal(242, 8))
+    in_243_255 = z3.UGE(c, z3.BitVecVal(243, 8))
+
+    digits_0_3_valid = z3.And(*[z3.And(ti >= neg1_32, ti <= one32) for ti in (t0_r, t1_r, t2_r, t3_r)])
+    t4_biject_valid = z3.And(t4_r >= neg1_32, t4_r <= one32)
+    t4_pad_valid = t4_r == two32
+
+    prop_bijection_and_range = z3.And(
+        digits_0_3_valid,
+        z3.Implies(in_0_242, t4_biject_valid),
+        z3.Implies(in_243_255, t4_pad_valid),
+        recon == z3.ZeroExt(24, c),
+    )
+    prop_injective = z3.Implies(
+        z3.And(z3.ULE(c1, z3.BitVecVal(242, 8)), z3.ULE(c2, z3.BitVecVal(242, 8)), c1 != c2),
+        z3.Or(*[a != b for a, b in zip(trits1, trits2)]),
+    )
+
+    premises = [z3.ULE(c1, z3.BitVecVal(242, 8)), z3.ULE(c2, z3.BitVecVal(242, 8)), c1 != c2]
+    witness = _check_anti_vacuity(
+        "PTX-EQ-1",
+        premises,
+        lambda m: f"c={m.eval(c, model_completion=True).as_long()}, c1={m[c1].as_long()}, c2={m[c2].as_long()}",
+    )
+    _prove_unsat("PTX-EQ-1", [], z3.Not(z3.And(prop_bijection_and_range, prop_injective)))
+
+    # Stage-3 PTX-Level Mutation: corrupt reciprocal-3 magic multiplier `171` -> `170`
+    mut_fn, mut_desc = lifter.mutate_replace_imm(slice_fn, "mul.wide.u16", "171", "170", occurrence=0)
+    m_trits, _ = _run_slice(mut_fn, c)
+    mt0, mt1, mt2, mt3, mt4 = m_trits
+    m_recon = (
+        (mt0 + one32)
+        + z3.BitVecVal(3, 32) * (mt1 + one32)
+        + z3.BitVecVal(9, 32) * (mt2 + one32)
+        + z3.BitVecVal(27, 32) * (mt3 + one32)
+        + z3.BitVecVal(81, 32) * (mt4 + one32)
+    )
+    m_prop = z3.And(
+        *[z3.And(ti >= neg1_32, ti <= one32) for ti in (mt0, mt1, mt2, mt3)],
+        z3.Implies(in_0_242, z3.And(mt4 >= neg1_32, mt4 <= one32)),
+        m_recon == z3.ZeroExt(24, c),
+    )
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-1",
+        [in_0_242],
+        z3.Not(m_prop),
+        lambda m: (
+            f"byte c={m[c].as_long()} -> mutated trits="
+            f"{[m.eval(ti).as_signed_long() for ti in m_trits]}, "
+            f"recon={m.eval(m_recon).as_signed_long()}"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-1",
+        kernel_source="kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu",
+        ptx_entry="fq15_base3_gemv_sm121",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "exact_base3_bijection_0_to_242_in_minus1_0_plus1_pow5",
+            "explicit_injectivity_0_to_242",
+            "bounded_nonwrapping_padding_bytes_243_to_255",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-2: `dense_gemv_fp8w.cu` `quantize_bf16_to_fp8` FTZ Scale Guard
+# ---------------------------------------------------------------------------
+
+
+def _extract_quantize_fp8_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, str, str, str, str, str, str, str]:
+    """Structurally extract both the scale/inv_scale diamond and Step-2 quantize block."""
+    instrs = fn.instrs
+    div_idx = None
+    for i, ins in enumerate(instrs):
+        if ins.label is None and ins.opcode.startswith("div.approx.ftz.f32"):
+            div_idx = i
+            break
+    if div_idx is None:
+        raise RuntimeError("Could not locate `div.approx.ftz.f32` in quantize_bf16_to_fp8")
+
+    # Find the `setp.leu.ftz.f32 <p>, <max_reg>, 0f00000000` immediately preceding div_idx
+    start_idx = None
+    max_reg = ""
+    for k in range(div_idx - 1, max(-1, div_idx - 10), -1):
+        ins = instrs[k]
+        if ins.label is None and ins.opcode == "setp.leu.ftz.f32" and ins.operands[2] == "0f00000000":
+            start_idx = k
+            max_reg = ins.operands[1]
+            break
+    if start_idx is None:
+        raise RuntimeError("Could not locate `setp.leu.ftz.f32 ..., 0f00000000` before scale div")
+
+    # Trace forward to `st.shared.f32 [<smem>], <inv_scale_reg>` and discover scale/inv_scale/guard_pred
+    end_idx = None
+    scale_reg = ""
+    inv_scale_reg = ""
+    guard_pred = ""
+    for j in range(div_idx + 1, min(len(instrs), div_idx + 25)):
+        ins = instrs[j]
+        if ins.label is not None:
+            continue
+        if ins.opcode == "setp.gt.ftz.f32" and ins.operands[2] == "0f00000000":
+            guard_pred = ins.operands[0]
+        if ins.opcode == "st.global.f32":
+            scale_reg = ins.operands[1]
+        if ins.opcode == "st.shared.f32":
+            inv_scale_reg = ins.operands[1]
+            end_idx = j + 1
+            break
+    if end_idx is None or not scale_reg or not inv_scale_reg or not guard_pred:
+        raise RuntimeError("Could not locate scale/inv_scale guard epilogue in quantize_bf16_to_fp8")
+
+    scale_slice = lifter.slice_ptx_function(
+        fn, start_idx, end_idx, name="quantize_bf16_to_fp8_scale_guard"
+    )
+
+    # Structurally extract Step-2 quantize body: `cvt.f32.bf16` -> `cvt.rn.satfinite.e4m3x2.f32`
+    q_start = None
+    q_end = None
+    bf16_in_reg = ""
+    inv_in_reg = ""
+    mul_out_reg = ""
+    fp8_out_reg = ""
+    for j in range(end_idx, len(instrs)):
+        ins = instrs[j]
+        if ins.label is not None:
+            continue
+        if ins.opcode == "cvt.f32.bf16":
+            q_start = j
+            bf16_in_reg = ins.operands[1]
+            val_f32_reg = ins.operands[0]
+            # Next mul.ftz.f32 combines inv_scale and val_f32_reg
+            for m_i in range(j + 1, min(len(instrs), j + 10)):
+                mins = instrs[m_i]
+                if mins.opcode == "mul.ftz.f32":
+                    mul_out_reg = mins.operands[0]
+                    op1, op2 = mins.operands[1], mins.operands[2]
+                    inv_in_reg = op2 if op1 == val_f32_reg else op1
+                if "e4m3x2" in mins.opcode:
+                    fp8_out_reg = mins.operands[0]
+                    q_end = m_i + 1
+                    break
+            if q_end is not None:
+                break
+    if q_start is None or q_end is None or not inv_in_reg or not mul_out_reg or not fp8_out_reg:
+        raise RuntimeError("Could not locate Step-2 BF16->FP8 quantize sequence in quantize_bf16_to_fp8")
+
+    quant_slice = lifter.slice_ptx_function(
+        fn, q_start, q_end, name="quantize_bf16_to_fp8_step2"
+    )
+    return (
+        scale_slice,
+        quant_slice,
+        max_reg,
+        scale_reg,
+        inv_scale_reg,
+        guard_pred,
+        bf16_in_reg,
+        inv_in_reg,
+        mul_out_reg,
+        fp8_out_reg,
+    )
+
+
+def verify_ptx_eq_2_quantize_ftz(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    entry_txt = lifter.extract_ptx_function_text(ptx_text, "quantize_bf16_to_fp8")
+    fn = lifter.parse_ptx_function(entry_txt)
+    (
+        scale_slice,
+        quant_slice,
+        max_reg,
+        scale_reg,
+        inv_scale_reg,
+        guard_pred,
+        bf16_in_reg,
+        inv_in_reg,
+        mul_out_reg,
+        fp8_out_reg,
+    ) = _extract_quantize_fp8_slices(fn)
+
+    bf16_raw = z3.BitVec("max_bf16", 16)
+    # Apply the kernel's Step-1 reduction entry `absval = fabsf(bf16); max_val = (absval > 0.0f) ? absval : 0.0f;`
+    # across ALL 65,536 BF16 bit patterns (normal, subnormal, ±0.0, NaN, ±Inf).
+    raw_f32 = z3.Concat(bf16_raw, z3.BitVecVal(0, 16))
+    abs_f32 = lifter.bv32_ftz(raw_f32) & z3.BitVecVal(0x7FFFFFFF, 32)
+    zero_fp = lifter.fp32_from_bv(z3.BitVecVal(0x00000000, 32))
+    max_val_bv = z3.If(
+        z3.fpGT(lifter.fp32_from_bv(abs_f32), zero_fp),
+        abs_f32,
+        z3.BitVecVal(0x00000000, 32),
+    )
+
+    def _lift_pipeline(
+        s_fn: lifter.PtxFunction,
+    ) -> tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, list[z3.BoolRef], int]:
+        ex1 = lifter.PtxSymbolicExecutor(
+            s_fn,
+            approx_max_ulp=2,
+            init_regs={max_reg: max_val_bv},
+        )
+        res1 = ex1.execute()
+        scale_bv = res1.exit_state.regs[scale_reg]
+        inv_bv = res1.exit_state.regs[inv_scale_reg]
+
+        # Lift Step-2 quantize on weight `0.0` (`bf16 = 0x0000`) using the lifted `inv_scale`.
+        ex2 = lifter.PtxSymbolicExecutor(
+            quant_slice,
+            approx_max_ulp=2,
+            init_regs={
+                inv_in_reg: inv_bv,
+                bf16_in_reg: z3.BitVecVal(0x0000, 16),
+            },
+        )
+        res2 = ex2.execute()
+        mul_prod_bv = res2.exit_state.regs[mul_out_reg]
+        fp8_byte = z3.Extract(7, 0, res2.exit_state.regs[fp8_out_reg])
+        return (
+            scale_bv,
+            inv_bv,
+            mul_prod_bv,
+            fp8_byte,
+            res1.side_constraints + res2.side_constraints,
+            res1.instructions_lifted + res2.instructions_lifted,
+        )
+
+    scale_bv, inv_bv, mul_prod_bv, fp8_zero_byte, side_c, n_lifted = _lift_pipeline(scale_slice)
+    scale_fp = lifter.fp32_from_bv(scale_bv)
+    inv_fp = lifter.fp32_from_bv(inv_bv)
+    mul_fp = lifter.fp32_from_bv(mul_prod_bv)
+
+    is_bf16_inf = z3.And(
+        z3.Extract(14, 7, bf16_raw) == z3.BitVecVal(0xFF, 8),
+        z3.Extract(6, 0, bf16_raw) == z3.BitVecVal(0, 7),
+    )
+    non_inf = z3.Not(is_bf16_inf)
+
+    # Anti-vacuity witness inside the FTZ-underflow danger zone (`0x0080..0x04DF`).
+    witness = _check_anti_vacuity(
+        "PTX-EQ-2",
+        [*side_c, non_inf, z3.UGE(bf16_raw, z3.BitVecVal(0x0080, 16)), z3.ULE(bf16_raw, z3.BitVecVal(0x04DF, 16))],
+        lambda m: f"bf16=0x{m[bf16_raw].as_long():04X}, scale=0x{m.eval(scale_bv).as_long():08X}, inv=0x{m.eval(inv_bv).as_long():08X}",
+    )
+
+    # Property 2a (ALL 65,536 BF16 bit patterns, including ±Inf & NaN):
+    #   inv_scale is ALWAYS finite & >= 0.0, 0.0 * inv_scale is NEVER NaN, and 0.0 weight ALWAYS quantizes to 0x00.
+    # Property 2b (ALL 65,534 non-Inf BF16 bit patterns):
+    #   scale is ALSO strictly positive & finite (0.0 < scale < +Inf, !NaN).
+    goal_ok = z3.And(
+        z3.Not(z3.fpIsInf(inv_fp)),
+        z3.Not(z3.fpIsNaN(inv_fp)),
+        z3.fpGEQ(inv_fp, zero_fp),
+        z3.Not(z3.fpIsNaN(mul_fp)),
+        mul_prod_bv == z3.BitVecVal(0x00000000, 32),
+        fp8_zero_byte == z3.BitVecVal(0x00, 8),
+        z3.Implies(
+            non_inf,
+            z3.And(
+                z3.Not(z3.fpIsInf(scale_fp)),
+                z3.Not(z3.fpIsNaN(scale_fp)),
+                z3.fpGT(scale_fp, zero_fp),
+            ),
+        ),
+    )
+    _prove_unsat("PTX-EQ-2", side_c, z3.Not(goal_ok))
+
+    # Stage-3 PTX-Level Mutation: drop the post-division FTZ `selp.f32` guard (reverts Swarm 1 P1-4 fix!)
+    mut_slice, mut_desc = lifter.mutate_drop_selp_guard(scale_slice, pred_reg=guard_pred)
+    m_scale, m_inv, m_mul, m_fp8_byte, m_side, _ = _lift_pipeline(mut_slice)
+    m_inv_fp = lifter.fp32_from_bv(m_inv)
+    m_mul_fp = lifter.fp32_from_bv(m_mul)
+    m_bad = z3.Or(
+        z3.fpIsInf(m_inv_fp),
+        z3.fpIsNaN(m_inv_fp),
+        z3.fpIsNaN(m_mul_fp),
+        m_fp8_byte != z3.BitVecVal(0x00, 8),
+    )
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-2",
+        [*m_side, non_inf],
+        m_bad,
+        lambda m: (
+            f"bf16=0x{m[bf16_raw].as_long():04X} -> "
+            f"scale=0x{m.eval(m_scale).as_long():08X} (FTZ-flushed 0.0), "
+            f"inv_scale=0x{m.eval(m_inv).as_long():08X} (+Inf), "
+            f"0.0*inv=0x{m.eval(m_mul).as_long():08X} (NaN -> max(NaN,-448) corrupts fp8 byte to 0x{m.eval(m_fp8_byte).as_long():02X}!)"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-2",
+        kernel_source="kernels/gb10/common/dense_gemv_fp8w.cu",
+        ptx_entry="quantize_bf16_to_fp8",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "inv_scale_always_finite_nonneg_all_65536_bf16_sound_2ulp",
+            "scale_always_finite_strictly_pos_all_65534_noninf_bf16",
+            "zero_weight_always_maps_to_fp8_0x00_never_nan",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-3: `paged_decode_attn_fp8.cu` `sliding_window` Clamp
+# ---------------------------------------------------------------------------
+
+
+def _extract_sliding_window_slice(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, str, str, str, str, str, str, str]:
+    """Structurally locate the sliding_window clamp & warp chunk slice in `paged_decode_attn_fp8`."""
+    instrs = fn.instrs
+    if not fn.params:
+        raise RuntimeError("paged_decode_attn_fp8 has no parsed .param declarations")
+    sw_param = fn.params[-1].name
+
+    # Find register loaded from trailing `sliding_window` parameter
+    sw_reg = None
+    for ins in instrs:
+        if ins.label is None and ins.opcode == "ld.param.u32" and sw_param in ins.operands[1]:
+            sw_reg = ins.operands[0]
+            break
+    if sw_reg is None:
+        raise RuntimeError(f"Could not find `ld.param.u32` for {sw_param}")
+
+    # Find `setp.ne.s32 <p_ne>, <sw_reg>, 0` followed by `setp.gt.u32 <p_gt>, <seq_reg>, <sw_reg>`
+    start_idx = None
+    seq_reg = ""
+    for i, ins in enumerate(instrs[:-5]):
+        if (
+            ins.label is None
+            and ins.opcode == "setp.ne.s32"
+            and ins.operands[1] == sw_reg
+            and ins.operands[2] == "0"
+        ):
+            nxt = instrs[i + 1]
+            if nxt.opcode == "setp.gt.u32" and nxt.operands[2] == sw_reg:
+                start_idx = i
+                seq_reg = nxt.operands[1]
+                break
+    if start_idx is None:
+        raise RuntimeError(f"Could not locate sliding_window clamp sequence for {sw_reg}")
+
+    # Sequence: setp.ne, setp.gt, sub, selp, selp (window_start), sub (attended),
+    #           add(+7), shr(3), mad.lo(warp_id), add, min.u32 (end), min.u32 (start)
+    win_start_reg = instrs[start_idx + 4].operands[0]
+    attended_reg = instrs[start_idx + 5].operands[0]
+    mad_ins = instrs[start_idx + 8]
+    if not mad_ins.opcode.startswith("mad.lo."):
+        raise RuntimeError(f"Unexpected instruction at warp-chunk mad.lo: {mad_ins.raw}")
+    warp_reg = mad_ins.operands[2]
+    end_clamp_reg = instrs[start_idx + 10].operands[0]
+    start_clamp_reg = instrs[start_idx + 11].operands[0]
+
+    sliced = lifter.slice_ptx_function(
+        fn, start_idx, start_idx + 12, name="paged_decode_attn_fp8_sliding_window"
+    )
+    return (
+        sliced,
+        sw_reg,
+        seq_reg,
+        warp_reg,
+        win_start_reg,
+        attended_reg,
+        start_clamp_reg,
+        end_clamp_reg,
+    )
+
+
+def verify_ptx_eq_3_sliding_window(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    entry_txt = lifter.extract_ptx_function_text(ptx_text, "paged_decode_attn_fp8")
+    fn = lifter.parse_ptx_function(entry_txt)
+    (
+        slice_fn,
+        sw_reg,
+        seq_reg,
+        warp_reg,
+        win_start_reg,
+        attended_reg,
+        start_clamp_reg,
+        end_clamp_reg,
+    ) = _extract_sliding_window_slice(fn)
+
+    seq_len = z3.BitVec("seq_len", 32)
+    sliding_window = z3.BitVec("sliding_window", 32)
+    warp_id = z3.BitVec("warp_id", 32)
+
+    def _lift(target_fn: lifter.PtxFunction) -> tuple[dict[str, z3.ExprRef], int]:
+        ex = lifter.PtxSymbolicExecutor(
+            target_fn,
+            init_regs={
+                seq_reg: seq_len,
+                sw_reg: sliding_window,
+                warp_reg: warp_id,
+            },
+        )
+        res = ex.execute()
+        return res.exit_state.regs, res.instructions_lifted
+
+    regs, n_lifted = _lift(slice_fn)
+    win_start = regs[win_start_reg]
+    attended = regs[attended_reg]
+    my_start = regs[start_clamp_reg]
+    my_end = regs[end_clamp_reg]
+
+    zero32 = z3.BitVecVal(0, 32)
+    spec_win_start = z3.If(
+        z3.And(sliding_window != zero32, z3.UGT(seq_len, sliding_window)),
+        seq_len - sliding_window,
+        zero32,
+    )
+
+    # Premises for anti-vacuity: exercise the active sliding-window branch too
+    witness = _check_anti_vacuity(
+        "PTX-EQ-3",
+        [z3.UGT(sliding_window, zero32), z3.UGT(seq_len, sliding_window), z3.ULT(warp_id, z3.BitVecVal(8, 32))],
+        lambda m: f"seq_len={m[seq_len].as_long()}, sliding_window={m[sliding_window].as_long()}, warp_id={m[warp_id].as_long()}",
+    )
+
+    # Proof across ALL 2^64 `(seq_len: u32, sliding_window: u32)` pairs (unconstrained!)
+    prop_all_u64 = z3.And(
+        win_start == spec_win_start,
+        z3.ULE(win_start, seq_len),
+        attended == seq_len - win_start,
+        z3.Implies(sliding_window != zero32, z3.ULE(attended, sliding_window)),
+        z3.Implies(sliding_window == zero32, win_start == zero32),
+    )
+    _prove_unsat("PTX-EQ-3", [], z3.Not(prop_all_u64))
+
+    # Proof of warp chunk partition clamp safety (for seq_len <= 10_000_000, warp_id < 8)
+    prop_warp_bounds = z3.Implies(
+        z3.And(z3.ULE(seq_len, z3.BitVecVal(10_000_000, 32)), z3.ULT(warp_id, z3.BitVecVal(8, 32))),
+        z3.And(z3.ULE(my_start, my_end), z3.ULE(my_end, seq_len)),
+    )
+    _prove_unsat("PTX-EQ-3", [], z3.Not(prop_warp_bounds))
+
+    # Stage-3 PTX-Level Mutation: swap operands of the first `selp.b32` (introduces underflow wrap!)
+    mut_fn, mut_desc = lifter.mutate_swap_selp_operands(slice_fn, occurrence=0)
+    m_regs, _ = _lift(mut_fn)
+    m_win = m_regs[win_start_reg]
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-3",
+        [],
+        z3.Or(m_win != spec_win_start, z3.UGT(m_win, seq_len)),
+        lambda m: (
+            f"seq_len={m[seq_len].as_long()}, sliding_window={m[sliding_window].as_long()} -> "
+            f"mutated window_start=0x{m.eval(m_win).as_long():08X} (expected {m.eval(spec_win_start).as_long()})"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-3",
+        kernel_source="kernels/gb10/common/paged_decode_attn_fp8.cu",
+        ptx_entry="paged_decode_attn_fp8",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "exact_equiv_all_2_pow_64_u32_pairs",
+            "zero_underflow_window_start_le_seq_len",
+            "attended_le_sliding_window_and_warp_chunk_clamped",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-4: `sampler_topk_candidates.cu` `topk_cand_key_f32`
+# ---------------------------------------------------------------------------
+
+
+def _rust_selection_key_spec(
+    v_bv: z3.BitVecRef,
+    id_bv: z3.BitVecRef,
+    *,
+    ftz: bool,
+) -> z3.BitVecRef:
+    """Exact SMT model of Rust `device_topk::selection_key(id, v, 1.0)` (IEEE or FTZ)."""
+    is_fin = lifter.bv32_is_finite(v_bv)
+    v_eff = lifter.bv32_ftz(v_bv) if ftz else v_bv
+    # `v + 0.0` folds -0.0 (0x80000000) to +0.0 (0x00000000), leaves all other finite values bit-identical.
+    v_folded = z3.If(v_eff == z3.BitVecVal(0x80000000, 32), z3.BitVecVal(0, 32), v_eff)
+    neg_sign = (v_folded & z3.BitVecVal(0x80000000, 32)) != z3.BitVecVal(0, 32)
+    ord32 = z3.If(neg_sign, ~v_folded, v_folded | z3.BitVecVal(0x80000000, 32))
+    key64 = z3.Concat(ord32, ~id_bv)
+    return z3.If(is_fin, key64, z3.BitVecVal(0, 64))
+
+
+def verify_ptx_eq_4_selection_key(
+    ptx_fast_text: str,
+    ptx_ieee_text: str,
+) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    fast_entry_txt = lifter.extract_ptx_function_text(ptx_fast_text, "ptx_verify_topk_cand_key_f32")
+    fast_fn = lifter.parse_ptx_function(fast_entry_txt)
+    ieee_entry_txt = lifter.extract_ptx_function_text(ptx_ieee_text, "ptx_verify_topk_cand_key_f32")
+    ieee_fn = lifter.parse_ptx_function(ieee_entry_txt)
+
+    def _lift_key(
+        fn: lifter.PtxFunction,
+        v_bv: z3.BitVecRef,
+        id_bv: z3.BitVecRef,
+        temp_bv: z3.BitVecRef,
+    ) -> tuple[z3.BitVecRef, int]:
+        out_ptr = z3.BitVecVal(0x10000, 64)
+        p_names = [p.name for p in fn.params]
+        if len(p_names) != 4:
+            raise RuntimeError(f"Expected 4 params for ptx_verify_topk_cand_key_f32, got {len(p_names)}")
+        ex = lifter.PtxSymbolicExecutor(
+            fn,
+            params={
+                p_names[0]: v_bv,
+                p_names[1]: id_bv,
+                p_names[2]: temp_bv,
+                p_names[3]: out_ptr,
+            },
+        )
+        res = ex.execute()
+        stores = [acc for acc in res.global_accesses if acc.kind == "store"]
+        if len(stores) != 1 or stores[0].value is None:
+            raise RuntimeError(f"Expected 1 global store in ptx_verify_topk_cand_key_f32, got {len(stores)}")
+        if str(z3.simplify(stores[0].addr == out_ptr)) != "True":
+            raise AssertionError(f"Unexpected store target in ptx_verify_topk_cand_key_f32: {stores[0].addr}")
+        return stores[0].value, res.instructions_lifted
+
+    v = z3.BitVec("v", 32)
+    tok_id = z3.BitVec("id", 32)
+    one_f32 = z3.BitVecVal(0x3F800000, 32)
+
+    # Lift full `--use_fast_math` PTX (`sm_121a` production flags)
+    fast_key, n_fast = _lift_key(fast_fn, v, tok_id, one_f32)
+    # Lift full IEEE non-FTZ PTX
+    ieee_key, n_ieee = _lift_key(ieee_fn, v, tok_id, one_f32)
+
+    spec_ftz = _rust_selection_key_spec(v, tok_id, ftz=True)
+    spec_ieee = _rust_selection_key_spec(v, tok_id, ftz=False)
+
+    # Anti-vacuity witness across non-trivial negative, subnormal, and -0.0 values
+    witness = _check_anti_vacuity(
+        "PTX-EQ-4",
+        [v == z3.BitVecVal(0x80000000, 32), tok_id == z3.BitVecVal(42, 32)],
+        lambda m: (
+            f"v=-0.0 (0x80000000), id=42 -> fast_key=0x{m.eval(fast_key).as_long():016X}, "
+            f"ieee_key=0x{m.eval(ieee_key).as_long():016X}"
+        ),
+    )
+
+    # 4a: `--use_fast_math` PTX bit-exact equivalence across ALL 2^32 f32 x 2^32 id (FTZ-aware spec)
+    #     AND bit-exact equivalence with non-FTZ Rust `selection_key` across all non-subnormal f32.
+    not_sub = z3.Not(lifter.bv32_is_subnormal(v))
+    _prove_unsat(
+        "PTX-EQ-4",
+        [],
+        z3.Or(
+            fast_key != spec_ftz,
+            z3.And(not_sub, fast_key != spec_ieee),
+            z3.And(lifter.bv32_is_finite(v), fast_key == z3.BitVecVal(0, 64)),
+            z3.And(z3.Not(lifter.bv32_is_finite(v)), fast_key != z3.BitVecVal(0, 64)),
+        ),
+    )
+
+    # 4b: Pure IEEE-754 PTX bit-exact equivalence with Rust `selection_key` across ALL 2^32 f32 INCLUDING ALL SUBNORMALS.
+    _prove_unsat("PTX-EQ-4", [], ieee_key != spec_ieee)
+
+    # 4c: Strict monotonicity & canonical tie-breaking (including -0.0 == +0.0) on lifted PTX!
+    va = z3.BitVec("va", 32)
+    vb = z3.BitVec("vb", 32)
+    ida = z3.BitVec("ida", 32)
+    idb = z3.BitVec("idb", 32)
+    key_a_fast, _ = _lift_key(fast_fn, va, ida, one_f32)
+    key_b_fast, _ = _lift_key(fast_fn, vb, idb, one_f32)
+    fa = lifter.fp32_from_bv(lifter.bv32_ftz(va))
+    fb = lifter.fp32_from_bv(lifter.bv32_ftz(vb))
+    both_fin = z3.And(lifter.bv32_is_finite(va), lifter.bv32_is_finite(vb))
+    mono_fast = z3.Implies(
+        both_fin,
+        z3.And(
+            z3.Implies(z3.fpLT(fa, fb), z3.ULT(key_a_fast, key_b_fast)),
+            z3.Implies(z3.And(z3.fpEQ(fa, fb), z3.ULT(ida, idb)), z3.UGT(key_a_fast, key_b_fast)),
+        ),
+    )
+    _prove_unsat("PTX-EQ-4", [], z3.Not(mono_fast))
+
+    # Strict monotonicity across ALL finite f32 (including subnormals) on IEEE PTX
+    key_a_ieee, _ = _lift_key(ieee_fn, va, ida, one_f32)
+    key_b_ieee, _ = _lift_key(ieee_fn, vb, idb, one_f32)
+    fa_i = lifter.fp32_from_bv(va)
+    fb_i = lifter.fp32_from_bv(vb)
+    mono_ieee = z3.Implies(
+        both_fin,
+        z3.And(
+            z3.Implies(z3.fpLT(fa_i, fb_i), z3.ULT(key_a_ieee, key_b_ieee)),
+            z3.Implies(z3.And(z3.fpEQ(fa_i, fb_i), z3.ULT(ida, idb)), z3.UGT(key_a_ieee, key_b_ieee)),
+        ),
+    )
+    _prove_unsat("PTX-EQ-4", [], z3.Not(mono_ieee))
+
+    # Stage-3 PTX-Level Mutation: drop the `+ 0.0f` canonicalization (`add.rn.ftz.f32` -> `mov.f32`)
+    mut_fn, mut_desc = lifter.mutate_replace_op_with_mov(fast_fn, "add.rn", src_index=0, occurrence=0)
+    m_key, _ = _lift_key(mut_fn, v, tok_id, one_f32)
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-4",
+        [],
+        m_key != spec_ftz,
+        lambda m: (
+            f"v=0x{m[v].as_long():08X} (-0.0f), id={m[tok_id].as_long()} -> "
+            f"mutated key=0x{m.eval(m_key).as_long():016X} vs expected 0x{m.eval(spec_ftz).as_long():016X}"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-4",
+        kernel_source="kernels/gb10/common/sampler_topk_candidates.cu",
+        ptx_entry="ptx_verify_topk_cand_key_f32 (topk_cand_key_f32)",
+        ptx_instructions_lifted=n_fast + n_ieee,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "fast_math_ftz_ptx_bit_exact_all_2_pow_32_f32_and_non_subnormal_rust_parity",
+            "ieee_ptx_bit_exact_rust_selection_key_all_2_pow_32_f32_including_subnormals",
+            "strict_monotonicity_and_lower_id_tie_breaking_including_neg0_eq_pos0",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-5: `transpose_u8.cu` 64-Bit `(row, col)` Addressing
+# ---------------------------------------------------------------------------
+
+
+def verify_ptx_eq_5_transpose_64bit_addr(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    entry_txt = lifter.extract_ptx_function_text(ptx_text, "transpose_u8")
+    fn = lifter.parse_ptx_function(entry_txt)
+
+    # Confirm actual `mul.wide.u32` emission (4 input loads + 4 output stores = 8).
+    wide_muls = [ins for ins in fn.instrs if ins.label is None and ins.opcode == "mul.wide.u32"]
+    if len(wide_muls) != 8:
+        raise AssertionError(
+            f"Expected 8 `mul.wide.u32` instructions in transpose_u8 PTX, found {len(wide_muls)}"
+        )
+
+    in_base = z3.BitVec("in_base", 64)
+    out_base = z3.BitVec("out_base", 64)
+    rows = z3.BitVec("rows", 32)
+    cols = z3.BitVec("cols", 32)
+    ctaid_x = z3.BitVec("ctaid_x", 32)
+    ctaid_y = z3.BitVec("ctaid_y", 32)
+    tid_x = z3.BitVec("tid_x", 32)
+    tid_y = z3.BitVec("tid_y", 32)
+
+    p_names = [p.name for p in fn.params]
+    if len(p_names) != 4:
+        raise RuntimeError(f"Expected 4 params in transpose_u8, got {len(p_names)}")
+
+    # Domain: rows <= 262_144, cols <= 32_768 (product reaches 8.59e9 > 2^32!),
+    # block dim (32, 8), grid dim (ceil(cols/32), ceil(rows/32)).
+    max_rows = z3.BitVecVal(262_144, 32)
+    max_cols = z3.BitVecVal(32_768, 32)
+    rows64 = z3.ZeroExt(32, rows)
+    cols64 = z3.ZeroExt(32, cols)
+    premises = [
+        z3.ULE(rows, max_rows),
+        z3.ULE(cols, max_cols),
+        z3.ULT(tid_x, z3.BitVecVal(32, 32)),
+        z3.ULT(tid_y, z3.BitVecVal(8, 32)),
+        z3.ULE(ctaid_x, z3.BitVecVal(1024, 32)),  # ceil(32768/32) = 1024
+        z3.ULE(ctaid_y, z3.BitVecVal(8192, 32)),  # ceil(262144/32) = 8192
+    ]
+
+    def _lift_transpose(
+        target_fn: lifter.PtxFunction,
+    ) -> tuple[list[lifter.GlobalMemAccess], list[lifter.GlobalMemAccess], int]:
+        ex = lifter.PtxSymbolicExecutor(
+            target_fn,
+            params={
+                p_names[0]: in_base,
+                p_names[1]: out_base,
+                p_names[2]: rows,
+                p_names[3]: cols,
+            },
+            special_regs={
+                "%ctaid.x": ctaid_x,
+                "%ctaid.y": ctaid_y,
+                "%tid.x": tid_x,
+                "%tid.y": tid_y,
+            },
+        )
+        res = ex.execute()
+        loads = [a for a in res.global_accesses if a.kind == "load"]
+        stores = [a for a in res.global_accesses if a.kind == "store"]
+        if len(loads) != 4 or len(stores) != 4:
+            raise RuntimeError(
+                f"Expected 4 global loads and 4 global stores in transpose_u8, got {len(loads)}/{len(stores)}"
+            )
+        return loads, stores, res.instructions_lifted
+
+    loads, stores, n_lifted = _lift_transpose(fn)
+
+    ix = (ctaid_x << 5) + tid_x
+    iy_base = (ctaid_y << 5) + tid_y
+    ox = (ctaid_y << 5) + tid_x
+    oy_base = (ctaid_x << 5) + tid_y
+
+    def _build_address_obligation(
+        ld_list: list[lifter.GlobalMemAccess],
+        st_list: list[lifter.GlobalMemAccess],
+    ) -> z3.BoolRef:
+        checks: list[z3.BoolRef] = []
+        for idx_j, j in enumerate((0, 8, 16, 24)):
+            r = iy_base + z3.BitVecVal(j, 32)
+            c = ix
+            expected_ld_guard = z3.And(z3.ULT(r, rows), z3.ULT(c, cols))
+            expected_ld_off = z3.ZeroExt(32, r) * cols64 + z3.ZeroExt(32, c)
+            ld_acc = ld_list[idx_j]
+            checks.append(ld_acc.path_cond == expected_ld_guard)
+            checks.append(z3.Implies(expected_ld_guard, ld_acc.addr == in_base + expected_ld_off))
+
+            sc = oy_base + z3.BitVecVal(j, 32)
+            sr = ox
+            expected_st_guard = z3.And(z3.ULT(sc, cols), z3.ULT(sr, rows))
+            expected_st_off = z3.ZeroExt(32, sc) * rows64 + z3.ZeroExt(32, sr)
+            st_acc = st_list[idx_j]
+            checks.append(st_acc.path_cond == expected_st_guard)
+            checks.append(z3.Implies(expected_st_guard, st_acc.addr == out_base + expected_st_off))
+        return z3.And(*checks)
+
+    # Anti-vacuity witness explicitly inside the > 2^32 (64-bit required) regime!
+    r0_64 = z3.ZeroExt(32, iy_base)
+    over_4g = z3.And(
+        z3.ULT(iy_base, rows),
+        z3.ULT(ix, cols),
+        z3.UGE(r0_64 * cols64, z3.BitVecVal(1 << 32, 64)),
+    )
+    witness = _check_anti_vacuity(
+        "PTX-EQ-5",
+        [*premises, over_4g],
+        lambda m: (
+            f"rows={m[rows].as_long()}, cols={m[cols].as_long()}, "
+            f"r={m.eval(iy_base).as_long()}, c={m.eval(ix).as_long()}, "
+            f"r*cols+c={m.eval(r0_64 * cols64 + z3.ZeroExt(32, ix)).as_long()} (> 2^32)"
+        ),
+    )
+
+    # 5a: Bit-exact lifted PTX guard & 64-bit address equivalence across all 4 loads + 4 stores
+    obligation = _build_address_obligation(loads, stores)
+    _prove_unsat("PTX-EQ-5", premises, z3.Not(obligation))
+
+    # 5b: Zero 64-bit BitVec wrap (top 30 bits strictly 0 -> offset < 2^34 << 2^64) & strict mathematical < rows*cols
+    r_bv, c_bv, r_lim, c_lim = z3.BitVecs("r_bv c_bv r_lim c_lim", 32)
+    off64_in = z3.ZeroExt(32, r_bv) * z3.ZeroExt(32, c_lim) + z3.ZeroExt(32, c_bv)
+    off64_out = z3.ZeroExt(32, c_bv) * z3.ZeroExt(32, r_lim) + z3.ZeroExt(32, r_bv)
+    _prove_unsat(
+        "PTX-EQ-5",
+        [z3.ULE(r_lim, max_rows), z3.ULE(c_lim, max_cols), z3.ULT(r_bv, r_lim), z3.ULT(c_bv, c_lim)],
+        z3.Or(z3.Extract(63, 34, off64_in) != 0, z3.Extract(63, 34, off64_out) != 0),
+    )
+    # Decidable Tarski real-closed field (`nlsat`) proof of exact mathematical bounds:
+    # every integer pair `(r, c)` with `0 <= r < R, 0 <= c < C` satisfies `0 <= r <= R - 1, 0 <= c <= C - 1`.
+    ri, ci, rlim_i, clim_i = z3.Reals("ri ci rlim_i clim_i")
+    _prove_unsat(
+        "PTX-EQ-5",
+        [
+            1 <= rlim_i,
+            rlim_i <= 262_144,
+            1 <= clim_i,
+            clim_i <= 32_768,
+            0 <= ri,
+            ri <= rlim_i - 1,
+            0 <= ci,
+            ci <= clim_i - 1,
+        ],
+        z3.Not(
+            z3.And(
+                0 <= ri * clim_i + ci,
+                ri * clim_i + ci < rlim_i * clim_i,
+                0 <= ci * rlim_i + ri,
+                ci * rlim_i + ri < clim_i * rlim_i,
+                rlim_i * clim_i < (1 << 34),
+            )
+        ),
+    )
+
+    # Stage-3 PTX-Level Mutation: demote `mul.wide.u32` -> 32-bit truncating `mul.lo.u32` + `cvt.u64.u32`
+    mut_fn, mut_desc = lifter.mutate_demote_mul_wide_to_lo(fn, occurrence=0)
+    m_loads, m_stores, _ = _lift_transpose(mut_fn)
+    g0 = z3.And(z3.ULT(iy_base, rows), z3.ULT(ix, cols))
+    off0 = r0_64 * cols64 + z3.ZeroExt(32, ix)
+    mut_ce = _check_mutation_sat(
+        "PTX-EQ-5",
+        [*premises, g0],
+        m_loads[0].addr != in_base + off0,
+        lambda m: (
+            f"rows={m[rows].as_long()}, cols={m[cols].as_long()}, "
+            f"r={m.eval(iy_base).as_long()}, c={m.eval(ix).as_long()} -> "
+            f"mutated offset={m.eval(m_loads[0].addr - in_base).as_long()} "
+            f"vs true 64-bit offset={m.eval(off0).as_long()} (32-bit wrap!)"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-5",
+        kernel_source="kernels/gb10/common/transpose_u8.cu",
+        ptx_entry="transpose_u8",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=mut_desc,
+        mutation_counterexample=mut_ce,
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "confirmed_8_mul_wide_u32_emissions",
+            "all_4_global_loads_exact_64bit_addr_zero_wrap_up_to_8_59GB",
+            "all_4_global_stores_exact_64bit_addr_zero_wrap_up_to_8_59GB",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Suite Runner & CLI
+# ---------------------------------------------------------------------------
+
+
+def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[str, object]:
+    t_total = time.perf_counter()
+    source_digests = _verify_source_coupling()
+
+    if offline_selftest:
+        mode = "offline-selftest"
+        nvcc_version = "offline-captured-sm_121a-ptx"
+        compile_ms = 0.0
+        ptx_fq15 = OFFLINE_PTX_FIXTURES["fq15_base3_5trit"]
+        ptx_quant = OFFLINE_PTX_FIXTURES["quantize_bf16_to_fp8"]
+        ptx_paged = OFFLINE_PTX_FIXTURES["paged_decode_attn_fp8"]
+        ptx_topk_fast = OFFLINE_PTX_FIXTURES["topk_cand_key_f32_fast"]
+        ptx_topk_ieee = OFFLINE_PTX_FIXTURES["topk_cand_key_f32_ieee"]
+        ptx_transpose = OFFLINE_PTX_FIXTURES["transpose_u8"]
+    else:
+        nvcc_version = _detect_nvcc_version()
+        if nvcc_version is None:
+            raise RuntimeError(
+                "nvcc not found on PATH or /usr/local/cuda/bin/nvcc; "
+                "pass --offline-selftest on CPU-only hosts"
+            )
+        mode = "live-nvcc"
+        t_comp = time.perf_counter()
+        with tempfile.TemporaryDirectory(prefix="flux_ptx_z3_") as tmp:
+            bundle = _compile_live_ptx_bundle(Path(tmp))
+        compile_ms = round((time.perf_counter() - t_comp) * 1000.0, 2)
+        ptx_fq15 = bundle["fq15"]
+        ptx_quant = bundle["dense_gemv_fp8w"]
+        ptx_paged = bundle["paged_decode_attn_fp8"]
+        ptx_topk_fast = bundle["topk_fast"]
+        ptx_topk_ieee = bundle["topk_ieee"]
+        ptx_transpose = bundle["transpose_u8"]
+
+    proofs = [
+        verify_ptx_eq_1_fq15_5trit(ptx_fq15),
+        verify_ptx_eq_2_quantize_ftz(ptx_quant),
+        verify_ptx_eq_3_sliding_window(ptx_paged),
+        verify_ptx_eq_4_selection_key(ptx_topk_fast, ptx_topk_ieee),
+        verify_ptx_eq_5_transpose_64bit_addr(ptx_transpose),
+    ]
+
+    total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)
+    return {
+        "suite": "sm121a-ptx-z3-functional-equivalence",
+        "mode": mode,
+        "arch": ARCH,
+        "compile_flags": list(FAST_MATH_FLAGS),
+        "nvcc_version": nvcc_version,
+        "z3_version": z3.get_version_string(),
+        "python_version": platform.python_version(),
+        "theorems_proved": sum(1 for p in proofs if p.theorem_proved),
+        "theorems_total": len(proofs),
+        "total_ptx_instructions_lifted": sum(p.ptx_instructions_lifted for p in proofs),
+        "all_non_vacuous": all(p.premises_satisfiable for p in proofs),
+        "all_proved": all(p.theorem_proved for p in proofs),
+        "all_mutations_caught": all(p.mutation_caught for p in proofs),
+        "nvcc_compile_ms": compile_ms,
+        "total_solver_ms": round(sum(p.solver_ms for p in proofs), 2),
+        "total_elapsed_ms": total_ms,
+        "proofs": [asdict(p) for p in proofs],
+        "bound_sources_sha256": source_digests,
+    }
+
+
+def _print_human_report(payload: dict[str, object]) -> None:
+    print(
+        f"[Micro-Kraken PTX->Z3] mode={payload['mode']} arch={payload['arch']} "
+        f"z3={payload['z3_version']} nvcc={payload['nvcc_version']}"
+    )
+    print(
+        f"  proved={payload['theorems_proved']}/{payload['theorems_total']} "
+        f"lifted_ptx_instrs={payload['total_ptx_instructions_lifted']} "
+        f"non_vacuous={payload['all_non_vacuous']} "
+        f"mutations_caught={payload['all_mutations_caught']} "
+        f"compile_ms={payload['nvcc_compile_ms']} solver_ms={payload['total_solver_ms']} "
+        f"total_ms={payload['total_elapsed_ms']}"
+    )
+    for p in payload["proofs"]:  # type: ignore[union-attr]
+        print(
+            f"  - {p['theorem']} [{p['ptx_entry']}] "
+            f"instrs={p['ptx_instructions_lifted']} solver={p['solver_ms']}ms -> {p['status']}"
+        )
+        print(f"      mutation: {p['mutation_description']}")
+        print(f"      counterexample: {p['mutation_counterexample']}")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        description="Verify compiled sm_121a PTX functional equivalence in Z3 (Micro-Kraken)."
+    )
+    parser.add_argument(
+        "--offline-selftest",
+        action="store_true",
+        help="Run PTX->Z3 lifter, proofs, anti-vacuity, and mutations on captured sm_121a PTX (no nvcc required).",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Emit full JSON TCB attestation to stdout.",
+    )
+    parser.add_argument(
+        "--json-out",
+        type=Path,
+        default=None,
+        help="Optional file path to write JSON attestation.",
+    )
+    args = parser.parse_args(argv)
+
+    payload = verify_all_ptx_functional_equiv(offline_selftest=args.offline_selftest)
+    if args.json_out is not None:
+        args.json_out.parent.mkdir(parents=True, exist_ok=True)
+        args.json_out.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        _print_human_report(payload)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

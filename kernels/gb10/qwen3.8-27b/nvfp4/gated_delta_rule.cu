@@ -21,6 +21,88 @@
 
 #define K_DIM 128
 
+// Volatile 128-bit shared-memory float4 load: prevents ptxas from CSE-hoisting
+// all 128 elements of cur_k/cur_q across Pass 1 and Pass 2 while preserving full
+// 128-bit LDS.128 broadcast throughput and exact bit-for-bit FP evaluation order.
+template <int OFF_BYTES>
+__device__ __forceinline__ float4 q38_gdn_ld_smem_v4_volatile(unsigned int base_smem) {
+    float4 v;
+    asm volatile(
+        "ld.volatile.shared.v4.f32 {%0, %1, %2, %3}, [%4+%5];"
+        : "=f"(v.x), "=f"(v.y), "=f"(v.z), "=f"(v.w)
+        : "r"(base_smem), "n"(OFF_BYTES)
+    );
+    return v;
+}
+
+#define Q38_GDN_PASS1_4(H_REG, K_SMEM, J, A, B, C, D) do { \
+    float4 _kv = q38_gdn_ld_smem_v4_volatile<(J) * 4>((K_SMEM)); \
+    (A) += (H_REG)[(J) + 0] * _kv.x; \
+    (B) += (H_REG)[(J) + 1] * _kv.y; \
+    (C) += (H_REG)[(J) + 2] * _kv.z; \
+    (D) += (H_REG)[(J) + 3] * _kv.w; \
+} while (0)
+
+#define Q38_GDN_PASS1_16(H_REG, K_SMEM, J, A, B, C, D) do { \
+    Q38_GDN_PASS1_4(H_REG, K_SMEM, (J) + 0, A, B, C, D); \
+    Q38_GDN_PASS1_4(H_REG, K_SMEM, (J) + 4, A, B, C, D); \
+    Q38_GDN_PASS1_4(H_REG, K_SMEM, (J) + 8, A, B, C, D); \
+    Q38_GDN_PASS1_4(H_REG, K_SMEM, (J) + 12, A, B, C, D); \
+} while (0)
+
+#define Q38_GDN_PASS1_128(H_REG, K_SMEM, A, B, C, D) do { \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 0, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 16, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 32, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 48, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 64, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 80, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 96, A, B, C, D); \
+    Q38_GDN_PASS1_16(H_REG, K_SMEM, 112, A, B, C, D); \
+} while (0)
+
+#define Q38_GDN_PASS2_4(H_REG, K_SMEM, Q_SMEM, G, VN, J, A, B, C, D) do { \
+    float4 _kv = q38_gdn_ld_smem_v4_volatile<(J) * 4>((K_SMEM)); \
+    float4 _qv = q38_gdn_ld_smem_v4_volatile<(J) * 4>((Q_SMEM)); \
+    float _h0 = (G) * (H_REG)[(J) + 0] + _kv.x * (VN); \
+    float _h1 = (G) * (H_REG)[(J) + 1] + _kv.y * (VN); \
+    float _h2 = (G) * (H_REG)[(J) + 2] + _kv.z * (VN); \
+    float _h3 = (G) * (H_REG)[(J) + 3] + _kv.w * (VN); \
+    (H_REG)[(J) + 0] = _h0; \
+    (H_REG)[(J) + 1] = _h1; \
+    (H_REG)[(J) + 2] = _h2; \
+    (H_REG)[(J) + 3] = _h3; \
+    (A) += _h0 * _qv.x; \
+    (B) += _h1 * _qv.y; \
+    (C) += _h2 * _qv.z; \
+    (D) += _h3 * _qv.w; \
+} while (0)
+
+#define Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, J, A, B, C, D) do { \
+    Q38_GDN_PASS2_4(H_REG, K_SMEM, Q_SMEM, G, VN, (J) + 0, A, B, C, D); \
+    Q38_GDN_PASS2_4(H_REG, K_SMEM, Q_SMEM, G, VN, (J) + 4, A, B, C, D); \
+    Q38_GDN_PASS2_4(H_REG, K_SMEM, Q_SMEM, G, VN, (J) + 8, A, B, C, D); \
+    Q38_GDN_PASS2_4(H_REG, K_SMEM, Q_SMEM, G, VN, (J) + 12, A, B, C, D); \
+} while (0)
+
+#define Q38_GDN_PASS2_128(H_REG, K_SMEM, Q_SMEM, G, VN, A, B, C, D) do { \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 0, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 16, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 32, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 48, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 64, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 80, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 96, A, B, C, D); \
+    Q38_GDN_PASS2_16(H_REG, K_SMEM, Q_SMEM, G, VN, 112, A, B, C, D); \
+} while (0)
+
+// Force ptxas to rematerialize H_global + j * v_dim + tid on store instead of
+// keeping all 128 64-bit global addresses live across the entire token loop.
+__device__ __forceinline__ float* q38_gdn_barrier_ptr(float* p) {
+    asm volatile("" : "+l"(p));
+    return p;
+}
+
 extern "C" __global__ void __launch_bounds__(128, 1)
 gated_delta_rule_prefill(
     float* __restrict__ h_state,
@@ -59,9 +141,13 @@ gated_delta_rule_prefill(
 
     // Load H column into registers — each thread owns one column of H[128×128]
     float H_reg[K_DIM];
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_reg[j] = H_global[j * v_dim + tid];
+    {
+        const float* H_load = H_global + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            H_reg[j] = *H_load;
+            H_load += v_dim;
+        }
     }
 
     float inv_sqrt_d = rsqrtf((float)k_dim);
@@ -101,14 +187,10 @@ gated_delta_rule_prefill(
 
         // Pass 1: hk_dot = H_reg^T · k
         // 4 independent accumulators break serial FMA dependency chain
+        const unsigned int cur_k_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_k));
+        const unsigned int cur_q_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_q));
         float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            hk0 += H_reg[j]     * cur_k[j];
-            hk1 += H_reg[j + 1] * cur_k[j + 1];
-            hk2 += H_reg[j + 2] * cur_k[j + 2];
-            hk3 += H_reg[j + 3] * cur_k[j + 3];
-        }
+        Q38_GDN_PASS1_128(H_reg, cur_k_smem, hk0, hk1, hk2, hk3);
         float hk_dot = (hk0 + hk1) + (hk2 + hk3);
 
         float v_new = (v_i - g_t * hk_dot) * bt_t;
@@ -116,21 +198,7 @@ gated_delta_rule_prefill(
         // Pass 2: update H_reg, compute q_dot = H_new^T · q
         // 4 independent accumulators for q_dot
         float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = g_t * H_reg[j]     + cur_k[j]     * v_new;
-            float h1 = g_t * H_reg[j + 1] + cur_k[j + 1] * v_new;
-            float h2 = g_t * H_reg[j + 2] + cur_k[j + 2] * v_new;
-            float h3 = g_t * H_reg[j + 3] + cur_k[j + 3] * v_new;
-            H_reg[j]     = h0;
-            H_reg[j + 1] = h1;
-            H_reg[j + 2] = h2;
-            H_reg[j + 3] = h3;
-            qd0 += h0 * cur_q[j];
-            qd1 += h1 * cur_q[j + 1];
-            qd2 += h2 * cur_q[j + 2];
-            qd3 += h3 * cur_q[j + 3];
-        }
+        Q38_GDN_PASS2_128(H_reg, cur_k_smem, cur_q_smem, g_t, v_new, qd0, qd1, qd2, qd3);
         float q_dot = (qd0 + qd1) + (qd2 + qd3);
 
         output[((unsigned long long)(b * seq_len + t) * num_v_heads + vh) * v_dim + tid] =
@@ -176,9 +244,11 @@ store_h:
     }
 
     // Write H from registers → global
+    float* H_store = q38_gdn_barrier_ptr(H_global) + tid;
     #pragma unroll
     for (int j = 0; j < K_DIM; j++) {
-        H_global[j * v_dim + tid] = H_reg[j];
+        *H_store = H_reg[j];
+        H_store += v_dim;
     }
 }
 
@@ -239,9 +309,13 @@ gated_delta_rule_prefill_split(
 
     // Load H column for tid into registers.
     float H_reg[K_DIM];
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_reg[j] = H_global[j * v_dim + tid];
+    {
+        const float* H_load = H_global + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            H_reg[j] = *H_load;
+            H_load += v_dim;
+        }
     }
 
     float inv_sqrt_d = rsqrtf((float)k_dim);
@@ -281,34 +355,16 @@ gated_delta_rule_prefill_split(
         float g_t  = fminf(fmaxf(gate[gb_batch_off + (unsigned long long)t * gb_stride + vh], 0.0f), 1.0f);
         float bt_t = beta[gb_batch_off + (unsigned long long)t * gb_stride + vh];
 
+        const unsigned int cur_k_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_k));
+        const unsigned int cur_q_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_q));
         float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            hk0 += H_reg[j]     * cur_k[j];
-            hk1 += H_reg[j + 1] * cur_k[j + 1];
-            hk2 += H_reg[j + 2] * cur_k[j + 2];
-            hk3 += H_reg[j + 3] * cur_k[j + 3];
-        }
+        Q38_GDN_PASS1_128(H_reg, cur_k_smem, hk0, hk1, hk2, hk3);
         float hk_dot = (hk0 + hk1) + (hk2 + hk3);
 
         float v_new = (v_i - g_t * hk_dot) * bt_t;
 
         float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = g_t * H_reg[j]     + cur_k[j]     * v_new;
-            float h1 = g_t * H_reg[j + 1] + cur_k[j + 1] * v_new;
-            float h2 = g_t * H_reg[j + 2] + cur_k[j + 2] * v_new;
-            float h3 = g_t * H_reg[j + 3] + cur_k[j + 3] * v_new;
-            H_reg[j]     = h0;
-            H_reg[j + 1] = h1;
-            H_reg[j + 2] = h2;
-            H_reg[j + 3] = h3;
-            qd0 += h0 * cur_q[j];
-            qd1 += h1 * cur_q[j + 1];
-            qd2 += h2 * cur_q[j + 2];
-            qd3 += h3 * cur_q[j + 3];
-        }
+        Q38_GDN_PASS2_128(H_reg, cur_k_smem, cur_q_smem, g_t, v_new, qd0, qd1, qd2, qd3);
         float q_dot = (qd0 + qd1) + (qd2 + qd3);
 
         output[((unsigned long long)(b * seq_len + t) * num_v_heads + vh) * v_dim + tid] =
@@ -318,9 +374,13 @@ gated_delta_rule_prefill_split(
     }
 
 store_h_split:
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_global[j * v_dim + tid] = H_reg[j];
+    {
+        float* H_store = q38_gdn_barrier_ptr(H_global) + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            *H_store = H_reg[j];
+            H_store += v_dim;
+        }
     }
 }
 
@@ -375,9 +435,13 @@ gated_delta_rule_prefill_split4(
     float* H_global = h_state + ((unsigned long long)(b * num_v_heads + vh) * K_DIM * v_dim);
 
     float H_reg[K_DIM];
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_reg[j] = H_global[j * v_dim + tid];
+    {
+        const float* H_load = H_global + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            H_reg[j] = *H_load;
+            H_load += v_dim;
+        }
     }
 
     float inv_sqrt_d = rsqrtf((float)k_dim);
@@ -424,34 +488,16 @@ gated_delta_rule_prefill_split4(
         float g_t  = fminf(fmaxf(gate[gb_batch_off + (unsigned long long)t * gb_stride + vh], 0.0f), 1.0f);
         float bt_t = beta[gb_batch_off + (unsigned long long)t * gb_stride + vh];
 
+        const unsigned int cur_k_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_k));
+        const unsigned int cur_q_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_q));
         float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            hk0 += H_reg[j]     * cur_k[j];
-            hk1 += H_reg[j + 1] * cur_k[j + 1];
-            hk2 += H_reg[j + 2] * cur_k[j + 2];
-            hk3 += H_reg[j + 3] * cur_k[j + 3];
-        }
+        Q38_GDN_PASS1_128(H_reg, cur_k_smem, hk0, hk1, hk2, hk3);
         float hk_dot = (hk0 + hk1) + (hk2 + hk3);
 
         float v_new = (v_i - g_t * hk_dot) * bt_t;
 
         float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = g_t * H_reg[j]     + cur_k[j]     * v_new;
-            float h1 = g_t * H_reg[j + 1] + cur_k[j + 1] * v_new;
-            float h2 = g_t * H_reg[j + 2] + cur_k[j + 2] * v_new;
-            float h3 = g_t * H_reg[j + 3] + cur_k[j + 3] * v_new;
-            H_reg[j]     = h0;
-            H_reg[j + 1] = h1;
-            H_reg[j + 2] = h2;
-            H_reg[j + 3] = h3;
-            qd0 += h0 * cur_q[j];
-            qd1 += h1 * cur_q[j + 1];
-            qd2 += h2 * cur_q[j + 2];
-            qd3 += h3 * cur_q[j + 3];
-        }
+        Q38_GDN_PASS2_128(H_reg, cur_k_smem, cur_q_smem, g_t, v_new, qd0, qd1, qd2, qd3);
         float q_dot = (qd0 + qd1) + (qd2 + qd3);
 
         output[((unsigned long long)(b * seq_len + t) * num_v_heads + vh) * v_dim + tid] =
@@ -461,9 +507,13 @@ gated_delta_rule_prefill_split4(
     }
 
 store_h_split4:
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_global[j * v_dim + tid] = H_reg[j];
+    {
+        float* H_store = q38_gdn_barrier_ptr(H_global) + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            *H_store = H_reg[j];
+            H_store += v_dim;
+        }
     }
 }
 
@@ -517,9 +567,13 @@ gated_delta_rule_prefill_split4_batched(
     float* H_global = h_state_ptrs[b] + ((unsigned long long)vh * K_DIM * v_dim);
 
     float H_reg[K_DIM];
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_reg[j] = H_global[j * v_dim + tid];
+    {
+        const float* H_load = H_global + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            H_reg[j] = *H_load;
+            H_load += v_dim;
+        }
     }
 
     float inv_sqrt_d = rsqrtf((float)k_dim);
@@ -561,34 +615,16 @@ gated_delta_rule_prefill_split4_batched(
         float g_t  = fminf(fmaxf(gate[gb_batch_off + (unsigned long long)t * gb_stride + vh], 0.0f), 1.0f);
         float bt_t = beta[gb_batch_off + (unsigned long long)t * gb_stride + vh];
 
+        const unsigned int cur_k_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_k));
+        const unsigned int cur_q_smem = static_cast<unsigned int>(__cvta_generic_to_shared(cur_q));
         float hk0 = 0.0f, hk1 = 0.0f, hk2 = 0.0f, hk3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            hk0 += H_reg[j]     * cur_k[j];
-            hk1 += H_reg[j + 1] * cur_k[j + 1];
-            hk2 += H_reg[j + 2] * cur_k[j + 2];
-            hk3 += H_reg[j + 3] * cur_k[j + 3];
-        }
+        Q38_GDN_PASS1_128(H_reg, cur_k_smem, hk0, hk1, hk2, hk3);
         float hk_dot = (hk0 + hk1) + (hk2 + hk3);
 
         float v_new = (v_i - g_t * hk_dot) * bt_t;
 
         float qd0 = 0.0f, qd1 = 0.0f, qd2 = 0.0f, qd3 = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = g_t * H_reg[j]     + cur_k[j]     * v_new;
-            float h1 = g_t * H_reg[j + 1] + cur_k[j + 1] * v_new;
-            float h2 = g_t * H_reg[j + 2] + cur_k[j + 2] * v_new;
-            float h3 = g_t * H_reg[j + 3] + cur_k[j + 3] * v_new;
-            H_reg[j]     = h0;
-            H_reg[j + 1] = h1;
-            H_reg[j + 2] = h2;
-            H_reg[j + 3] = h3;
-            qd0 += h0 * cur_q[j];
-            qd1 += h1 * cur_q[j + 1];
-            qd2 += h2 * cur_q[j + 2];
-            qd3 += h3 * cur_q[j + 3];
-        }
+        Q38_GDN_PASS2_128(H_reg, cur_k_smem, cur_q_smem, g_t, v_new, qd0, qd1, qd2, qd3);
         float q_dot = (qd0 + qd1) + (qd2 + qd3);
 
         output[out_batch_off + ((unsigned long long)t * num_v_heads + vh) * v_dim + tid] =
@@ -598,9 +634,13 @@ gated_delta_rule_prefill_split4_batched(
     }
 
 store_h_split4_batched:
-    #pragma unroll
-    for (int j = 0; j < K_DIM; j++) {
-        H_global[j * v_dim + tid] = H_reg[j];
+    {
+        float* H_store = q38_gdn_barrier_ptr(H_global) + tid;
+        #pragma unroll
+        for (int j = 0; j < K_DIM; j++) {
+            *H_store = H_reg[j];
+            H_store += v_dim;
+        }
     }
 }
 
@@ -707,28 +747,45 @@ gated_delta_rule_decode_f32(
     if (tid < v_dim) {
         float v_i = v_ptr[tid];
         float H_reg[K_DIM];
+        const unsigned int k_smem = static_cast<unsigned int>(__cvta_generic_to_shared(smem_k));
+        const unsigned int q_smem = static_cast<unsigned int>(__cvta_generic_to_shared(smem_q));
         float hk_dot = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = H[(j+0)*v_dim+tid]; float h1 = H[(j+1)*v_dim+tid];
-            float h2 = H[(j+2)*v_dim+tid]; float h3 = H[(j+3)*v_dim+tid];
-            H_reg[j+0] = h0; H_reg[j+1] = h1;
-            H_reg[j+2] = h2; H_reg[j+3] = h3;
-            hk_dot += h0*smem_k[j] + h1*smem_k[j+1] + h2*smem_k[j+2] + h3*smem_k[j+3];
-        }
+        #define Q38_DEC_P1_4(J) do { \
+            float h0 = H[((J)+0)*v_dim+tid]; float h1 = H[((J)+1)*v_dim+tid]; \
+            float h2 = H[((J)+2)*v_dim+tid]; float h3 = H[((J)+3)*v_dim+tid]; \
+            H_reg[(J)+0] = h0; H_reg[(J)+1] = h1; \
+            H_reg[(J)+2] = h2; H_reg[(J)+3] = h3; \
+            float4 _kv = q38_gdn_ld_smem_v4_volatile<(J) * 4>(k_smem); \
+            hk_dot += h0*_kv.x + h1*_kv.y + h2*_kv.z + h3*_kv.w; \
+        } while (0)
+        #define Q38_DEC_P1_16(J) do { \
+            Q38_DEC_P1_4((J)+0); Q38_DEC_P1_4((J)+4); Q38_DEC_P1_4((J)+8); Q38_DEC_P1_4((J)+12); \
+        } while (0)
+        Q38_DEC_P1_16(0); Q38_DEC_P1_16(16); Q38_DEC_P1_16(32); Q38_DEC_P1_16(48);
+        Q38_DEC_P1_16(64); Q38_DEC_P1_16(80); Q38_DEC_P1_16(96); Q38_DEC_P1_16(112);
+        #undef Q38_DEC_P1_16
+        #undef Q38_DEC_P1_4
         float v_new_i = (v_i - g * hk_dot) * bt;
-        const volatile float* vk = (const volatile float*)smem_k;
+        float* H_store = q38_gdn_barrier_ptr(H) + tid;
         float q_dot = 0.0f;
-        #pragma unroll
-        for (int j = 0; j < K_DIM; j += 4) {
-            float h0 = g*H_reg[j+0] + vk[j]*v_new_i;
-            float h1 = g*H_reg[j+1] + vk[j+1]*v_new_i;
-            float h2 = g*H_reg[j+2] + vk[j+2]*v_new_i;
-            float h3 = g*H_reg[j+3] + vk[j+3]*v_new_i;
-            H[(j+0)*v_dim+tid]=h0; H[(j+1)*v_dim+tid]=h1;
-            H[(j+2)*v_dim+tid]=h2; H[(j+3)*v_dim+tid]=h3;
-            q_dot += h0*smem_q[j] + h1*smem_q[j+1] + h2*smem_q[j+2] + h3*smem_q[j+3];
-        }
+        #define Q38_DEC_P2_4(J) do { \
+            float4 _kv = q38_gdn_ld_smem_v4_volatile<(J) * 4>(k_smem); \
+            float4 _qv = q38_gdn_ld_smem_v4_volatile<(J) * 4>(q_smem); \
+            float h0 = g*H_reg[(J)+0] + _kv.x*v_new_i; \
+            float h1 = g*H_reg[(J)+1] + _kv.y*v_new_i; \
+            float h2 = g*H_reg[(J)+2] + _kv.z*v_new_i; \
+            float h3 = g*H_reg[(J)+3] + _kv.w*v_new_i; \
+            H_store[((J)+0)*v_dim]=h0; H_store[((J)+1)*v_dim]=h1; \
+            H_store[((J)+2)*v_dim]=h2; H_store[((J)+3)*v_dim]=h3; \
+            q_dot += h0*_qv.x + h1*_qv.y + h2*_qv.z + h3*_qv.w; \
+        } while (0)
+        #define Q38_DEC_P2_16(J) do { \
+            Q38_DEC_P2_4((J)+0); Q38_DEC_P2_4((J)+4); Q38_DEC_P2_4((J)+8); Q38_DEC_P2_4((J)+12); \
+        } while (0)
+        Q38_DEC_P2_16(0); Q38_DEC_P2_16(16); Q38_DEC_P2_16(32); Q38_DEC_P2_16(48);
+        Q38_DEC_P2_16(64); Q38_DEC_P2_16(80); Q38_DEC_P2_16(96); Q38_DEC_P2_16(112);
+        #undef Q38_DEC_P2_16
+        #undef Q38_DEC_P2_4
         float inv_sqrt_d = rsqrtf((float)k_dim);
         output[(b*num_v_heads+vh)*v_dim+tid] = q_dot * inv_sqrt_d;  // FP32 direct
     }

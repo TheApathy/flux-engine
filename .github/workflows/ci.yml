@@ -526,6 +526,7 @@ jobs:
           int ncclCommInitRankConfig(void **comm, int n, void *uid, int rank, void *config) {
               (void)comm; (void)n; (void)uid; (void)rank; (void)config; return 2;
           }
+          int ncclCommFinalize(void *comm) { (void)comm; return 2; }
           int ncclCommDestroy(void *comm) { (void)comm; return 2; }
           int ncclCommAbort(void *comm) { (void)comm; return 2; }
           int ncclCommGetAsyncError(void *comm, int *err) { (void)comm; (void)err; return 2; }

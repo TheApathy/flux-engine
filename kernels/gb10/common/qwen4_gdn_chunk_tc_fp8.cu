@@ -97,12 +97,22 @@ __device__ __forceinline__ void gdn_fp8_mma_m16n8k32(
     unsigned int b0,
     unsigned int b1
 ) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    // SM120/SM121a full-rate MXFP8 block-scaled MMA with unit UE8M0 scale (0x7f = 2^0 = 1.0).
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3}, {%10}, {0, 0}, {%10}, {0, 0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0x7fu)
+    );
+#else
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};\n"
         : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
         : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
     );
+#endif
 }
 
 __device__ __forceinline__ unsigned int gdn_fp8_load_u32(const unsigned char* ptr) {

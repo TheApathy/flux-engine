@@ -3311,10 +3311,8 @@ __device__ __forceinline__ void rej_stream_score_p_elem(
     uint32_t c,
     uint32_t m0,
     uint32_t m1,
-    uint16_t topk_thresh_key,
-    uint32_t topk_max_id,
-    uint16_t p_thresh_key,
-    uint32_t p_max_id,
+    uint16_t eff_thresh_key,
+    uint32_t eff_max_id,
     float eff_temp,
     float max_sc,
     float min_p_w_thresh,
@@ -3326,10 +3324,7 @@ __device__ __forceinline__ void rej_stream_score_p_elem(
         return;
     }
     const uint16_t k16 = bf16_to_ordered_u16(raw);
-    if (k16 < topk_thresh_key || (k16 == topk_thresh_key && c > topk_max_id)) {
-        return;
-    }
-    if (k16 < p_thresh_key || (k16 == p_thresh_key && c > p_max_id)) {
+    if (k16 < eff_thresh_key || (k16 == eff_thresh_key && c > eff_max_id)) {
         return;
     }
     const float sc = __fdiv_rn(bf16_u16_to_f32(raw), eff_temp);
@@ -3351,10 +3346,8 @@ __device__ __forceinline__ void rej_stream_score_res_elem(
     uint32_t c,
     uint32_t m0,
     uint32_t m1,
-    uint16_t topk_thresh_key,
-    uint32_t topk_max_id,
-    uint16_t p_thresh_key,
-    uint32_t p_max_id,
+    uint16_t eff_thresh_key,
+    uint32_t eff_max_id,
     float eff_temp,
     float max_sc,
     float min_p_w_thresh,
@@ -3370,10 +3363,7 @@ __device__ __forceinline__ void rej_stream_score_res_elem(
         return;
     }
     const uint16_t k16 = bf16_to_ordered_u16(raw);
-    if (k16 < topk_thresh_key || (k16 == topk_thresh_key && c > topk_max_id)) {
-        return;
-    }
-    if (k16 < p_thresh_key || (k16 == p_thresh_key && c > p_max_id)) {
+    if (k16 < eff_thresh_key || (k16 == eff_thresh_key && c > eff_max_id)) {
         return;
     }
     const float w = expf(__fdiv_rn(bf16_u16_to_f32(raw), eff_temp) - max_sc);
@@ -4686,6 +4676,20 @@ extern "C" __global__ __launch_bounds__(512, 3) void target_rejection_verify_row
         const uint32_t tk_max = s_meta.topk_max_id;
         const uint16_t p_key = (uint16_t)s_meta.thresh_key;
         const uint32_t p_max = s_p_max_id;
+        // Exact conjunction of the top-k and top-p total-order thresholds:
+        // ((k > tk_key) || (k == tk_key && c <= tk_max)) &&
+        // ((k > p_key)  || (k == p_key  && c <= p_max))
+        // is algebraically identical to the stricter single threshold (eff_key, eff_max).
+        uint16_t eff_key = tk_key;
+        uint32_t eff_max = tk_max;
+        if (p_key > eff_key) {
+            eff_key = p_key;
+            eff_max = p_max;
+        } else if (p_key == eff_key && p_max < eff_max) {
+            eff_max = p_max;
+        }
+        s_meta.thresh_key = (uint32_t)eff_key;
+        s_p_max_id = eff_max;
         const float ksum = s_kept_sum;
         if (s_is_draft != 0u) {
             const uint32_t draft_tok = draft_tokens[row];
@@ -4697,11 +4701,7 @@ extern "C" __global__ __launch_bounds__(512, 3) void target_rejection_verify_row
                 const uint16_t raw_d = row_raw[draft_tok];
                 if (bf16_is_finite_u16(raw_d)) {
                     const uint16_t k16_d = bf16_to_ordered_u16(raw_d);
-                    const bool in_topk = (k16_d > tk_key)
-                        || (k16_d == tk_key && draft_tok <= tk_max);
-                    const bool in_topp = (k16_d > p_key)
-                        || (k16_d == p_key && draft_tok <= p_max);
-                    if (in_topk && in_topp) {
+                    if (k16_d > eff_key || (k16_d == eff_key && draft_tok <= eff_max)) {
                         const float wd = expf(
                             __fdiv_rn(bf16_u16_to_f32(raw_d), s_eff_temp) - s_max_sc
                         );
@@ -4733,8 +4733,8 @@ extern "C" __global__ __launch_bounds__(512, 3) void target_rejection_verify_row
         uint32_t best_id = 0xFFFFFFFFu;
         for (uint32_t c = tid; c < vocab; c += 512u) {
             rej_stream_score_res_elem(
-                row_raw[c], c, s_m0, s_m1, (uint16_t)s_topk_tkey, s_meta.topk_max_id,
-                (uint16_t)s_meta.thresh_key, s_p_max_id, s_eff_temp, s_max_sc, s_min_p_w,
+                row_raw[c], c, s_m0, s_m1, (uint16_t)s_meta.thresh_key, s_p_max_id,
+                s_eff_temp, s_max_sc, s_min_p_w,
                 s_kept_sum, s_res_base, s_q_ids, s_q_probs, s_q_len, best_score, best_id
             );
         }
@@ -4757,8 +4757,8 @@ extern "C" __global__ __launch_bounds__(512, 3) void target_rejection_verify_row
     uint32_t best_p_id = 0xFFFFFFFFu;
     for (uint32_t c = tid; c < vocab; c += 512u) {
         rej_stream_score_p_elem(
-            row_raw[c], c, s_m0, s_m1, (uint16_t)s_topk_tkey, s_meta.topk_max_id,
-            (uint16_t)s_meta.thresh_key, s_p_max_id, s_eff_temp, s_max_sc, s_min_p_w,
+            row_raw[c], c, s_m0, s_m1, (uint16_t)s_meta.thresh_key, s_p_max_id,
+            s_eff_temp, s_max_sc, s_min_p_w,
             s_res_base, best_p_score, best_p_id
         );
     }

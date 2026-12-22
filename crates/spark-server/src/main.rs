@@ -208,6 +208,10 @@ fn main() -> Result<()> {
         EntryCommand::Models(args) => return main_modules::switch_cmd::run_models(args),
         EntryCommand::Switch(args) => return main_modules::switch_cmd::run_switch(args),
         EntryCommand::Offload(args) => return main_modules::switch_cmd::run_offload(args),
+        EntryCommand::VerifyWeights(args) => return main_modules::verify_weights::run(args),
+        EntryCommand::VerifyReceipt(args) => {
+            return main_modules::verify_weights::run_verify_receipt(args);
+        }
         EntryCommand::Serve(ref mut args) => {
             if args.profile {
                 let was_absent = std::env::var_os("ATLAS_PROFILE").is_none();
@@ -247,8 +251,14 @@ async fn run_application(entry: EntryCli) -> Result<()> {
         }
         EntryCommand::Doctor(args) => return main_modules::doctor::run(args),
         EntryCommand::Bench(args) => return main_modules::bench_cmd::run(args),
-        EntryCommand::Models(_) | EntryCommand::Switch(_) | EntryCommand::Offload(_) => {
-            unreachable!("model control subcommands are dispatched before Tokio startup")
+        EntryCommand::Models(_)
+        | EntryCommand::Switch(_)
+        | EntryCommand::Offload(_)
+        | EntryCommand::VerifyWeights(_)
+        | EntryCommand::VerifyReceipt(_) => {
+            unreachable!(
+                "offline and model control subcommands are dispatched before Tokio startup"
+            )
         }
         EntryCommand::Serve(args) => Cli {
             command: Command::Serve(args),

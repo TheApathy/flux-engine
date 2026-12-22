@@ -15,7 +15,7 @@
 #include <cuda_fp8.h>
 
 #ifndef ATLAS_MMA_FP8_UNIT_M16N8K32
-#if defined(ATLAS_MOE_USE_BLOCKSCALE_MMA) && (__CUDA_ARCH__ >= 1200)
+#if (__CUDA_ARCH__ >= 1200)
 #define ATLAS_MMA_FP8_UNIT_M16N8K32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3) \
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 " \
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{0,0},{%14},{0,0};" \

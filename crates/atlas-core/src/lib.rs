@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
 #![deny(clippy::all)]
+// `#[cfg(kani)]` is injected by AWS Kani; allow `unexpected_cfgs` cleanly under standard cargo/clippy.
+#![allow(unexpected_cfgs)]
 
 pub mod capabilities;
 pub mod compute;
@@ -25,3 +27,6 @@ pub mod kernel;
 pub mod registry;
 #[cfg(feature = "cuda")]
 pub mod stream;
+
+#[cfg(kani)]
+mod kani_proofs;

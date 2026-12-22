@@ -106,11 +106,6 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
     ),
     KernelContract(
         rel_path="kernels/gb10/common/sampler_topk_candidates.cu",
-        require_zero_spills=False,
-        # Under verbatim production `--use_fast_math -Xptxas -O3`,
-        # `target_rejection_verify_rows_bf16` uses 8 B stack / 4 B spill store /
-        # 8 B spill load; all other 6 entry points remain strictly 0/0/0.
-        entry_spill_ceilings=(("target_rejection_verify_rows_bf16", 8, 4, 8),),
         required_ptx_entries=(
             "topk_candidates_bf16",
             "target_rejection_verify_rows_bf16",
@@ -299,6 +294,7 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
     ),
     KernelContract(
         rel_path="kernels/gb10/qwen3.8-flash-next/nvfp4/w4a16_gemm.cu",
+        forbid_plain_fp8_mma=True,
         required_ptx_entries=(
             "w4a16_gemm_coalesced_m32",
             "w4a16_gemm_coalesced_m64",
@@ -607,6 +603,38 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
     KernelContract(
         rel_path="kernels/gb10/glm5.3-flash/iq3/glm53_kda.cu",
         required_ptx_entries=("atlas_glm53_kda_restore_bf16_to_f32",),
+    ),
+    # Breakthrough 5 zero-spill & full-rate block-scaled MXFP8 MMA contracts:
+    KernelContract(
+        rel_path="kernels/gb10/common/gated_delta_rule_persistent.cu",
+        required_ptx_entries=(
+            "gated_delta_rule_prefill_persistent_wy4",
+            "gated_delta_rule_prefill_persistent_wy4_batched",
+            "gated_delta_rule_prefill_persistent",
+            "gated_delta_rule_prefill_persistent_regtile",
+        ),
+    ),
+    KernelContract(
+        rel_path="kernels/gb10/qwen3.8-27b/nvfp4/gated_delta_rule.cu",
+        required_ptx_entries=(
+            "gated_delta_rule_prefill",
+            "gated_delta_rule_prefill_split4",
+            "gated_delta_rule_prefill_split4_batched",
+            "gated_delta_rule_decode_f32",
+        ),
+    ),
+    KernelContract(
+        rel_path="kernels/gb10/common/qwen4_gdn_chunk_tc_fp8.cu",
+        blockscaled_mma_entries=("qwen4_gdn_chunk_tc_fp8_e4m3",),
+        forbid_plain_fp8_mma=True,
+        required_ptx_entries=("qwen4_gdn_chunk_tc_fp8_e4m3",),
+    ),
+    KernelContract(
+        rel_path="kernels/gb10/common/qwen4_qsa_prefill_select.cu",
+        forbid_plain_fp8_mma=True,
+        required_ptx_entries=(
+            "qwen4_qsa_prefill_score_gmax_fp8_bf16_iq8_v2",
+        ),
     ),
 )
 

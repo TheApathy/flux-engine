@@ -30,6 +30,7 @@ mod serve_router;
 mod serve_shutdown;
 pub(crate) mod swap_env;
 pub(crate) mod switch_cmd;
+pub(crate) mod verify_weights;
 
 pub(crate) mod content_specials;
 #[cfg(test)]

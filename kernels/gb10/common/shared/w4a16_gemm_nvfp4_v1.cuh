@@ -18,7 +18,7 @@
 #include <cuda_fp8.h>
 
 #ifndef ATLAS_MMA_FP8_UNIT_M16N8K32
-#if defined(ATLAS_W4A16_USE_BLOCKSCALE_MMA) && (__CUDA_ARCH__ >= 1200)
+#if (__CUDA_ARCH__ >= 1200)
 #define ATLAS_MMA_FP8_UNIT_M16N8K32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3) \
     asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 " \
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{0,0},{%14},{0,0};" \
@@ -1009,17 +1009,21 @@ void w4a16_gemm_t_m128(
         } \
     } while(0)
 
-    // MMA for both M-chunks; B tile (smem_B_fp8) loaded once, reused by both.
+    // MMA for both M-chunks; B tile (smem_B_fp8) loaded once per N-tile and shared by both chunks.
     #define M128_COMPUTE(a_buf) do { \
         const unsigned short* sA = (const unsigned short*)smem_A[(a_buf)]; \
-        unsigned int fr0, fr1, a0, a1, a2, a3; \
-        /* Chunk 0: smem rows 0..63 */ \
-        fr0 = warp_m_offset + group_id; \
-        fr1 = fr0 + 8; \
-        a0 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + tid * 4]); \
-        a1 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + tid * 4]); \
-        a2 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + 16 + tid * 4]); \
-        a3 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + 16 + tid * 4]); \
+        unsigned int fr0 = warp_m_offset + group_id; \
+        unsigned int fr1 = fr0 + 8; \
+        unsigned int a0 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + tid * 4]); \
+        unsigned int a1 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + tid * 4]); \
+        unsigned int a2 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + 16 + tid * 4]); \
+        unsigned int a3 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + 16 + tid * 4]); \
+        unsigned int gr0 = M_TILE + fr0; \
+        unsigned int gr1 = gr0 + 8; \
+        unsigned int c0 = bf16x4_to_e4m3x4(&sA[gr0 * a_stride + tid * 4]); \
+        unsigned int c1 = bf16x4_to_e4m3x4(&sA[gr1 * a_stride + tid * 4]); \
+        unsigned int c2 = bf16x4_to_e4m3x4(&sA[gr0 * a_stride + 16 + tid * 4]); \
+        unsigned int c3 = bf16x4_to_e4m3x4(&sA[gr1 * a_stride + 16 + tid * 4]); \
         _Pragma("unroll") \
         for (int nt = 0; nt < 16; nt++) { \
             unsigned int nc = nt * 8 + group_id; \
@@ -1029,22 +1033,9 @@ void w4a16_gemm_t_m128(
                 acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3], \
                 a0, a1, a2, a3, b0, b1, \
                 acc0[nt][0], acc0[nt][1], acc0[nt][2], acc0[nt][3]); \
-        } \
-        /* Chunk 1: smem rows 64..127 (offset M_TILE=64) */ \
-        fr0 = M_TILE + warp_m_offset + group_id; \
-        fr1 = fr0 + 8; \
-        a0 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + tid * 4]); \
-        a1 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + tid * 4]); \
-        a2 = bf16x4_to_e4m3x4(&sA[fr0 * a_stride + 16 + tid * 4]); \
-        a3 = bf16x4_to_e4m3x4(&sA[fr1 * a_stride + 16 + tid * 4]); \
-        _Pragma("unroll") \
-        for (int nt = 0; nt < 16; nt++) { \
-            unsigned int nc = nt * 8 + group_id; \
-            unsigned int b0 = *(const unsigned int*)&smem_B_fp8[nc][4 * tid]; \
-            unsigned int b1 = *(const unsigned int*)&smem_B_fp8[nc][16 + 4 * tid]; \
             ATLAS_MMA_FP8_UNIT_M16N8K32( \
                 acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3], \
-                a0, a1, a2, a3, b0, b1, \
+                c0, c1, c2, c3, b0, b1, \
                 acc1[nt][0], acc1[nt][1], acc1[nt][2], acc1[nt][3]); \
         } \
     } while(0)

@@ -30,6 +30,11 @@
 //! - [`symgen`] — synthesis of draft-shaped text from harvested symbols.
 
 #![deny(clippy::all)]
+// `#[cfg(kani)]` is injected by AWS Kani; allow `unexpected_cfgs` cleanly under standard cargo/clippy.
+#![allow(unexpected_cfgs)]
+// Enable `std::alloc::Allocator` only under Kani so our sound `Vec::insert` stub
+// matches `Vec::<T, A>::insert`'s generic signature without affecting normal builds.
+#![cfg_attr(kani, feature(allocator_api))]
 
 pub mod boilerplate;
 pub mod build;
@@ -76,3 +81,6 @@ pub const DEFAULT_MAX_NODES: usize = 16;
 /// needs enough samples to rank continuations, and an unbounded scan
 /// would put a corpus-size-dependent tail on the decode step.
 pub const DEFAULT_MAX_OCCURRENCES: usize = 64;
+
+#[cfg(kani)]
+mod kani_proofs;

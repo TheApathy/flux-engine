@@ -10,10 +10,14 @@
 #   2. Z3 SMT Kraken source-coupled build invariants (verify_kraken_build_invariants.py)
 #   3. TLA+-style exhaustive scheduler BFS model checker (verify_scheduler_tla_model.py)
 #   4. Adversarial Anti-Vacuity, Mutation-Sensitivity & TCB Audit (verify_spec_soundness.py)
-#   5. AWS Kani Rust MIR symbolic verification (auto-discovered via KANI_HOME, PATH
-#      cargo-kani/kani-driver, or $HOME/.kani/*/bin; fail-closed with --require-kani)
-#   6. Compiled sm_121a PTX + disassembled SASS ISA binary verifier (verify_ptx_isa_contracts.py,
-#      when nvcc is present & neither --fast nor --skip-cuda is passed)
+#   5. AWS Kani Rust MIR symbolic verification:
+#      - Tier 4a: standalone `kani_proofs.rs` (44 harnesses)
+#      - Tier 4b: workspace-native `#[cfg(kani)]` real-MIR proofs across `atlas-core`,
+#                 `rest-store`, and `xgrammar` (`run_workspace_kani.sh`, 26 harnesses)
+#   6. Compiled `sm_121a` PTX/SASS binary verification:
+#      - Tier 5a: `verify_ptx_isa_contracts.py` (67 kernels / 825 entries when nvcc present)
+#      - Tier 5b: `verify_ptx_functional_equiv.py` (symbolic PTX-to-Z3 equivalence lifter;
+#                 live `nvcc -ptx -arch=sm_121a` when CUDA enabled, `--offline-selftest` in `--fast`/CPU CI)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -159,6 +163,26 @@ if [[ "${SKIP_KANI}" -eq 0 ]]; then
     fi
     KANI_STATUS="${KANI_LINE}"
     echo "    PASS (${KANI_LINE})"
+    if [[ "${FAST}" -eq 0 && -x "${FORMAL_DIR}/run_workspace_kani.sh" ]]; then
+      echo "==> [Tier 4b] Workspace-Native Real-MIR Kani Proofs (atlas-core, rest-store, xgrammar)"
+      KANI_HOME="${DISCOVERED_KANI_HOME}" bash "${FORMAL_DIR}/run_workspace_kani.sh" > "${TMP_DIR}/ws_kani.log" 2>&1
+      WS_KANI_SUMMARY="$(python3 - "${TMP_DIR}/ws_kani.log" <<'PY'
+import re, sys
+txt = open(sys.argv[1]).read()
+matches = re.findall(r"Complete - (\d+) successfully verified harnesses, (\d+) failures", txt)
+if len(matches) < 3 or any(int(f) != 0 for _, f in matches):
+    sys.exit(1)
+total = sum(int(ok) for ok, _ in matches)
+print(f"Complete - {total} workspace-native real-MIR harnesses verified across {len(matches)} crates, 0 failures")
+PY
+)" || {
+        cat "${TMP_DIR}/ws_kani.log" >&2
+        echo "    FAIL: Workspace-native Kani verification failed" >&2
+        exit 1
+      }
+      KANI_STATUS="${KANI_STATUS} + ${WS_KANI_SUMMARY}"
+      echo "    PASS (${WS_KANI_SUMMARY})"
+    fi
   elif [[ -n "${DISCOVERED_KANI_BIN}" ]]; then
     echo "==> [Tier 4] AWS Kani Rust MIR Symbolic Verification (${KANI_VERSION})"
     KANI_WORK="${TMP_DIR}/kani-work"
@@ -212,8 +236,27 @@ else
   echo "==> [Tier 5] Compiled sm_121a PTX+SASS: ${PTX_STATUS}"
 fi
 
+PTX_EQ_STATUS="skipped"
+if [[ -f "${FORMAL_DIR}/verify_ptx_functional_equiv.py" ]]; then
+  if [[ "${SKIP_CUDA}" -eq 0 && -n "${NVCC_BIN}" ]]; then
+    echo "==> [Tier 5b] Symbolic sm_121a PTX-to-Z3 Functional Equivalence Lifter (live nvcc)"
+    python3 -B "${FORMAL_DIR}/verify_ptx_functional_equiv.py" --json > "${TMP_DIR}/ptx_eq.json"
+  else
+    echo "==> [Tier 5b] Symbolic sm_121a PTX-to-Z3 Functional Equivalence Lifter (offline selftest)"
+    python3 -B "${FORMAL_DIR}/verify_ptx_functional_equiv.py" --offline-selftest --json > "${TMP_DIR}/ptx_eq.json"
+  fi
+  PTX_EQ_STATUS="$(python3 - "${TMP_DIR}/ptx_eq.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["all_non_vacuous"] and d["all_proved"] and d["all_mutations_caught"], d
+print(f"PROVED ({d['theorems_proved']}/{d['theorems_total']} theorems, {d['total_ptx_instructions_lifted']} PTX instrs, mode={d['mode']})")
+PY
+)"
+  echo "    PASS (${PTX_EQ_STATUS})"
+fi
+
 # Always emit explicit TCB version attestation to stdout (works on CPU-only CI & GPU hosts alike).
-python3 - "${TMP_DIR}/soundness.json" "${KANI_VERSION}" "${KANI_STATUS}" "${NVCC_VERSION}" "${PTX_STATUS}" <<'PY'
+python3 - "${TMP_DIR}/soundness.json" "${KANI_VERSION}" "${KANI_STATUS}" "${NVCC_VERSION}" "${PTX_STATUS}" "${PTX_EQ_STATUS}" <<'PY'
 import json, sys
 s = json.load(open(sys.argv[1]))
 tcb = s["tcb"]
@@ -226,10 +269,11 @@ print(
 )
 print(f"    kani_version={sys.argv[2]} | tier4={sys.argv[3]}")
 print(f"    nvcc_version={sys.argv[4]} | tier5={sys.argv[5]}")
+print(f"    ptx_z3_equiv={sys.argv[6]}")
 PY
 
 if [[ -n "${JSON_OUT}" ]]; then
-  python3 - "${TMP_DIR}" "${JSON_OUT}" "${KANI_STATUS}" "${PTX_STATUS}" "${FAST}" "${KANI_VERSION}" "${NVCC_VERSION}" <<'PY'
+  python3 - "${TMP_DIR}" "${JSON_OUT}" "${KANI_STATUS}" "${PTX_STATUS}" "${FAST}" "${KANI_VERSION}" "${NVCC_VERSION}" "${PTX_EQ_STATUS}" <<'PY'
 import json
 from pathlib import Path
 import sys
@@ -254,9 +298,12 @@ attestation = {
     "soundness": soundness,
     "kani": sys.argv[3],
     "ptx_sass_isa": sys.argv[4],
+    "ptx_z3_equiv": sys.argv[8],
 }
 if (tmp / "ptx.json").is_file():
     attestation["ptx_sass_details"] = json.loads((tmp / "ptx.json").read_text())
+if (tmp / "ptx_eq.json").is_file():
+    attestation["ptx_z3_equiv_details"] = json.loads((tmp / "ptx_eq.json").read_text())
 out.parent.mkdir(parents=True, exist_ok=True)
 out.write_text(json.dumps(attestation, indent=2) + "\n")
 PY

@@ -43,6 +43,9 @@ pub mod display_carveout;
 // Typed Tier-1 public operator configuration surface (`FluxConfig`).
 pub mod flux_config;
 
+// End-to-end proof-carrying inference receipts (`flux.inference_receipt.v1`).
+pub mod proof_receipt;
+
 // REST retrieval draft store runtime binding. The binary crate declares its
 // own `mod rest_store;` (`main.rs`) next to the scheduler call site; this
 // declaration exists so `cargo test -p spark-server --lib` can exercise the

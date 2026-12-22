@@ -2524,7 +2524,14 @@ __device__ __forceinline__ void mma_e4m3_score(
     float (&d)[4],
     unsigned int a0, unsigned int a1, unsigned int a2, unsigned int a3,
     unsigned int b0, unsigned int b1) {
-#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 1200)
+    // SM120/SM121a full-rate MXFP8 block-scaled MMA with unit UE8M0 scale (0x7f = 2^0 = 1.0).
+    asm volatile(
+        "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 "
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3},{%10},{0,0},{%10},{0,0};\n"
+        : "+f"(d[0]), "+f"(d[1]), "+f"(d[2]), "+f"(d[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0x7fu));
+#elif defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 890)
     asm volatile(
         "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 "
         "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%0,%1,%2,%3};\n"
@@ -2906,6 +2913,7 @@ __device__ __forceinline__ void qsa_prefill_score_fp8_iq8_v2_body(
     unsigned int ldg) {
     __shared__ __align__(16) uint8_t sk8[2][kScoreBlocks * kIdxDim];
     __shared__ __align__(16) float s_ks[2][kScoreBlocks];
+    __shared__ __align__(16) float s_qs[kScoreRows][kIdxHeads];
     const unsigned int tid = threadIdx.x;
     const unsigned int warp = tid >> 5;
     const unsigned int lane = tid & 31u;
@@ -2924,6 +2932,12 @@ __device__ __forceinline__ void qsa_prefill_score_fp8_iq8_v2_body(
     if (blk0 >= blk_end) return;
 
     issue_ckey8_tile(sk8[0], s_ks[0], ckeys8, k_scale, blk0, n_tile, tid, select_policy_evict_last());
+    if (tid < static_cast<unsigned int>(kScoreRows)) {
+        const unsigned int r_clamped = min(row0 + tid, rows - 1u);
+        const float4 qs4 = __ldg(reinterpret_cast<const float4*>(
+            iq_scale + static_cast<size_t>(r_clamped) * kIdxHeads));
+        *reinterpret_cast<float4*>(&s_qs[tid][0]) = qs4;
+    }
 
     const unsigned int wrow = row0 + warp * 16u;
     const unsigned int ra = min(wrow + g, rows - 1u);
@@ -2932,10 +2946,6 @@ __device__ __forceinline__ void qsa_prefill_score_fp8_iq8_v2_body(
         iq8 + static_cast<size_t>(ra) * (kIdxHeads * kIdxDim));
     const unsigned int* const qb8 = reinterpret_cast<const unsigned int*>(
         iq8 + static_cast<size_t>(rb) * (kIdxHeads * kIdxDim));
-    const float4 qsa4 = __ldg(reinterpret_cast<const float4*>(iq_scale + static_cast<size_t>(ra) * kIdxHeads));
-    const float4 qsb4 = __ldg(reinterpret_cast<const float4*>(iq_scale + static_cast<size_t>(rb) * kIdxHeads));
-    const float qs_a[kIdxHeads] = {qsa4.x, qsa4.y, qsa4.z, qsa4.w};
-    const float qs_b[kIdxHeads] = {qsb4.x, qsb4.y, qsb4.z, qsb4.w};
 
     unsigned int af8[kIdxHeads][4][4];
 #pragma unroll
@@ -2952,7 +2962,7 @@ __device__ __forceinline__ void qsa_prefill_score_fp8_iq8_v2_body(
 
     constexpr float scale = 0.08838834764831845f;  // 1/sqrt(128)
     const unsigned int na = (first_pos + wrow + g + 1u) / kRatio;
-    const unsigned int nb = (first_pos + wrow + g + 9u) / kRatio;
+    const unsigned int nb = na + 2u;  // (first_pos + wrow + g + 9) / 4 == na + 2 (kRatio == 4)
     const bool row_a = (wrow + g) < rows;
     const bool row_b = (wrow + g + 8u) < rows;
     const unsigned int l_row_off = ((lane >> 4) * 8u) + (lane & 7u);
@@ -3010,12 +3020,23 @@ __device__ __forceinline__ void qsa_prefill_score_fp8_iq8_v2_body(
             for (unsigned int s = 0u; s < 2u; ++s) {
                 const unsigned int nt = np * 2u + s;
                 float tot0 = 0.0f, tot1 = 0.0f, tot2 = 0.0f, tot3 = 0.0f;
+                const unsigned int lra = warp * 16u + g;
+                const unsigned int lrb = lra + 8u;
 #pragma unroll
                 for (unsigned int h = 0u; h < kIdxHeads; ++h) {
-                    tot0 += fmaxf(acc[h][s][0], 0.0f) * qs_a[h];
-                    tot1 += fmaxf(acc[h][s][1], 0.0f) * qs_a[h];
-                    tot2 += fmaxf(acc[h][s][2], 0.0f) * qs_b[h];
-                    tot3 += fmaxf(acc[h][s][3], 0.0f) * qs_b[h];
+                    float qsa_h, qsb_h;
+                    asm volatile(
+                        "ld.volatile.shared.f32 %0, [%1];\n"
+                        : "=f"(qsa_h)
+                        : "r"(static_cast<unsigned int>(__cvta_generic_to_shared(&s_qs[lra][h]))));
+                    asm volatile(
+                        "ld.volatile.shared.f32 %0, [%1];\n"
+                        : "=f"(qsb_h)
+                        : "r"(static_cast<unsigned int>(__cvta_generic_to_shared(&s_qs[lrb][h]))));
+                    tot0 += fmaxf(acc[h][s][0], 0.0f) * qsa_h;
+                    tot1 += fmaxf(acc[h][s][1], 0.0f) * qsa_h;
+                    tot2 += fmaxf(acc[h][s][2], 0.0f) * qsb_h;
+                    tot3 += fmaxf(acc[h][s][3], 0.0f) * qsb_h;
                 }
                 const unsigned int lb = nt * 8u + t * 2u;
                 const unsigned int b = blk0 + lb;

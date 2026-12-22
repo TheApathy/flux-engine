@@ -728,4 +728,5 @@ pub mod deepseek_v41_pack;
 pub mod gguf;
 pub(crate) mod loader;
 pub mod mlx_int8;
+pub mod weight_cert;
 pub(crate) use loader::check_oom_guard;

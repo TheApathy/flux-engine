@@ -1657,18 +1657,23 @@ def prove_wave18_ragged_ple_desc_packing_and_pool_bounds() -> ProofResult:
 
 def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
     """Theorem 20 (Theorem #9): 32-lane warp-independent tANS (R=11, L=2048) state bounds, SMEM <= 48 KB, and lane non-aliasing."""
-    s = z3.Solver()
+    t0 = time.perf_counter()
     BV = z3.BitVecVal
     ZERO = BV(0, 32)
     L_VAL = BV(2048, 32)
     WARP_LANES = BV(32, 32)
-    HDR_BYTES = BV(128, 32)
     SMEM_CAP = BV(48 * 1024, 32)  # 49,152 B
+
+    # Keep the three disjoint bit-width / shift sub-problems (32-bit shift LUT,
+    # 32-bit SMEM budget, 64-bit byte-wise header/lane non-aliasing) in separate
+    # solvers so Z3 bit-blasts each independently instead of combining 32-bit
+    # variable shifts with 64-bit arithmetic in one SAT instance.
 
     # Part A: Normalized symbol counts `1 <= count_s <= 2048`, occurrence `0 <= k < count_s`,
     # `y = count_s + k in [1, 4095]`, `nb_bits = 11 - floor_log2(y)`, `next_base = (y << nb_bits) - 2048`:
     # prove `0 <= next_base < 2048`, `0 <= nb_bits <= 11`, `0 <= next_base + bits < 2048`,
     # bijective 32-bit LUT packing `sym | (nb_bits << 8) | (next_base << 16)`, and 64-bit SHF.R window safety.
+    s_a = z3.Solver()
     count_s = z3.BitVec("count_s", 32)
     k_occ = z3.BitVec("k_occ", 32)
     sym = z3.BitVec("sym", 32)
@@ -1676,11 +1681,11 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
     bit_off = z3.BitVec("bit_off", 32)
     raw_init_u16 = z3.BitVec("raw_init_u16", 32)
 
-    s.add(z3.UGE(count_s, BV(1, 32)), z3.ULE(count_s, L_VAL))
-    s.add(z3.ULT(k_occ, count_s))
-    s.add(z3.ULT(sym, BV(256, 32)))
-    s.add(z3.ULT(bit_off, BV(32, 32)))
-    s.add(z3.ULT(raw_init_u16, BV(65536, 32)))
+    s_a.add(z3.UGE(count_s, BV(1, 32)), z3.ULE(count_s, L_VAL))
+    s_a.add(z3.ULT(k_occ, count_s))
+    s_a.add(z3.ULT(sym, BV(256, 32)))
+    s_a.add(z3.ULT(bit_off, BV(32, 32)))
+    s_a.add(z3.ULT(raw_init_u16, BV(65536, 32)))
 
     y = count_s + k_occ
     floor_log2 = BV(0, 32)
@@ -1688,7 +1693,7 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
         floor_log2 = z3.If(z3.UGE(y, BV(1 << b, 32)), BV(b, 32), floor_log2)
     nb_bits = BV(11, 32) - floor_log2
     next_base = (y << nb_bits) - L_VAL
-    s.add(z3.ULT(bits, BV(1, 32) << nb_bits))
+    s_a.add(z3.ULT(bits, BV(1, 32) << nb_bits))
 
     next_state = next_base + bits
     entry = sym | (nb_bits << BV(8, 32)) | (next_base << BV(16, 32))
@@ -1700,26 +1705,31 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
     next_bit_off = bit_off + nb_bits
     wrapped_bit_off = z3.If(z3.UGE(next_bit_off, BV(32, 32)), next_bit_off - BV(32, 32), next_bit_off)
 
-    part_a_bug = z3.Or(
-        z3.UGT(nb_bits, BV(11, 32)),
-        z3.UGE(next_base, L_VAL),
-        z3.UGE(next_state, L_VAL),
-        (sym & (nb_bits << BV(8, 32))) != ZERO,
-        (sym & (next_base << BV(16, 32))) != ZERO,
-        ((nb_bits << BV(8, 32)) & (next_base << BV(16, 32))) != ZERO,
-        dec_sym != sym,
-        dec_nb != nb_bits,
-        dec_base != next_base,
-        z3.UGE(masked_init, L_VAL),
-        z3.And(z3.ULT(raw_init_u16, L_VAL), masked_init != raw_init_u16),
-        z3.UGE(next_bit_off, BV(64, 32)),
-        z3.UGE(wrapped_bit_off, BV(32, 32)),
+    s_a.add(
+        z3.Or(
+            z3.UGT(nb_bits, BV(11, 32)),
+            z3.UGE(next_base, L_VAL),
+            z3.UGE(next_state, L_VAL),
+            (sym & (nb_bits << BV(8, 32))) != ZERO,
+            (sym & (next_base << BV(16, 32))) != ZERO,
+            ((nb_bits << BV(8, 32)) & (next_base << BV(16, 32))) != ZERO,
+            dec_sym != sym,
+            dec_nb != nb_bits,
+            dec_base != next_base,
+            z3.UGE(masked_init, L_VAL),
+            z3.And(z3.ULT(raw_init_u16, L_VAL), masked_init != raw_init_u16),
+            z3.UGE(next_bit_off, BV(64, 32)),
+            z3.UGE(wrapped_bit_off, BV(32, 32)),
+        )
     )
+    if s_a.check() != z3.unsat:
+        raise AssertionError(f"TansWarpTableSmemAndLaneOffsets Part A failed: {s_a.model()}")
 
     # Part B: SMEM budget (`<= 48 KB = 49,152 B`) across all QTIP tANS `bits_x2 in 4..=10` kernels
     # (`8 KB` `sTans[2048]` + `4 KB` `sLUT4` + tile buffers in `qwen4_qtip_moe_ext.cu`).
+    s_b = z3.Solver()
     bits_x2 = z3.BitVec("bits_x2", 32)
-    s.add(z3.UGE(bits_x2, BV(4, 32)), z3.ULE(bits_x2, BV(10, 32)))
+    s_b.add(z3.UGE(bits_x2, BV(4, 32)), z3.ULE(bits_x2, BV(10, 32)))
     smem_tans = BV(2048 * 4, 32)      # 8,192 B (8 KB)
     smem_lut4 = BV(256 * 4 * 4, 32)   # 4,096 B
     smem_sW = BV(4 * 32 * 8 * 4, 32)  # 4,096 B
@@ -1734,15 +1744,20 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
         + smem_sW
         + smem_sB
     )
-    part_b_bug = z3.Or(
-        smem_tans != BV(8192, 32),
-        z3.UGT(smem_stage1, SMEM_CAP),
-        z3.UGT(smem_stage2, SMEM_CAP),
+    s_b.add(
+        z3.Or(
+            smem_tans != BV(8192, 32),
+            z3.UGT(smem_stage1, SMEM_CAP),
+            z3.UGT(smem_stage2, SMEM_CAP),
+        )
     )
+    if s_b.check() != z3.unsat:
+        raise AssertionError(f"TansWarpTableSmemAndLaneOffsets Part B failed: {s_b.model()}")
 
     # Part C: Byte-wise 128 B tile header (`init_state[32]` `[0..64)` + `lane_byte_offsets[32]` `[64..128)`)
     # at arbitrary unaligned `tile_start` (without assuming `tile_start % 2 == 0`),
     # pairwise warp-lane offset non-aliasing, and 8 B tail-pad safe `p32[0..1]` prefetch.
+    s_c = z3.Solver()
     BV64 = lambda v: z3.BitVecVal(v, 64)
     tile_start = z3.BitVec("tile_start", 64)
     tile_end = z3.BitVec("tile_end", 64)
@@ -1754,17 +1769,17 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
     off2_start = z3.BitVec("off2_start", 64)
     off2_end = z3.BitVec("off2_end", 64)
 
-    s.add(z3.ULT(l1, WARP_LANES), z3.ULT(l2, WARP_LANES), z3.ULT(l1, l2))
-    s.add(z3.ULE(tile_start, BV64(1 << 32)), z3.ULE(tile_end, BV64(1 << 32)))
-    s.add(z3.UGE(tile_end, tile_start + BV64(128)))
-    s.add(z3.ULE(tile_end + BV64(8), blob_len))
-    s.add(z3.ULE(blob_len, BV64(1 << 32)))
+    s_c.add(z3.ULT(l1, WARP_LANES), z3.ULT(l2, WARP_LANES), z3.ULT(l1, l2))
+    s_c.add(z3.ULE(tile_start, BV64(1 << 32)), z3.ULE(tile_end, BV64(1 << 32)))
+    s_c.add(z3.UGE(tile_end, tile_start + BV64(128)))
+    s_c.add(z3.ULE(tile_end + BV64(8), blob_len))
+    s_c.add(z3.ULE(blob_len, BV64(1 << 32)))
     payload_start = tile_start + BV64(128)
     payload_len = tile_end - payload_start
-    s.add(z3.ULE(payload_len, BV64(65535)))
+    s_c.add(z3.ULE(payload_len, BV64(65535)))
 
     # Monotonic lane offsets: 0 <= off[l1] <= off[l1+1] <= off[l2] <= off[l2+1] <= payload_len
-    s.add(z3.ULE(off1_start, off1_end), z3.ULE(off1_end, off2_start), z3.ULE(off2_start, off2_end), z3.ULE(off2_end, payload_len))
+    s_c.add(z3.ULE(off1_start, off1_end), z3.ULE(off1_end, off2_start), z3.ULE(off2_start, off2_end), z3.ULE(off2_end, payload_len))
 
     hdr_init_1 = z3.ZeroExt(32, l1) * BV64(2)
     hdr_off_1 = BV64(64) + z3.ZeroExt(32, l1) * BV64(2)
@@ -1788,35 +1803,40 @@ def prove_tans_warp_table_smem_and_lane_offsets() -> ProofResult:
     # Disjointness of non-empty lane spans [off_start, off_end)
     lane_spans_overlap = z3.And(z3.ULT(off1_start, off1_end), z3.ULT(off2_start, off2_end), z3.ULT(off1_start, off2_end), z3.ULT(off2_start, off1_end))
 
-    part_c_bug = z3.Or(
-        z3.ULT(abs_init_1, tile_start),
-        z3.UGT(abs_init_1 + BV64(2), tile_start + BV64(64)),
-        z3.UGT(abs_init_1 + BV64(2), payload_start),
-        z3.ULT(abs_off_1, tile_start + BV64(64)),
-        z3.UGT(abs_off_1 + BV64(2), payload_start),
-        z3.ULT(abs_init_2, tile_start),
-        z3.UGT(abs_init_2 + BV64(2), payload_start),
-        z3.ULT(abs_off_2, tile_start + BV64(64)),
-        z3.UGT(abs_off_2 + BV64(2), payload_start),
-        spans_overlap(abs_init_1, 2, abs_init_2, 2),
-        spans_overlap(abs_off_1, 2, abs_off_2, 2),
-        spans_overlap(abs_init_1, 2, abs_off_1, 2),
-        spans_overlap(abs_init_1, 2, abs_off_2, 2),
-        spans_overlap(abs_init_2, 2, abs_off_1, 2),
-        spans_overlap(abs_init_2, 2, abs_off_2, 2),
-        lane_spans_overlap,
-        z3.UGT(payload_start + off2_end, tile_end),
-        z3.UGT(aligned_p32_1, raw_addr1),
-        z3.ULT(aligned_p32_1, tile_start),
-        z3.UGT(aligned_p32_1 + BV64(8), blob_len),
-        z3.UGT(aligned_p32_2 + BV64(8), blob_len),
+    s_c.add(
+        z3.Or(
+            z3.ULT(abs_init_1, tile_start),
+            z3.UGT(abs_init_1 + BV64(2), tile_start + BV64(64)),
+            z3.UGT(abs_init_1 + BV64(2), payload_start),
+            z3.ULT(abs_off_1, tile_start + BV64(64)),
+            z3.UGT(abs_off_1 + BV64(2), payload_start),
+            z3.ULT(abs_init_2, tile_start),
+            z3.UGT(abs_init_2 + BV64(2), payload_start),
+            z3.ULT(abs_off_2, tile_start + BV64(64)),
+            z3.UGT(abs_off_2 + BV64(2), payload_start),
+            spans_overlap(abs_init_1, 2, abs_init_2, 2),
+            spans_overlap(abs_off_1, 2, abs_off_2, 2),
+            spans_overlap(abs_init_1, 2, abs_off_1, 2),
+            spans_overlap(abs_init_1, 2, abs_off_2, 2),
+            spans_overlap(abs_init_2, 2, abs_off_1, 2),
+            spans_overlap(abs_init_2, 2, abs_off_2, 2),
+            lane_spans_overlap,
+            z3.UGT(payload_start + off2_end, tile_end),
+            z3.UGT(aligned_p32_1, raw_addr1),
+            z3.ULT(aligned_p32_1, tile_start),
+            z3.UGT(aligned_p32_1 + BV64(8), blob_len),
+            z3.UGT(aligned_p32_2 + BV64(8), blob_len),
+        )
     )
+    if s_c.check() != z3.unsat:
+        raise AssertionError(f"TansWarpTableSmemAndLaneOffsets Part C failed: {s_c.model()}")
 
-    s.add(z3.Or(part_a_bug, part_b_bug, part_c_bug))
-    return _assert_unsat(
-        s,
-        "TansWarpTableSmemAndLaneOffsets",
-        "forall tANS R=11 L=2048 tables, bits_x2 in 4..=10, 32 warp lanes, unaligned tile_start: 0<=next_state<2048, SMEM<=48KB (8KB LUT), byte-wise 128B header + lane spans are non-aliasing inside [tile_start, tile_start+128), and 8B tail pad keeps aligned SHF.R loads in-bounds",
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    return ProofResult(
+        name="TansWarpTableSmemAndLaneOffsets",
+        status="PROVED (UNSAT)",
+        elapsed_ms=round(elapsed_ms, 2),
+        statement="forall tANS R=11 L=2048 tables, bits_x2 in 4..=10, 32 warp lanes, unaligned tile_start: 0<=next_state<2048, SMEM<=48KB (8KB LUT), byte-wise 128B header + lane spans are non-aliasing inside [tile_start, tile_start+128), and 8B tail pad keeps aligned SHF.R loads in-bounds",
     )
 
 
@@ -2118,8 +2138,10 @@ def prove_quant_draft_exact_verify_marginal_and_qrow_m16() -> ProofResult:
     """Theorem 23 (Theorem #25): Exact target marginal (KL=0.0000) under Leviathan coupling & M=16 q_row non-aliasing."""
     t0 = time.perf_counter()
 
-    # Part A1 (pure Real): single-step Leviathan maximal coupling exact marginal (KL = 0.0000)
-    # between fast-quant draft `p_draft` (q) and exact-dense verify `p_target` (p).
+    # Part A1 (pure Real, quadratic QF_NRA): single-step Leviathan maximal coupling
+    # exact marginal (KL = 0.0000) between fast-quant draft `p_draft` (q) and
+    # exact-dense verify `p_target` (p). Kept separate from Part A2 so Z3 5.4+
+    # solves degree-2 QF_NRA in ~150 ms instead of degree-3 20-variable CAD blowup.
     s_real = z3.Solver()
     V = 4
     p0 = [z3.Real(f"p_{v}") for v in range(V)]
@@ -2145,33 +2167,46 @@ def prove_quant_draft_exact_verify_marginal_and_qrow_m16() -> ProofResult:
         s_real.add(z3.If(z0 > 0, res0[v] * z0 == r0_raw[v], res0[v] == 0))
     emit0 = [z3.If(z0 > 0, q0[v] * a0[v] + rej0 * res0[v], q0[v] * a0[v]) for v in range(V)]
 
-    # Part A2 (2-step conditional autoregressive coupling over step-0 and step-1 target p1):
-    # given step-1 coupling satisfies emit1[w] == p1[w] by A1, verify the 2-step joint
-    # `q0[u]*a0[u]*p1[w] + rej0*res0[u]*p1[w]` equals `p0[u]*p1[w]` for every (u, w).
-    p1 = [z3.Real(f"p1_{v}") for v in range(V)]
-    for v in range(V):
-        s_real.add(p1[v] >= 0)
-    s_real.add(z3.Sum(p1) == 1)
-
-    joint_bugs = []
-    for u in range(V):
-        step0_acc = q0[u] * a0[u]
-        step0_res = z3.If(z0 > 0, rej0 * res0[u], z3.RealVal(0))
-        for w in range(V):
-            joint_emit = step0_acc * p1[w] + step0_res * p1[w]
-            joint_bugs.append(joint_emit != p0[u] * p1[w])
-
     s_real.add(
         z3.Or(
             rej0 != z0,
             *[z3.Or(a0[v] < 0, a0[v] > 1) for v in range(V)],
             *[emit0[v] != p0[v] for v in range(V)],
-            *joint_bugs,
         )
     )
     res_real = s_real.check()
     if res_real != z3.unsat:
-        raise AssertionError(f"QuantDraftExactVerifyMarginalAndQRowM16 Real check failed: {s_real.model()}")
+        raise AssertionError(f"QuantDraftExactVerifyMarginalAndQRowM16 Real step-0 check failed: {s_real.model()}")
+
+    # Part A2 (compositional 2-step conditional autoregressive coupling):
+    # Combining the proved Step-0 lemma `step0_acc[u] + step0_res[u] == p0[u]`
+    # with any Step-1 target simplex `p1` (which also satisfies `emit1[w] == p1[w]` by A1),
+    # prove the 2-step joint equals `p0[u] * p1[w]`, marginalizes to `p0[u]`, and sums to 1.
+    s_joint = z3.Solver()
+    jp0 = [z3.Real(f"jp0_{v}") for v in range(V)]
+    jp1 = [z3.Real(f"jp1_{v}") for v in range(V)]
+    s0_acc = [z3.Real(f"s0_acc_{v}") for v in range(V)]
+    s0_res = [z3.Real(f"s0_res_{v}") for v in range(V)]
+    for v in range(V):
+        s_joint.add(jp0[v] >= 0, jp1[v] >= 0, s0_acc[v] >= 0, s0_res[v] >= 0)
+        s_joint.add(s0_acc[v] + s0_res[v] == jp0[v])
+    s_joint.add(z3.Sum(jp0) == 1, z3.Sum(jp1) == 1)
+
+    joint_entries = []
+    joint_bugs = []
+    for u in range(V):
+        row_u = []
+        for w in range(V):
+            joint_emit = s0_acc[u] * jp1[w] + s0_res[u] * jp1[w]
+            row_u.append(joint_emit)
+            joint_entries.append(joint_emit)
+            joint_bugs.append(joint_emit != jp0[u] * jp1[w])
+        joint_bugs.append(z3.Sum(row_u) != jp0[u])
+    joint_bugs.append(z3.Sum(joint_entries) != 1)
+    s_joint.add(z3.Or(*joint_bugs))
+    res_joint = s_joint.check()
+    if res_joint != z3.unsat:
+        raise AssertionError(f"QuantDraftExactVerifyMarginalAndQRowM16 2-step joint check failed: {s_joint.model()}")
 
     # Part B (pure BitVec 32): M=16 `q_row` stride non-aliasing (`QROW_STRIDE=16`, `REJECTION_Q_STRIDE=20`,
     # `REJECTION_Q_ROW_CAP=1024`, `REJECTION_BONUS_Q_ROW_IDX=0xFFFF`, `REJECTION_Q_BUF_BYTES=163840`).

@@ -13,6 +13,24 @@
 #include <cuda_bf16.h>
 #include <cuda_fp8.h>
 
+#ifndef ATLAS_MMA_FP8_UNIT_M16N8K32
+#if (__CUDA_ARCH__ >= 1200)
+#define ATLAS_MMA_FP8_UNIT_M16N8K32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3) \
+    asm volatile("mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32.row.col.f32.e4m3.e4m3.f32.ue8m0 " \
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13},{%14},{0,0},{%14},{0,0};" \
+        :"=f"(d0),"=f"(d1),"=f"(d2),"=f"(d3) \
+        :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1), \
+         "f"(c0),"f"(c1),"f"(c2),"f"(c3),"r"(0x7fu))
+#else
+#define ATLAS_MMA_FP8_UNIT_M16N8K32(d0, d1, d2, d3, a0, a1, a2, a3, b0, b1, c0, c1, c2, c3) \
+    asm volatile("mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
+        "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
+        :"=f"(d0),"=f"(d1),"=f"(d2),"=f"(d3) \
+        :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1), \
+         "f"(c0),"f"(c1),"f"(c2),"f"(c3))
+#endif
+#endif
+
 #define M_TILE 64
 #define N_TILE_SM 64
 #define N_TILE_LG 128
@@ -366,15 +384,10 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable_t(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8[nc][4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8[nc][16 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]), \
-                 "=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a0),"r"(a1),"r"(a2),"r"(a3), \
-                 "r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]), \
-                 "f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a0, a1, a2, a3, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
     } while(0)
 
@@ -621,12 +634,10 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable_t_k64(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8_k64[nc][4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8_k64[nc][16 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]),"=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]),"f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a0, a1, a2, a3, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
         unsigned int a4 = moe_bf16x4_to_e4m3x4(&sA[fr0 * ast64 + 32 + tid * 4]); \
         unsigned int a5 = moe_bf16x4_to_e4m3x4(&sA[fr1 * ast64 + 32 + tid * 4]); \
@@ -637,12 +648,10 @@ extern "C" __global__ void moe_w4a16_grouped_gemm_ptrtable_t_k64(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8_k64[nc][32 + 4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8_k64[nc][48 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]),"=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a4),"r"(a5),"r"(a6),"r"(a7),"r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]),"f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a4, a5, a6, a7, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
     } while(0)
 
@@ -876,12 +885,10 @@ extern "C" __global__ void moe_w4a16_fused_gate_up_t_k64(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8_fgu64[nc][4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8_fgu64[nc][16 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]),"=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a0),"r"(a1),"r"(a2),"r"(a3),"r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]),"f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a0, a1, a2, a3, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
         unsigned int a4 = moe_bf16x4_to_e4m3x4(&sA[fr0 * ast_fgu64 + 32 + tid * 4]); \
         unsigned int a5 = moe_bf16x4_to_e4m3x4(&sA[fr1 * ast_fgu64 + 32 + tid * 4]); \
@@ -892,12 +899,10 @@ extern "C" __global__ void moe_w4a16_fused_gate_up_t_k64(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8_fgu64[nc][32 + 4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8_fgu64[nc][48 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]),"=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a4),"r"(a5),"r"(a6),"r"(a7),"r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]),"f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a4, a5, a6, a7, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
     } while(0)
 
@@ -1118,15 +1123,10 @@ extern "C" __global__ void moe_w4a16_fused_gate_up_t(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B_fp8[nc][4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B_fp8[nc][16 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]), \
-                 "=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a0),"r"(a1),"r"(a2),"r"(a3), \
-                 "r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]), \
-                 "f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a0, a1, a2, a3, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
     } while(0)
 
@@ -1316,15 +1316,10 @@ extern "C" __global__ void moe_fp8_grouped_gemm_ptrtable_t(
             unsigned int nc = nt * 8 + group_id; \
             unsigned int b0 = *(const unsigned int*)&smem_B2_fp8[nc][4 * tid]; \
             unsigned int b1 = *(const unsigned int*)&smem_B2_fp8[nc][16 + 4 * tid]; \
-            asm volatile( \
-                "mma.sync.aligned.m16n8k32.row.col.f32.e4m3.e4m3.f32 " \
-                "{%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};" \
-                :"=f"(acc[nt][0]),"=f"(acc[nt][1]), \
-                 "=f"(acc[nt][2]),"=f"(acc[nt][3]) \
-                :"r"(a0),"r"(a1),"r"(a2),"r"(a3), \
-                 "r"(b0),"r"(b1), \
-                 "f"(acc[nt][0]),"f"(acc[nt][1]), \
-                 "f"(acc[nt][2]),"f"(acc[nt][3])); \
+            ATLAS_MMA_FP8_UNIT_M16N8K32( \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3], \
+                a0, a1, a2, a3, b0, b1, \
+                acc[nt][0], acc[nt][1], acc[nt][2], acc[nt][3]); \
         } \
     } while(0)
 

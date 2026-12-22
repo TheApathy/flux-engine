@@ -428,6 +428,10 @@ pub enum EntryCommand {
     Switch(crate::main_modules::switch_cmd::SwitchArgs),
     /// Offload the currently loaded model to 0 GiB idle while keeping the server alive.
     Offload(crate::main_modules::switch_cmd::OffloadArgs),
+    /// Exhaustively verify checkpoint weights, emit a SHA-256 Merkle certificate, or verify offline.
+    VerifyWeights(crate::main_modules::verify_weights::VerifyWeightsArgs),
+    /// Verify a `flux.inference_receipt.v1` JSON proof-carrying inference receipt offline.
+    VerifyReceipt(crate::main_modules::verify_weights::VerifyReceiptArgs),
 }
 
 /// Arguments for the `serve` subcommand.
