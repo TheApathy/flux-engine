@@ -2,7 +2,7 @@
 
 //! `flux-cli verify-weights`: proof-carrying checkpoint verification and Merkle attestation.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
@@ -11,14 +11,21 @@ use std::path::{Component, Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{Context, Result, bail, ensure};
+use ring::digest::{Context as DigestContext, SHA256};
 use serde::Serialize;
 use spark_model::atlas_quant::progressive_bf16::{
     ProgressiveBf16Matrix, TansByteStream, f32_to_bf16_rne,
 };
+use spark_model::atlas_quant::proof_codecs::{
+    DyadicSeriesBf16Matrix, PascalShell16, PascalShell16_24Bit, VoronoiProgressiveBf16Matrix,
+};
 use spark_model::atlas_quant::tans::TANS_TABLE_SIZE;
 use spark_model::atlas_quant::tans_bf16::TansBf16Matrix;
 use spark_model::atlas_quant::tans_fp8::{TANS_FP8_DEFAULT_SCALE_BLOCK, TansFp8Matrix};
-use spark_model::weight_map::{TansLosslessPackReader, TansLosslessPackWriter};
+use spark_model::weight_map::{
+    DecodedTensorDelta, FLXD_SHA256_BYTES, TansLosslessPackReader, TansLosslessPackWriter,
+    VariantDeltaPackReader, VariantDeltaPackWriter, compute_checkpoint_merkle_root,
+};
 use spark_runtime::weights::progressive_store::{
     ProgressiveBacking, ProgressivePackWriter, ProgressiveTensorSpec, ProgressiveWeightStore,
     bf16_bits_to_f32,
@@ -43,6 +50,14 @@ const MAX_SAFETENSORS_HEADER_BYTES: u64 = 64 * 1024 * 1024;
 const PROGRESSIVE_ESCALATION_RATE_10PCT: f64 = 0.10;
 const PROGRESSIVE_PLANE0_MAGIC: &[u8; 4] = b"NVP0";
 const PROGRESSIVE_PLANE1_MAGIC: &[u8; 4] = b"TR16";
+/// Payload rate of `PascalShell16` (40 bits per 16-weight block = `2.50 bpw`).
+const PASCAL_SHELL16_PAYLOAD_BPW: f64 = 2.50;
+/// Effective rate of `PascalShell16_24Bit` per-128 group (`(8 * 24 + 8) / 128 = 1.5625 bpw`).
+const PASCAL_SHELL16_24BIT_PER128_BPW: f64 = 1.5625;
+/// Finite ceiling (dB) reported for noiseless exact-codeword SQNR so JSON stays finite.
+const SQNR_NOISELESS_CAP_DB: f64 = 120.0;
+/// Streaming SHA-256 buffer size for constant-memory Merkle hashing (`4 MiB`).
+const DELTA_HASH_BUF_BYTES: usize = 4 * 1024 * 1024;
 
 /// CLI arguments for `flux-cli verify-weights`.
 #[derive(clap::Args, Debug, Clone, PartialEq)]
@@ -100,11 +115,15 @@ pub struct VerifyWeightsArgs {
     #[arg(long, default_value_t = false, conflicts_with = "verify_cert")]
     pub benchmark_lossless: bool,
 
+    /// Benchmark all four Book-of-Proof codecs (`VoronoiProgressiveBf16Matrix`, `DyadicSeriesBf16Matrix`, `PascalShell16` 40-bit, and `PascalShell16_24Bit` per-128) on 2D BF16 weights.
+    #[arg(long, default_value_t = false, conflicts_with = "verify_cert")]
+    pub benchmark_proof_codecs: bool,
+
     /// Emit a fast metadata-only Single-Spark (128 GiB GB10 UMA) lossless & hybrid setup plan.
     #[arg(long, default_value_t = false)]
     pub spark_plan: bool,
 
-    /// Maximum number of eligible 2D weight tensors to benchmark under `--benchmark-lossless` (`0` = all).
+    /// Maximum number of eligible tensors to benchmark or sample (`0` = all).
     #[arg(long, default_value_t = 0, value_name = "N")]
     pub max_benchmark_tensors: usize,
 
@@ -119,6 +138,24 @@ pub struct VerifyWeightsArgs {
     /// Pack verified 2D BF16 weight tensors into a SHA-256-authenticated `FLXP01` `Progressive-BF16` archive.
     #[arg(long, value_name = "OUT_FLXP", conflicts_with = "verify_cert")]
     pub pack_progressive: Option<PathBuf>,
+
+    /// Base checkpoint directory used when packing a bit-exact `FLXD01` multi-variant weight delta (`--pack-variant-delta`).
+    #[arg(
+        long,
+        value_name = "BASE_DIR",
+        requires = "pack_variant_delta",
+        conflicts_with = "verify_cert"
+    )]
+    pub delta_base: Option<PathBuf>,
+
+    /// Pack a bit-exact SHA-256-authenticated `FLXD01` multi-variant delta archive from `--delta-base` to `MODEL_DIR`.
+    #[arg(
+        long,
+        value_name = "OUT.flxd",
+        requires = "delta_base",
+        conflicts_with = "verify_cert"
+    )]
+    pub pack_variant_delta: Option<PathBuf>,
 
     /// When packing MoE checkpoints (`--pack-*`), include only the non-routed dense spine (attention/GDN/MLA/shared/router/embed/lm_head).
     #[arg(long, default_value_t = false)]
@@ -252,11 +289,137 @@ pub(crate) struct ProgressivePackReport {
     pub bit_diffs: u64,
 }
 
+/// Summary report emitted by `--benchmark-proof-codecs` across 2D `BF16` checkpoint weights.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct ProofCodecsBenchmarkReport {
+    /// Number of 2D `BF16` tensors (`K % 16 == 0`) verified with `VoronoiProgressiveBf16Matrix`.
+    pub voronoi_tensors_tested: usize,
+    /// Total `BF16` elements benchmarked with `VoronoiProgressiveBf16Matrix`.
+    pub voronoi_total_elements: u64,
+    /// Total uncompressed raw `BF16` bytes (`2 B/element`) across Voronoi-tested tensors.
+    pub voronoi_raw_bytes: u64,
+    /// Total Voronoi Plane 0 (`NVFP4`) bytes across tested tensors.
+    pub voronoi_plane0_bytes: u64,
+    /// Total Voronoi Plane 1 (zero-`tANS` truncated-binary + row offsets) bytes across tested tensors.
+    pub voronoi_plane1_bytes: u64,
+    /// Combined Voronoi Plane 0 + Plane 1 bytes across tested tensors.
+    pub voronoi_total_bytes: u64,
+    /// Aggregate Voronoi Plane 0 storage rate in bits per weight.
+    pub voronoi_plane0_bpw: f64,
+    /// Aggregate Voronoi Plane 1 storage rate in bits per weight.
+    pub voronoi_plane1_bpw: f64,
+    /// Aggregate Voronoi total storage rate in bits per weight (`Plane0 + Plane1`).
+    pub voronoi_total_bpw: f64,
+    /// Percentage storage savings of Voronoi total rate vs uncompressed 16-bit BF16.
+    pub voronoi_savings_vs_bf16_pct: f64,
+    /// Aggregate Voronoi compression ratio (`voronoi_raw_bytes / voronoi_total_bytes`).
+    pub voronoi_compression_ratio: f64,
+    /// Total differing bits across full decode + `decode_row(0)` / `decode_row(rows - 1)` spot-checks (must be `0`).
+    pub voronoi_bit_diffs: u64,
+    /// Number of random-access `decode_row` calls verified (`row 0` and `row rows - 1` per tensor).
+    pub voronoi_rows_spot_checked: usize,
+
+    /// Number of 2D `BF16` tensors (`K % 32 == 0`) verified with `DyadicSeriesBf16Matrix`.
+    pub dyadic_tensors_tested: usize,
+    /// Total `BF16` elements benchmarked with `DyadicSeriesBf16Matrix`.
+    pub dyadic_total_elements: u64,
+    /// Aggregate Dyadic Stage 0 (`exp_tANS + 3b s_m0`) storage rate in bits per weight.
+    pub dyadic_stage0_bpw: f64,
+    /// Aggregate Dyadic cumulative Stage 0 + Stage 1 (`+2b m1`) storage rate in bits per weight.
+    pub dyadic_stage1_cum_bpw: f64,
+    /// Aggregate Dyadic lossless Stage 0 + Stage 1 + Stage 2 (`+3b m2`) storage rate in bits per weight.
+    pub dyadic_total_bpw: f64,
+    /// Aggregate Dyadic Stage 0 relative L2 reconstruction error (`||W - W_s0||_2 / ||W||_2`).
+    pub dyadic_stage0_rel_l2: f64,
+    /// Aggregate Dyadic Stage 1 relative L2 reconstruction error (`||W - W_s1||_2 / ||W||_2`).
+    pub dyadic_stage1_rel_l2: f64,
+    /// Aggregate Stage-1 / Stage-0 L2 contraction ratio (`dyadic_stage1_rel_l2 / dyadic_stage0_rel_l2`).
+    pub dyadic_contraction_ratio: f64,
+    /// Total differing bits observed during `DyadicSeriesBf16Matrix::reconstruct_exact` (must be `0`).
+    pub dyadic_bit_diffs: u64,
+
+    /// Number of 2D `BF16` tensors (`K % 16 == 0`) quantized with `PascalShell16` (`2.50 bpw`, 40-bit).
+    pub pascal40_tensors_tested: usize,
+    /// Total 16-weight blocks quantized and E2M1-nibble-verified with `PascalShell16`.
+    pub pascal40_blocks_tested: u64,
+    /// Payload storage rate for `PascalShell16` (`2.50 bpw`).
+    pub pascal40_payload_bpw: f64,
+    /// Measured SQNR (dB) of `PascalShell16` across benchmarked BF16 weights.
+    pub pascal40_sqnr_db: f64,
+    /// Total invalid or non-canonical E2M1 nibbles observed for `PascalShell16` (must be `0`).
+    pub pascal40_invalid_nibbles: u64,
+
+    /// Number of 2D `BF16` tensors (`K % 128 == 0`) quantized with `PascalShell16_24Bit` (`1.5625 bpw`, 24-bit per-128).
+    pub pascal24_tensors_tested: usize,
+    /// Total 128-weight groups quantized and E2M1-nibble-verified with `PascalShell16_24Bit`.
+    pub pascal24_groups_tested: u64,
+    /// Effective per-128 storage rate for `PascalShell16_24Bit` (`1.5625 bpw`).
+    pub pascal24_effective_bpw: f64,
+    /// Measured SQNR (dB) of `PascalShell16_24Bit` across benchmarked BF16 weights.
+    pub pascal24_sqnr_db: f64,
+    /// Total invalid or non-canonical E2M1 nibbles observed for `PascalShell16_24Bit` (must be `0`).
+    pub pascal24_invalid_nibbles: u64,
+
+    /// Number of checkpoint tensors skipped (auxiliary scales, NVMe-offloaded embeds, non-2D, non-BF16, or `K % 16 != 0`).
+    pub tensors_skipped: usize,
+    /// Configured tensor sampling cap (`0` = all eligible tensors).
+    pub max_benchmark_tensors: usize,
+    /// `true` if benchmarking stopped early after hitting `max_benchmark_tensors`.
+    pub reached_tensor_limit: bool,
+}
+
+/// Summary report emitted by `--pack-variant-delta` + `--delta-base` (`FLXD01`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub(crate) struct VariantDeltaPackSummary {
+    /// Output `FLXD01` archive path.
+    pub output_path: String,
+    /// Base checkpoint display name bound into the `FLXD01` header.
+    pub base_model: String,
+    /// Target variant checkpoint display name bound into the `FLXD01` header.
+    pub target_model: String,
+    /// Canonical lowercase 64-hex SHA-256 Merkle root of the base checkpoint.
+    pub base_merkle_root: String,
+    /// Canonical lowercase 64-hex SHA-256 Merkle root of the target checkpoint.
+    pub target_merkle_root: String,
+    /// Total matched tensors written into the `FLXD01` archive.
+    pub tensors_total: usize,
+    /// Matched tensors identical bit-for-bit (`0` payload bytes stored).
+    pub tensors_identical: usize,
+    /// Matched tensors compressed via modular ZigZag + `tANS` delta.
+    pub tensors_modular_delta: usize,
+    /// Matched tensors stored via uncompressed `RawReplace` fallback.
+    pub tensors_raw_replace: usize,
+    /// Unmatched, empty, or filtered tensors skipped during packing.
+    pub tensors_skipped: usize,
+    /// Total logical weight elements across packed entries.
+    pub total_elements: u64,
+    /// Sum of uncompressed target tensor bytes across packed entries.
+    pub target_raw_bytes: u64,
+    /// Sum of compressed delta payload bytes (excluding archive framing and directory).
+    pub delta_payload_bytes: u64,
+    /// Final on-disk `FLXD01` archive byte length.
+    pub delta_packed_bytes: u64,
+    /// End-to-end compression ratio (`target_raw_bytes / delta_packed_bytes`).
+    pub compression_ratio: f64,
+    /// Effective on-disk delta storage rate in bits per logical weight (`delta_packed_bytes * 8.0 / total_elements`).
+    pub effective_bpw: f64,
+    /// Total differing bits observed during post-pack `FLXD01` round-trip verification (must be `0`).
+    pub bit_diffs_verified: u64,
+}
+
 #[derive(Debug, Serialize)]
 struct SparkPlanJsonOutput {
     mode: &'static str,
     elapsed_secs: f64,
     spark_plan: SingleSparkPlan,
+}
+
+#[derive(Debug, Serialize)]
+struct VariantDeltaOnlyJsonOutput {
+    mode: &'static str,
+    verified: bool,
+    elapsed_secs: f64,
+    pack_variant_delta: VariantDeltaPackSummary,
 }
 
 #[derive(Debug, Serialize)]
@@ -273,11 +436,15 @@ struct VerifyWeightsJsonOutput {
     #[serde(skip_serializing_if = "Option::is_none")]
     lossless_benchmark: Option<LosslessBenchmarkReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    proof_codecs_benchmark: Option<ProofCodecsBenchmarkReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pack_tans_bf16: Option<TansPackReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pack_tans_fp8: Option<TansPackReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pack_progressive: Option<ProgressivePackReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pack_variant_delta: Option<VariantDeltaPackSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     spark_plan: Option<SingleSparkPlan>,
 }
@@ -379,6 +546,10 @@ pub(crate) fn run_verify_receipt(args: VerifyReceiptArgs) -> Result<()> {
 pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
     let start = Instant::now();
 
+    if args.pack_variant_delta.is_some() != args.delta_base.is_some() {
+        bail!("--pack-variant-delta and --delta-base must be provided together");
+    }
+
     // Fast metadata-only Single-Spark setup planner: runs in <100ms even on 300B checkpoints
     // when no full-checkpoint verification, benchmark, or packing flag is requested.
     let spark_plan_only = args.spark_plan
@@ -387,9 +558,11 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         && args.reference.is_none()
         && args.extract_eym_sidecar.is_none()
         && !args.benchmark_lossless
+        && !args.benchmark_proof_codecs
         && args.pack_tans_bf16.is_none()
         && args.pack_tans_fp8.is_none()
         && args.pack_progressive.is_none()
+        && args.pack_variant_delta.is_none()
         && !args.fail_on_ftz_risk;
 
     if spark_plan_only {
@@ -409,6 +582,64 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
             );
         } else {
             print!("{}", format_single_spark_plan(&plan));
+        }
+        return Ok(());
+    }
+
+    // Fast standalone FLXD01 multi-variant delta packing: avoids a redundant full-checkpoint
+    // attestation scan when no certificate, benchmark, or other pack output was requested.
+    let pack_variant_delta_only = args.pack_variant_delta.is_some()
+        && args.output.is_none()
+        && args.verify_cert.is_none()
+        && args.reference.is_none()
+        && args.extract_eym_sidecar.is_none()
+        && !args.benchmark_lossless
+        && !args.benchmark_proof_codecs
+        && args.pack_tans_bf16.is_none()
+        && args.pack_tans_fp8.is_none()
+        && args.pack_progressive.is_none()
+        && !args.spark_plan
+        && !args.fail_on_ftz_risk;
+
+    if pack_variant_delta_only {
+        let base_dir = args
+            .delta_base
+            .as_deref()
+            .context("--pack-variant-delta requires --delta-base <BASE_DIR>")?;
+        let out_path = args
+            .pack_variant_delta
+            .as_deref()
+            .context("--pack-variant-delta requires <OUT.flxd>")?;
+        let summary = pack_checkpoint_variant_delta(
+            base_dir,
+            &args.model_dir,
+            out_path,
+            args.max_benchmark_tensors,
+            args.pack_dense_spine_only,
+        )?;
+        let elapsed_secs = start.elapsed().as_secs_f64();
+        if args.json {
+            let payload = VariantDeltaOnlyJsonOutput {
+                mode: "pack_variant_delta",
+                verified: true,
+                elapsed_secs,
+                pack_variant_delta: summary,
+            };
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .context("failed to serialize --pack-variant-delta JSON output")?
+            );
+        } else {
+            let mut rendered = String::with_capacity(512);
+            let _ = writeln!(rendered, "Flux Variant Delta Pack — VERIFIED (FLXD01)");
+            let _ = writeln!(
+                rendered,
+                "===================================================="
+            );
+            let _ = writeln!(rendered, "Elapsed:       {elapsed_secs:.2}s");
+            append_variant_delta_pack_summary(&mut rendered, &summary);
+            print!("{rendered}");
         }
         return Ok(());
     }
@@ -442,9 +673,11 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
                 cert: &cert,
                 eym_sidecar: None,
                 lossless_benchmark: None,
+                proof_codecs_benchmark: None,
                 pack_tans_bf16: None,
                 pack_tans_fp8: None,
                 pack_progressive: None,
+                pack_variant_delta: None,
                 spark_plan,
                 elapsed_secs,
                 throughput,
@@ -493,6 +726,16 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         None
     };
 
+    let proof_codecs_benchmark = if args.benchmark_proof_codecs {
+        Some(benchmark_proof_codecs_checkpoint_with_limit(
+            &args.model_dir,
+            &shard_names,
+            args.max_benchmark_tensors,
+        )?)
+    } else {
+        None
+    };
+
     let pack_tans_bf16 = if let Some(out_path) = &args.pack_tans_bf16 {
         Some(pack_checkpoint_tans_bf16(
             &args.model_dir,
@@ -526,6 +769,17 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
         None
     };
 
+    let pack_variant_delta = match (&args.delta_base, &args.pack_variant_delta) {
+        (Some(base_dir), Some(out_path)) => Some(pack_checkpoint_variant_delta(
+            base_dir,
+            &args.model_dir,
+            out_path,
+            args.max_benchmark_tensors,
+            args.pack_dense_spine_only,
+        )?),
+        _ => None,
+    };
+
     let spark_plan = if args.spark_plan {
         let spec = scan_checkpoint_for_spark_plan(&args.model_dir)?;
         Some(plan_single_spark_setup(&spec))
@@ -556,9 +810,11 @@ pub(crate) fn run(args: VerifyWeightsArgs) -> Result<()> {
             cert: &cert,
             eym_sidecar,
             lossless_benchmark,
+            proof_codecs_benchmark,
             pack_tans_bf16,
             pack_tans_fp8,
             pack_progressive,
+            pack_variant_delta,
             spark_plan,
             elapsed_secs,
             throughput,
@@ -573,9 +829,11 @@ struct OutputPayload<'a> {
     cert: &'a WeightAttestationCertificate,
     eym_sidecar: Option<EymSidecarReport>,
     lossless_benchmark: Option<LosslessBenchmarkReport>,
+    proof_codecs_benchmark: Option<ProofCodecsBenchmarkReport>,
     pack_tans_bf16: Option<TansPackReport>,
     pack_tans_fp8: Option<TansPackReport>,
     pack_progressive: Option<ProgressivePackReport>,
+    pack_variant_delta: Option<VariantDeltaPackSummary>,
     spark_plan: Option<SingleSparkPlan>,
     elapsed_secs: f64,
     throughput: f64,
@@ -593,9 +851,11 @@ fn emit_output(payload: OutputPayload<'_>, json: bool) -> Result<()> {
             certificate: payload.cert.clone(),
             eym_sidecar: payload.eym_sidecar,
             lossless_benchmark: payload.lossless_benchmark,
+            proof_codecs_benchmark: payload.proof_codecs_benchmark,
             pack_tans_bf16: payload.pack_tans_bf16,
             pack_tans_fp8: payload.pack_tans_fp8,
             pack_progressive: payload.pack_progressive,
+            pack_variant_delta: payload.pack_variant_delta,
             spark_plan: payload.spark_plan,
         };
         println!(
@@ -613,6 +873,9 @@ fn emit_output(payload: OutputPayload<'_>, json: bool) -> Result<()> {
             payload.throughput,
             payload.output_path.as_deref(),
         );
+        if let Some(bench) = payload.proof_codecs_benchmark.as_ref() {
+            append_proof_codecs_benchmark_summary(&mut rendered, bench);
+        }
         if let Some(pack) = payload.pack_tans_bf16.as_ref() {
             append_tans_pack_summary(&mut rendered, "Packed tANS-BF16 (FLXL01)", pack);
         }
@@ -621,6 +884,9 @@ fn emit_output(payload: OutputPayload<'_>, json: bool) -> Result<()> {
         }
         if let Some(pack) = payload.pack_progressive.as_ref() {
             append_progressive_pack_summary(&mut rendered, pack);
+        }
+        if let Some(pack) = payload.pack_variant_delta.as_ref() {
+            append_variant_delta_pack_summary(&mut rendered, pack);
         }
         if let Some(plan) = payload.spark_plan.as_ref() {
             let _ = writeln!(rendered);
@@ -1085,6 +1351,948 @@ pub(crate) fn benchmark_lossless_checkpoint_with_limit(
         max_benchmark_tensors,
         reached_tensor_limit,
     })
+}
+
+fn is_canonical_pascal_e2m1_nibble(nib: u8) -> bool {
+    nib < 16 && nib != 0x08 && (nib & 0x07) <= 5
+}
+
+fn compute_sqnr_db(signal_energy: f64, noise_energy: f64) -> f64 {
+    if signal_energy <= 0.0 {
+        return 0.0;
+    }
+    if noise_energy <= 0.0 {
+        return SQNR_NOISELESS_CAP_DB;
+    }
+    (10.0 * (signal_energy / noise_energy).log10()).min(SQNR_NOISELESS_CAP_DB)
+}
+
+/// Scan verified checkpoint shards and benchmark all four Book-of-Proof codecs
+/// (`VoronoiProgressiveBf16Matrix`, `DyadicSeriesBf16Matrix`, `PascalShell16` 40-bit,
+/// and `PascalShell16_24Bit` 24-bit per-128) across eligible 2D `BF16` weight tensors.
+#[cfg(test)]
+pub(crate) fn benchmark_proof_codecs_checkpoint(
+    model_dir: &Path,
+    shard_names: &[&str],
+) -> Result<ProofCodecsBenchmarkReport> {
+    benchmark_proof_codecs_checkpoint_with_limit(model_dir, shard_names, 0)
+}
+
+/// Scan verified checkpoint shards and benchmark all four Book-of-Proof codecs across up to
+/// `max_benchmark_tensors` eligible 2D `BF16` weight tensors (`0` = all tensors), skipping
+/// auxiliary scales and NVMe-offloaded `engram`/`ple_embedding` tables.
+pub(crate) fn benchmark_proof_codecs_checkpoint_with_limit(
+    model_dir: &Path,
+    shard_names: &[&str],
+    max_benchmark_tensors: usize,
+) -> Result<ProofCodecsBenchmarkReport> {
+    let mut voronoi_tensors_tested = 0usize;
+    let mut voronoi_total_elements = 0u64;
+    let mut voronoi_raw_bytes = 0u64;
+    let mut voronoi_plane0_bytes = 0u64;
+    let mut voronoi_plane1_bytes = 0u64;
+    let mut voronoi_bit_diffs = 0u64;
+    let mut voronoi_rows_spot_checked = 0usize;
+
+    let mut dyadic_tensors_tested = 0usize;
+    let mut dyadic_total_elements = 0u64;
+    let mut dyadic_stage0_bits = 0.0_f64;
+    let mut dyadic_stage1_cum_bits = 0.0_f64;
+    let mut dyadic_total_bits = 0.0_f64;
+    let mut dyadic_signal_energy = 0.0_f64;
+    let mut dyadic_stage0_error_energy = 0.0_f64;
+    let mut dyadic_stage1_error_energy = 0.0_f64;
+    let mut dyadic_bit_diffs = 0u64;
+
+    let mut pascal40_tensors_tested = 0usize;
+    let mut pascal40_blocks_tested = 0u64;
+    let mut pascal40_signal_energy = 0.0_f64;
+    let mut pascal40_noise_energy = 0.0_f64;
+    let mut pascal40_invalid_nibbles = 0u64;
+
+    let mut pascal24_tensors_tested = 0usize;
+    let mut pascal24_groups_tested = 0u64;
+    let mut pascal24_signal_energy = 0.0_f64;
+    let mut pascal24_noise_energy = 0.0_f64;
+    let mut pascal24_invalid_nibbles = 0u64;
+
+    let mut tensors_skipped = 0usize;
+    let mut benchmarked_tensors = 0usize;
+    let mut reached_tensor_limit = false;
+
+    'shards: for &shard_name in shard_names {
+        let shard = parse_shard_header(model_dir, shard_name)?;
+        let mut file = File::open(&shard.path)
+            .with_context(|| format!("failed to open shard {}", shard.path.display()))?;
+
+        for (tensor_name, entry) in &shard.entries {
+            if is_auxiliary_scale_or_metadata_tensor(tensor_name)
+                || super::spark_single_planner::is_nvme_offloaded_embed_tensor(tensor_name)
+                || entry.dtype != "BF16"
+                || entry.shape.len() != 2
+            {
+                tensors_skipped += 1;
+                continue;
+            }
+            let rows = entry.shape[0];
+            let cols = entry.shape[1];
+            if rows == 0 || cols == 0 || !cols.is_multiple_of(16) {
+                tensors_skipped += 1;
+                continue;
+            }
+            if max_benchmark_tensors > 0 && benchmarked_tensors >= max_benchmark_tensors {
+                reached_tensor_limit = true;
+                break 'shards;
+            }
+
+            let num_elems = rows
+                .checked_mul(cols)
+                .with_context(|| format!("shape overflow for {tensor_name}: [{rows}, {cols}]"))?;
+            let expected_bytes = num_elems
+                .checked_mul(2)
+                .with_context(|| format!("byte size overflow for {tensor_name}"))?;
+            let raw_bytes =
+                read_tensor_bytes(&mut file, &shard, tensor_name, entry, expected_bytes)?;
+
+            let mut bf16_bits = Vec::with_capacity(num_elems);
+            let mut w_f32 = Vec::with_capacity(num_elems);
+            for chunk in raw_bytes.chunks_exact(2) {
+                let bits = u16::from_le_bytes([chunk[0], chunk[1]]);
+                bf16_bits.push(bits);
+                w_f32.push(bf16_bits_to_f32(bits));
+            }
+
+            // 1. VoronoiProgressiveBf16Matrix (K % 16 == 0): full decode + O(1) row 0 & last row.
+            let voronoi = VoronoiProgressiveBf16Matrix::encode_bf16(&bf16_bits, rows, cols)
+                .map_err(|err| {
+                    anyhow::anyhow!("Voronoi-BF16 encode failed on {tensor_name}: {err}")
+                })?;
+            let voronoi_decoded = voronoi.decode_bf16().map_err(|err| {
+                anyhow::anyhow!("Voronoi-BF16 decode failed on {tensor_name}: {err}")
+            })?;
+            ensure!(
+                voronoi_decoded.len() == bf16_bits.len(),
+                "Voronoi-BF16 decoded length mismatch on {tensor_name}"
+            );
+            let full_diffs = count_u16_bit_diffs(&bf16_bits, &voronoi_decoded);
+            ensure!(
+                full_diffs == 0,
+                "Voronoi-BF16 bit-exactness violation on {tensor_name}: {full_diffs} differing bit(s)"
+            );
+            let row0 = voronoi.decode_row(0).map_err(|err| {
+                anyhow::anyhow!("Voronoi-BF16 decode_row(0) failed on {tensor_name}: {err}")
+            })?;
+            ensure!(
+                row0.len() == cols && count_u16_bit_diffs(&bf16_bits[..cols], &row0) == 0,
+                "Voronoi-BF16 decode_row(0) mismatch on {tensor_name}"
+            );
+            let last_row_idx = rows - 1;
+            let row_last = voronoi.decode_row(last_row_idx).map_err(|err| {
+                anyhow::anyhow!(
+                    "Voronoi-BF16 decode_row({last_row_idx}) failed on {tensor_name}: {err}"
+                )
+            })?;
+            let last_slice = &bf16_bits[last_row_idx * cols..];
+            ensure!(
+                row_last.len() == cols && count_u16_bit_diffs(last_slice, &row_last) == 0,
+                "Voronoi-BF16 decode_row({last_row_idx}) mismatch on {tensor_name}"
+            );
+
+            let p0_bytes = voronoi
+                .w_packed
+                .len()
+                .saturating_add(voronoi.block_scales.len())
+                .saturating_add(size_of::<f32>()) as u64;
+            let p1_bytes = voronoi
+                .plane1_bytes
+                .len()
+                .saturating_add(voronoi.row_offsets.len().saturating_mul(size_of::<u32>()))
+                as u64;
+            voronoi_tensors_tested += 1;
+            voronoi_total_elements = voronoi_total_elements.saturating_add(num_elems as u64);
+            voronoi_raw_bytes = voronoi_raw_bytes.saturating_add(expected_bytes as u64);
+            voronoi_plane0_bytes = voronoi_plane0_bytes.saturating_add(p0_bytes);
+            voronoi_plane1_bytes = voronoi_plane1_bytes.saturating_add(p1_bytes);
+            voronoi_bit_diffs = voronoi_bit_diffs.saturating_add(full_diffs);
+            voronoi_rows_spot_checked += 2;
+
+            // 2. DyadicSeriesBf16Matrix (K % 32 == 0): exact Stage 2 + Stage 0/1 L2 contraction.
+            if cols.is_multiple_of(32) {
+                let dyadic =
+                    DyadicSeriesBf16Matrix::encode_bf16(&bf16_bits, rows, cols).map_err(|err| {
+                        anyhow::anyhow!("Dyadic-BF16 encode failed on {tensor_name}: {err}")
+                    })?;
+                let exact = dyadic.reconstruct_exact();
+                ensure!(
+                    exact.len() == bf16_bits.len(),
+                    "Dyadic-BF16 exact length mismatch on {tensor_name}"
+                );
+                let diffs = count_u16_bit_diffs(&bf16_bits, &exact);
+                ensure!(
+                    diffs == 0,
+                    "Dyadic-BF16 bit-exactness violation on {tensor_name}: {diffs} differing bit(s)"
+                );
+
+                let stage0 = dyadic.reconstruct_stage0();
+                let stage1 = dyadic.reconstruct_stage1();
+                for ((&orig_f32, &s0_bits), &s1_bits) in w_f32.iter().zip(&stage0).zip(&stage1) {
+                    let orig = f64::from(orig_f32);
+                    let s0 = f64::from(bf16_bits_to_f32(s0_bits));
+                    let s1 = f64::from(bf16_bits_to_f32(s1_bits));
+                    if orig.is_finite() && s0.is_finite() && s1.is_finite() {
+                        dyadic_signal_energy += orig * orig;
+                        let d0 = orig - s0;
+                        let d1 = orig - s1;
+                        dyadic_stage0_error_energy += d0 * d0;
+                        dyadic_stage1_error_energy += d1 * d1;
+                    }
+                }
+
+                let elems_f64 = num_elems as f64;
+                dyadic_tensors_tested += 1;
+                dyadic_total_elements = dyadic_total_elements.saturating_add(num_elems as u64);
+                dyadic_stage0_bits += dyadic.stage0_bpw() * elems_f64;
+                dyadic_stage1_cum_bits += dyadic.stage1_cum_bpw() * elems_f64;
+                dyadic_total_bits += dyadic.total_bpw() * elems_f64;
+                dyadic_bit_diffs = dyadic_bit_diffs.saturating_add(diffs);
+            }
+
+            // 3. PascalShell16 (40-bit, 2.50 bpw E2M1-exact over 16-weight blocks, K % 16 == 0).
+            for chunk in w_f32.chunks_exact(16) {
+                let block: [f32; 16] = chunk.try_into().expect("16-element chunk");
+                let (code40, scale) = PascalShell16::quantize_block16_40bit(&block);
+                ensure!(
+                    code40 < PascalShell16::TOTAL_STATES && scale.is_finite() && scale >= 0.0,
+                    "PascalShell16 invalid codeword/scale on {tensor_name}: code40={code40}, scale={scale}"
+                );
+                let nibs = PascalShell16::unpack_block16_e2m1(code40);
+                for &nib in &nibs {
+                    if !is_canonical_pascal_e2m1_nibble(nib) {
+                        pascal40_invalid_nibbles += 1;
+                    }
+                }
+                ensure!(
+                    pascal40_invalid_nibbles == 0,
+                    "PascalShell16 produced non-canonical E2M1 nibble on {tensor_name}"
+                );
+                let recon = PascalShell16::dequantize_block16_40bit(code40, scale);
+                for (&x, &r) in block.iter().zip(&recon) {
+                    let xf = f64::from(x);
+                    let ef = xf - f64::from(r);
+                    pascal40_signal_energy += xf * xf;
+                    pascal40_noise_energy += ef * ef;
+                }
+                pascal40_blocks_tested += 1;
+            }
+            pascal40_tensors_tested += 1;
+
+            // 4. PascalShell16_24Bit (24-bit per-128, 1.5625 bpw E2M1-exact, K % 128 == 0).
+            if cols.is_multiple_of(128) {
+                for chunk in w_f32.chunks_exact(128) {
+                    let group: [f32; 128] = chunk.try_into().expect("128-element chunk");
+                    let (codes, scale) = PascalShell16_24Bit::quantize_group128_24bit(&group);
+                    ensure!(
+                        scale.is_finite() && scale >= 0.0,
+                        "PascalShell16_24Bit invalid scale on {tensor_name}: {scale}"
+                    );
+                    for &code24 in &codes {
+                        ensure!(
+                            code24 < PascalShell16_24Bit::TOTAL_STATES,
+                            "PascalShell16_24Bit code24 out of range on {tensor_name}: {code24}"
+                        );
+                        let nibs = PascalShell16_24Bit::unpack_block16_e2m1_24bit(code24);
+                        for &nib in &nibs {
+                            if !is_canonical_pascal_e2m1_nibble(nib) {
+                                pascal24_invalid_nibbles += 1;
+                            }
+                        }
+                        ensure!(
+                            pascal24_invalid_nibbles == 0,
+                            "PascalShell16_24Bit produced non-canonical E2M1 nibble on {tensor_name}"
+                        );
+                    }
+                    let recon = PascalShell16_24Bit::dequantize_group128_24bit(&codes, scale);
+                    for (&x, &r) in group.iter().zip(&recon) {
+                        let xf = f64::from(x);
+                        let ef = xf - f64::from(r);
+                        pascal24_signal_energy += xf * xf;
+                        pascal24_noise_energy += ef * ef;
+                    }
+                    pascal24_groups_tested += 1;
+                }
+                pascal24_tensors_tested += 1;
+            }
+
+            benchmarked_tensors += 1;
+        }
+    }
+
+    let voronoi_total_bytes = voronoi_plane0_bytes.saturating_add(voronoi_plane1_bytes);
+    let (
+        voronoi_plane0_bpw,
+        voronoi_plane1_bpw,
+        voronoi_total_bpw,
+        voronoi_savings_vs_bf16_pct,
+        voronoi_compression_ratio,
+    ) = if voronoi_total_elements > 0 {
+        let elems = voronoi_total_elements as f64;
+        let p0 = (voronoi_plane0_bytes as f64 * 8.0) / elems;
+        let p1 = (voronoi_plane1_bytes as f64 * 8.0) / elems;
+        let total = p0 + p1;
+        let savings_pct = (1.0 - total / 16.0) * 100.0;
+        let ratio = if voronoi_total_bytes > 0 {
+            (voronoi_raw_bytes as f64) / (voronoi_total_bytes as f64)
+        } else {
+            1.0
+        };
+        (p0, p1, total, savings_pct, ratio)
+    } else {
+        (0.0, 0.0, 0.0, 0.0, 1.0)
+    };
+
+    let (dyadic_stage0_bpw, dyadic_stage1_cum_bpw, dyadic_total_bpw) = if dyadic_total_elements > 0
+    {
+        let elems = dyadic_total_elements as f64;
+        (
+            dyadic_stage0_bits / elems,
+            dyadic_stage1_cum_bits / elems,
+            dyadic_total_bits / elems,
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let (dyadic_stage0_rel_l2, dyadic_stage1_rel_l2) = if dyadic_signal_energy > 0.0 {
+        (
+            (dyadic_stage0_error_energy / dyadic_signal_energy).sqrt(),
+            (dyadic_stage1_error_energy / dyadic_signal_energy).sqrt(),
+        )
+    } else {
+        (0.0, 0.0)
+    };
+    if dyadic_stage0_rel_l2 > 0.0 {
+        ensure!(
+            dyadic_stage1_rel_l2 <= dyadic_stage0_rel_l2,
+            "DyadicSeriesBf16Matrix Stage-1 relative L2 ({dyadic_stage1_rel_l2:.6e}) did not contract vs Stage-0 ({dyadic_stage0_rel_l2:.6e})"
+        );
+    }
+    let dyadic_contraction_ratio = if dyadic_stage0_rel_l2 > 0.0 {
+        dyadic_stage1_rel_l2 / dyadic_stage0_rel_l2
+    } else {
+        0.0
+    };
+
+    let pascal40_sqnr_db = compute_sqnr_db(pascal40_signal_energy, pascal40_noise_energy);
+    let pascal24_sqnr_db = compute_sqnr_db(pascal24_signal_energy, pascal24_noise_energy);
+
+    Ok(ProofCodecsBenchmarkReport {
+        voronoi_tensors_tested,
+        voronoi_total_elements,
+        voronoi_raw_bytes,
+        voronoi_plane0_bytes,
+        voronoi_plane1_bytes,
+        voronoi_total_bytes,
+        voronoi_plane0_bpw,
+        voronoi_plane1_bpw,
+        voronoi_total_bpw,
+        voronoi_savings_vs_bf16_pct,
+        voronoi_compression_ratio,
+        voronoi_bit_diffs,
+        voronoi_rows_spot_checked,
+        dyadic_tensors_tested,
+        dyadic_total_elements,
+        dyadic_stage0_bpw,
+        dyadic_stage1_cum_bpw,
+        dyadic_total_bpw,
+        dyadic_stage0_rel_l2,
+        dyadic_stage1_rel_l2,
+        dyadic_contraction_ratio,
+        dyadic_bit_diffs,
+        pascal40_tensors_tested,
+        pascal40_blocks_tested,
+        pascal40_payload_bpw: PASCAL_SHELL16_PAYLOAD_BPW,
+        pascal40_sqnr_db,
+        pascal40_invalid_nibbles,
+        pascal24_tensors_tested,
+        pascal24_groups_tested,
+        pascal24_effective_bpw: PASCAL_SHELL16_24BIT_PER128_BPW,
+        pascal24_sqnr_db,
+        pascal24_invalid_nibbles,
+        tensors_skipped,
+        max_benchmark_tensors,
+        reached_tensor_limit,
+    })
+}
+
+fn discover_shard_names(model_dir: &Path) -> Result<Vec<String>> {
+    let dir_meta = fs::metadata(model_dir)
+        .with_context(|| format!("failed to inspect model directory {}", model_dir.display()))?;
+    ensure!(
+        dir_meta.is_dir(),
+        "model path is not a directory: {}",
+        model_dir.display()
+    );
+
+    let index_candidates = [
+        model_dir.join("model.safetensors.index.json"),
+        model_dir.join("consolidated.safetensors.index.json"),
+    ];
+    let index_path = index_candidates
+        .into_iter()
+        .find(|p| fs::symlink_metadata(p).is_ok());
+
+    let mut shard_names = BTreeSet::new();
+
+    if let Some(idx_path) = index_path {
+        let raw = fs::read_to_string(&idx_path)
+            .with_context(|| format!("failed to read shard index {}", idx_path.display()))?;
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .with_context(|| format!("failed to parse shard index {}", idx_path.display()))?;
+        let weight_map = val
+            .get("weight_map")
+            .and_then(serde_json::Value::as_object)
+            .with_context(|| {
+                format!(
+                    "safetensors index {} missing weight_map",
+                    idx_path.display()
+                )
+            })?;
+        ensure!(
+            !weight_map.is_empty(),
+            "safetensors index {} has an empty weight_map",
+            idx_path.display()
+        );
+        for shard_val in weight_map.values() {
+            let shard_name = shard_val
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .with_context(|| format!("malformed shard name in {}", idx_path.display()))?;
+            let _ = validate_single_component_shard(model_dir, shard_name)?;
+            shard_names.insert(shard_name.to_owned());
+        }
+    } else if fs::symlink_metadata(model_dir.join("model.safetensors")).is_ok() {
+        let _ = validate_single_component_shard(model_dir, "model.safetensors")?;
+        shard_names.insert("model.safetensors".to_owned());
+    } else {
+        for entry in fs::read_dir(model_dir)
+            .with_context(|| format!("failed to read directory {}", model_dir.display()))?
+        {
+            let entry = entry?;
+            let os_name = entry.file_name();
+            let Some(name) = os_name.to_str() else {
+                continue;
+            };
+            if name.ends_with(".safetensors")
+                && (name.starts_with("model.safetensors-")
+                    || name.starts_with("model-")
+                    || name.starts_with("consolidated-"))
+            {
+                let _ = validate_single_component_shard(model_dir, name)?;
+                shard_names.insert(name.to_owned());
+            }
+        }
+        ensure!(
+            !shard_names.is_empty(),
+            "no safetensors files found in {}",
+            model_dir.display()
+        );
+    }
+
+    if fs::symlink_metadata(model_dir.join("extra_weights.safetensors")).is_ok() {
+        let _ = validate_single_component_shard(model_dir, "extra_weights.safetensors")?;
+        shard_names.insert("extra_weights.safetensors".to_owned());
+    }
+
+    Ok(shard_names.into_iter().collect())
+}
+
+fn load_checkpoint_header_index(
+    model_dir: &Path,
+) -> Result<(
+    Vec<ShardHeaderIndex>,
+    BTreeMap<String, (usize, SafetensorEntry)>,
+)> {
+    let shard_names = discover_shard_names(model_dir)?;
+    let mut shards = Vec::with_capacity(shard_names.len());
+    let mut global_index = BTreeMap::new();
+    for (shard_idx, shard_name) in shard_names.iter().enumerate() {
+        let parsed = parse_shard_header(model_dir, shard_name)?;
+        for (tensor_name, entry) in &parsed.entries {
+            let prev = global_index.insert(tensor_name.clone(), (shard_idx, entry.clone()));
+            ensure!(
+                prev.is_none(),
+                "duplicate tensor {tensor_name:?} across shards in {}",
+                model_dir.display()
+            );
+        }
+        shards.push(parsed);
+    }
+    Ok((shards, global_index))
+}
+
+fn safetensor_expected_bytes(tensor_name: &str, entry: &SafetensorEntry) -> Result<u64> {
+    let [start, end] = entry.data_offsets;
+    ensure!(
+        start <= end,
+        "invalid data_offsets [{start}, {end}] for {tensor_name}"
+    );
+    let span_bytes = end - start;
+    let elem_width: Option<u64> = match entry.dtype.as_str() {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" | "F8_E8M0" => Some(1),
+        "BF16" | "F16" | "U16" | "I16" => Some(2),
+        "F32" | "U32" | "I32" => Some(4),
+        "F64" | "U64" | "I64" => Some(8),
+        _ => None,
+    };
+    if let Some(width) = elem_width {
+        let num_elems = entry
+            .shape
+            .iter()
+            .try_fold(1u64, |acc, &d| acc.checked_mul(u64::try_from(d).ok()?))
+            .with_context(|| format!("shape overflow for {tensor_name}: {:?}", entry.shape))?;
+        let expected = num_elems
+            .checked_mul(width)
+            .with_context(|| format!("byte length overflow for {tensor_name}"))?;
+        ensure!(
+            span_bytes == expected,
+            "tensor {tensor_name} ({}) data_offsets span {span_bytes} != expected {expected} bytes",
+            entry.dtype
+        );
+    }
+    Ok(span_bytes)
+}
+
+fn stream_sha256_tensor(
+    file: &mut File,
+    shard: &ShardHeaderIndex,
+    tensor_name: &str,
+    entry: &SafetensorEntry,
+    expected_bytes: u64,
+    scratch: &mut [u8],
+) -> Result<[u8; FLXD_SHA256_BYTES]> {
+    let [start, end] = entry.data_offsets;
+    ensure!(
+        start <= end && end - start == expected_bytes,
+        "invalid {} data_offsets [{start}, {end}] for {tensor_name} (expected {expected_bytes} bytes)",
+        entry.dtype
+    );
+    let abs_start = shard
+        .data_base
+        .checked_add(start)
+        .context("tensor start offset overflow")?;
+    let abs_end = shard
+        .data_base
+        .checked_add(end)
+        .context("tensor end offset overflow")?;
+    ensure!(
+        abs_end <= shard.file_len,
+        "tensor {tensor_name} extends past EOF in {}",
+        shard.shard_name
+    );
+
+    file.seek(SeekFrom::Start(abs_start))
+        .with_context(|| format!("failed to seek to {tensor_name} in {}", shard.shard_name))?;
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut remaining = expected_bytes;
+    while remaining > 0 {
+        let to_read = usize::try_from(remaining.min(scratch.len() as u64))
+            .expect("clamped to scratch buffer len");
+        file.read_exact(&mut scratch[..to_read])
+            .with_context(|| format!("failed to read {tensor_name} in {}", shard.shard_name))?;
+        ctx.update(&scratch[..to_read]);
+        remaining -= to_read as u64;
+    }
+    let digest = ctx.finish();
+    let mut out = [0u8; FLXD_SHA256_BYTES];
+    out.copy_from_slice(digest.as_ref());
+    Ok(out)
+}
+
+fn compute_checkpoint_dir_merkle(
+    shards: &[ShardHeaderIndex],
+    scratch: &mut [u8],
+) -> Result<[u8; FLXD_SHA256_BYTES]> {
+    let mut owned_hashes: Vec<(String, [u8; FLXD_SHA256_BYTES])> = Vec::new();
+    for shard in shards {
+        let mut file = File::open(&shard.path)
+            .with_context(|| format!("failed to open shard {}", shard.path.display()))?;
+        for (tensor_name, entry) in &shard.entries {
+            let expected_bytes = safetensor_expected_bytes(tensor_name, entry)?;
+            let digest = stream_sha256_tensor(
+                &mut file,
+                shard,
+                tensor_name,
+                entry,
+                expected_bytes,
+                scratch,
+            )?;
+            owned_hashes.push((tensor_name.clone(), digest));
+        }
+    }
+    let refs: Vec<(&str, [u8; FLXD_SHA256_BYTES])> = owned_hashes
+        .iter()
+        .map(|(name, hash)| (name.as_str(), *hash))
+        .collect();
+    Ok(compute_checkpoint_merkle_root(&refs))
+}
+
+struct ShardFilePool<'a> {
+    shards: &'a [ShardHeaderIndex],
+    open_files: HashMap<usize, File>,
+}
+
+impl<'a> ShardFilePool<'a> {
+    const MAX_OPEN_FILES: usize = 16;
+
+    fn new(shards: &'a [ShardHeaderIndex]) -> Self {
+        Self {
+            shards,
+            open_files: HashMap::new(),
+        }
+    }
+
+    fn file_mut(&mut self, shard_idx: usize) -> Result<(&ShardHeaderIndex, &mut File)> {
+        if !self.open_files.contains_key(&shard_idx) {
+            if self.open_files.len() >= Self::MAX_OPEN_FILES {
+                self.open_files.clear();
+            }
+            let shard = &self.shards[shard_idx];
+            let file = File::open(&shard.path)
+                .with_context(|| format!("failed to open shard {}", shard.path.display()))?;
+            self.open_files.insert(shard_idx, file);
+        }
+        let shard = &self.shards[shard_idx];
+        let file = self
+            .open_files
+            .get_mut(&shard_idx)
+            .expect("shard handle inserted above");
+        Ok((shard, file))
+    }
+
+    fn read_tensor(
+        &mut self,
+        shard_idx: usize,
+        tensor_name: &str,
+        entry: &SafetensorEntry,
+        expected_bytes: usize,
+    ) -> Result<Vec<u8>> {
+        let (shard, file) = self.file_mut(shard_idx)?;
+        read_tensor_bytes(file, shard, tensor_name, entry, expected_bytes)
+    }
+
+    fn hash_tensor(
+        &mut self,
+        shard_idx: usize,
+        tensor_name: &str,
+        entry: &SafetensorEntry,
+        expected_bytes: u64,
+        scratch: &mut [u8],
+    ) -> Result<[u8; FLXD_SHA256_BYTES]> {
+        let (shard, file) = self.file_mut(shard_idx)?;
+        stream_sha256_tensor(file, shard, tensor_name, entry, expected_bytes, scratch)
+    }
+}
+
+fn is_nvfp4_packed_u8_tensor(
+    name: &str,
+    dtype: &str,
+    index: &BTreeMap<String, (usize, SafetensorEntry)>,
+) -> bool {
+    if dtype != "U8" {
+        return false;
+    }
+    let scale_name = format!("{name}_scale");
+    let scale2_name = format!("{name}_scale_2");
+    index.contains_key(&scale_name) || index.contains_key(&scale2_name)
+}
+
+fn model_display_name(dir: &Path) -> String {
+    dir.file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("checkpoint")
+        .to_owned()
+}
+
+struct MatchedDeltaTensor {
+    name: String,
+    dtype: String,
+    is_nvfp4_u4: bool,
+    base_shard_idx: usize,
+    base_entry: SafetensorEntry,
+    target_shard_idx: usize,
+    target_entry: SafetensorEntry,
+    byte_len: usize,
+}
+
+/// Pack a bit-exact, SHA-256-authenticated `FLXD01` multi-variant delta archive from `base_dir`
+/// to `target_dir`, automatically detecting HF ModelOpt NVFP4 packed `U8` tensors (via sibling
+/// `_scale`/`_scale_2` tensors -> `VariantDeltaDtype::U4`), `F8_E4M3`/`U8`/auxiliary tensors
+/// (`VariantDeltaDtype::U8`), and `BF16` tensors (`VariantDeltaDtype::Bf16`), skipping identical
+/// tensors in `0` bytes and verifying `0` differing bits via [`VariantDeltaPackReader::open`].
+pub(crate) fn pack_checkpoint_variant_delta(
+    base_dir: &Path,
+    target_dir: &Path,
+    out_path: &Path,
+    max_tensors: usize,
+    dense_spine_only: bool,
+) -> Result<VariantDeltaPackSummary> {
+    ensure_parent_dir(out_path)?;
+    let result = (|| -> Result<VariantDeltaPackSummary> {
+        let (base_shards, base_index) = load_checkpoint_header_index(base_dir)?;
+        let (target_shards, target_index) = load_checkpoint_header_index(target_dir)?;
+
+        let mut matched: Vec<MatchedDeltaTensor> = Vec::new();
+        let mut tensors_skipped = 0usize;
+
+        for (name, (target_shard_idx, target_entry)) in &target_index {
+            if dense_spine_only && is_routed_expert_tensor(name) {
+                tensors_skipped += 1;
+                continue;
+            }
+            let Some((base_shard_idx, base_entry)) = base_index.get(name) else {
+                tensors_skipped += 1;
+                continue;
+            };
+            if base_entry.dtype != target_entry.dtype || base_entry.shape != target_entry.shape {
+                tensors_skipped += 1;
+                continue;
+            }
+            let base_bytes_u64 = safetensor_expected_bytes(name, base_entry)?;
+            let target_bytes_u64 = safetensor_expected_bytes(name, target_entry)?;
+            if base_bytes_u64 != target_bytes_u64 || target_bytes_u64 == 0 {
+                tensors_skipped += 1;
+                continue;
+            }
+            let byte_len = usize::try_from(target_bytes_u64)
+                .with_context(|| format!("tensor {name} byte size exceeds usize"))?;
+
+            let is_nvfp4_u4 = is_nvfp4_packed_u8_tensor(name, &target_entry.dtype, &target_index)
+                || is_nvfp4_packed_u8_tensor(name, &base_entry.dtype, &base_index);
+
+            matched.push(MatchedDeltaTensor {
+                name: name.clone(),
+                dtype: target_entry.dtype.clone(),
+                is_nvfp4_u4,
+                base_shard_idx: *base_shard_idx,
+                base_entry: base_entry.clone(),
+                target_shard_idx: *target_shard_idx,
+                target_entry: target_entry.clone(),
+                byte_len,
+            });
+        }
+
+        if max_tensors > 0 && matched.len() > max_tensors {
+            tensors_skipped += matched.len() - max_tensors;
+            matched.truncate(max_tensors);
+        }
+
+        ensure!(
+            !matched.is_empty(),
+            "no matching non-empty tensors found between base {} and target {}",
+            base_dir.display(),
+            target_dir.display()
+        );
+
+        let mut base_pool = ShardFilePool::new(&base_shards);
+        let mut target_pool = ShardFilePool::new(&target_shards);
+        let mut hash_scratch = vec![0u8; DELTA_HASH_BUF_BYTES];
+
+        let (base_merkle_root, target_merkle_root) = if max_tensors == 0 {
+            let base_root = compute_checkpoint_dir_merkle(&base_shards, &mut hash_scratch)?;
+            let target_root = compute_checkpoint_dir_merkle(&target_shards, &mut hash_scratch)?;
+            (base_root, target_root)
+        } else {
+            let mut base_owned = Vec::with_capacity(matched.len());
+            let mut target_owned = Vec::with_capacity(matched.len());
+            for item in &matched {
+                let bh = base_pool.hash_tensor(
+                    item.base_shard_idx,
+                    &item.name,
+                    &item.base_entry,
+                    item.byte_len as u64,
+                    &mut hash_scratch,
+                )?;
+                let th = target_pool.hash_tensor(
+                    item.target_shard_idx,
+                    &item.name,
+                    &item.target_entry,
+                    item.byte_len as u64,
+                    &mut hash_scratch,
+                )?;
+                base_owned.push((item.name.as_str(), bh));
+                target_owned.push((item.name.as_str(), th));
+            }
+            (
+                compute_checkpoint_merkle_root(&base_owned),
+                compute_checkpoint_merkle_root(&target_owned),
+            )
+        };
+        drop(hash_scratch);
+
+        let base_model = model_display_name(base_dir);
+        let target_model = model_display_name(target_dir);
+        let mut writer = VariantDeltaPackWriter::create(
+            out_path,
+            base_model.clone(),
+            target_model.clone(),
+            base_merkle_root,
+            target_merkle_root,
+        )?;
+
+        let mut encoded_modes = Vec::with_capacity(matched.len());
+        for item in &matched {
+            let base_bytes = base_pool.read_tensor(
+                item.base_shard_idx,
+                &item.name,
+                &item.base_entry,
+                item.byte_len,
+            )?;
+            let target_bytes = target_pool.read_tensor(
+                item.target_shard_idx,
+                &item.name,
+                &item.target_entry,
+                item.byte_len,
+            )?;
+
+            let mode = if item.is_nvfp4_u4 {
+                writer.add_u4_tensor(&item.name, &base_bytes, &target_bytes)?
+            } else if item.dtype == "BF16" {
+                ensure!(
+                    item.byte_len.is_multiple_of(2),
+                    "BF16 tensor {} has odd byte length {}",
+                    item.name,
+                    item.byte_len
+                );
+                let num_elems = item.byte_len / 2;
+                let mut base_u16 = Vec::with_capacity(num_elems);
+                for c in base_bytes.chunks_exact(2) {
+                    base_u16.push(u16::from_le_bytes([c[0], c[1]]));
+                }
+                let mut target_u16 = Vec::with_capacity(num_elems);
+                for c in target_bytes.chunks_exact(2) {
+                    target_u16.push(u16::from_le_bytes([c[0], c[1]]));
+                }
+                writer.add_bf16_tensor(&item.name, &base_u16, &target_u16)?
+            } else {
+                writer.add_u8_tensor(&item.name, &base_bytes, &target_bytes)?
+            };
+            encoded_modes.push(mode);
+        }
+
+        let _ = writer.finish()?;
+
+        // Authenticate finalized FLXD01 archive from disk, verify base/target Merkle bindings,
+        // and verify bit-exact 0-bit-diff round-trip reconstruction on every encoded tensor.
+        let mut reader = VariantDeltaPackReader::open(out_path)?;
+        reader.verify_base_binding(&base_merkle_root)?;
+        ensure!(
+            reader.header().target_merkle_root == target_merkle_root,
+            "FLXD01 target Merkle root mismatch after reopen"
+        );
+        ensure!(
+            reader.len() == matched.len(),
+            "FLXD01 tensor count mismatch: expected {}, got {}",
+            matched.len(),
+            reader.len()
+        );
+
+        let mut bit_diffs_verified = 0u64;
+        for (item, &expected_mode) in matched.iter().zip(&encoded_modes) {
+            let delta = reader.read_tensor_delta(&item.name)?;
+            ensure!(
+                delta.mode() == expected_mode,
+                "FLXD01 mode mismatch on {}: expected {}, got {}",
+                item.name,
+                expected_mode,
+                delta.mode()
+            );
+            if matches!(delta, DecodedTensorDelta::Identical { .. }) {
+                continue;
+            }
+            let base_bytes = base_pool.read_tensor(
+                item.base_shard_idx,
+                &item.name,
+                &item.base_entry,
+                item.byte_len,
+            )?;
+            let target_bytes = target_pool.read_tensor(
+                item.target_shard_idx,
+                &item.name,
+                &item.target_entry,
+                item.byte_len,
+            )?;
+            let recon = delta.apply_cpu(&base_bytes).with_context(|| {
+                format!("FLXD01 forward apply verification failed on {}", item.name)
+            })?;
+            ensure!(
+                recon.len() == target_bytes.len(),
+                "FLXD01 reconstructed length mismatch on {}",
+                item.name
+            );
+            let fwd_diffs = count_u8_bit_diffs(&target_bytes, &recon);
+            ensure!(
+                fwd_diffs == 0,
+                "FLXD01 forward bit-exactness violation on {}: {fwd_diffs} differing bit(s)",
+                item.name
+            );
+            bit_diffs_verified = bit_diffs_verified.saturating_add(fwd_diffs);
+
+            if matches!(delta, DecodedTensorDelta::ModularDelta { .. }) {
+                let undone = delta.undo_cpu(&recon).with_context(|| {
+                    format!(
+                        "FLXD01 reversible undo verification failed on {}",
+                        item.name
+                    )
+                })?;
+                let undo_diffs = count_u8_bit_diffs(&base_bytes, &undone);
+                ensure!(
+                    undo_diffs == 0,
+                    "FLXD01 undo bit-exactness violation on {}: {undo_diffs} differing bit(s)",
+                    item.name
+                );
+                bit_diffs_verified = bit_diffs_verified.saturating_add(undo_diffs);
+            }
+        }
+
+        let summary = reader.summary();
+        let total_elements: u64 = reader
+            .entries()
+            .iter()
+            .fold(0u64, |acc, e| acc.saturating_add(e.num_elems));
+        let delta_packed_bytes = summary.archive_bytes;
+        let compression_ratio = summary.archive_compression_ratio();
+        let effective_bpw = if total_elements > 0 {
+            (delta_packed_bytes as f64 * 8.0) / (total_elements as f64)
+        } else {
+            0.0
+        };
+
+        Ok(VariantDeltaPackSummary {
+            output_path: out_path.display().to_string(),
+            base_model: summary.base_model_name.clone(),
+            target_model: summary.target_model_name.clone(),
+            base_merkle_root: summary.base_merkle_hex(),
+            target_merkle_root: summary.target_merkle_hex(),
+            tensors_total: summary.total_tensors,
+            tensors_identical: summary.identical_tensors,
+            tensors_modular_delta: summary.modular_delta_tensors,
+            tensors_raw_replace: summary.raw_replace_tensors,
+            tensors_skipped,
+            total_elements,
+            target_raw_bytes: summary.total_raw_bytes,
+            delta_payload_bytes: summary.total_payload_bytes,
+            delta_packed_bytes,
+            compression_ratio,
+            effective_bpw,
+            bit_diffs_verified,
+        })
+    })();
+
+    if result.is_err() {
+        let _ = fs::remove_file(out_path);
+    }
+    result
 }
 
 /// Pack verified 2D `BF16` weight tensors (`K % 32 == 0`) into a SHA-256-authenticated `FLXL01`
@@ -1830,6 +3038,105 @@ fn append_progressive_pack_summary(out: &mut String, pack: &ProgressivePackRepor
     );
 }
 
+fn append_proof_codecs_benchmark_summary(out: &mut String, bench: &ProofCodecsBenchmarkReport) {
+    let sample_note = if bench.max_benchmark_tensors > 0 {
+        format!(" [sample limit: {}]", bench.max_benchmark_tensors)
+    } else {
+        String::new()
+    };
+    let _ = writeln!(out, "Book-of-Proof Codecs Benchmark{sample_note}:");
+    let _ = writeln!(
+        out,
+        "  Voronoi-BF16 (0-tANS):      Plane0 {:.3} bpw + Plane1 {:.3} bpw = {:.3} bpw ({:.2}% saved vs BF16, {:.3}x, {} tensors, {} rows spot-checked, {} bit diffs verified)",
+        bench.voronoi_plane0_bpw,
+        bench.voronoi_plane1_bpw,
+        bench.voronoi_total_bpw,
+        bench.voronoi_savings_vs_bf16_pct,
+        bench.voronoi_compression_ratio,
+        bench.voronoi_tensors_tested,
+        bench.voronoi_rows_spot_checked,
+        bench.voronoi_bit_diffs
+    );
+    let _ = writeln!(
+        out,
+        "  Dyadic-BF16 (3-Stage):      Stage0 {:.3} bpw -> Stage1 {:.3} bpw -> Exact {:.3} bpw ({} tensors, {} bit diffs verified)",
+        bench.dyadic_stage0_bpw,
+        bench.dyadic_stage1_cum_bpw,
+        bench.dyadic_total_bpw,
+        bench.dyadic_tensors_tested,
+        bench.dyadic_bit_diffs
+    );
+    let _ = writeln!(
+        out,
+        "  Dyadic L2 Contraction:      Stage0 rel-L2 {:.6e} -> Stage1 rel-L2 {:.6e} (ratio {:.3}x)",
+        bench.dyadic_stage0_rel_l2, bench.dyadic_stage1_rel_l2, bench.dyadic_contraction_ratio
+    );
+    let _ = writeln!(
+        out,
+        "  PascalShell16 (40-bit):     {:.3} bpw payload | SQNR {:.2} dB ({} tensors, {} blocks, {} invalid E2M1 nibbles)",
+        bench.pascal40_payload_bpw,
+        bench.pascal40_sqnr_db,
+        bench.pascal40_tensors_tested,
+        bench.pascal40_blocks_tested,
+        bench.pascal40_invalid_nibbles
+    );
+    let _ = writeln!(
+        out,
+        "  PascalShell16 (24-bit/128): {:.4} bpw eff   | SQNR {:.2} dB ({} tensors, {} groups, {} invalid E2M1 nibbles)",
+        bench.pascal24_effective_bpw,
+        bench.pascal24_sqnr_db,
+        bench.pascal24_tensors_tested,
+        bench.pascal24_groups_tested,
+        bench.pascal24_invalid_nibbles
+    );
+    let _ = writeln!(
+        out,
+        "  Skipped Tensors:            {}",
+        bench.tensors_skipped
+    );
+}
+
+fn append_variant_delta_pack_summary(out: &mut String, pack: &VariantDeltaPackSummary) {
+    let _ = writeln!(out, "Packed Variant Delta (FLXD01):");
+    let _ = writeln!(out, "  Output Archive:             {}", pack.output_path);
+    let _ = writeln!(
+        out,
+        "  Variant Pair:               {} -> {}",
+        pack.base_model, pack.target_model
+    );
+    let _ = writeln!(
+        out,
+        "  Base Merkle Root:           {}",
+        pack.base_merkle_root
+    );
+    let _ = writeln!(
+        out,
+        "  Target Merkle Root:         {}",
+        pack.target_merkle_root
+    );
+    let _ = writeln!(
+        out,
+        "  Tensors Packed:             {} ({} identical, {} modular-delta, {} raw-replace, {} skipped)",
+        pack.tensors_total,
+        pack.tensors_identical,
+        pack.tensors_modular_delta,
+        pack.tensors_raw_replace,
+        pack.tensors_skipped
+    );
+    let _ = writeln!(
+        out,
+        "  Target -> Delta Archive:    {:.6} GiB -> {:.6} GiB (payload {:.6} GiB)",
+        pack.target_raw_bytes as f64 / BYTES_PER_GIB,
+        pack.delta_packed_bytes as f64 / BYTES_PER_GIB,
+        pack.delta_payload_bytes as f64 / BYTES_PER_GIB
+    );
+    let _ = writeln!(
+        out,
+        "  Compression / Fidelity:     {:.3}x ({:.3} eff bpw, {} bit diffs verified)",
+        pack.compression_ratio, pack.effective_bpw, pack.bit_diffs_verified
+    );
+}
+
 fn throughput_gb_per_sec(total_bytes: u64, elapsed_secs: f64) -> f64 {
     if elapsed_secs > 0.0 {
         (total_bytes as f64 / BYTES_PER_GB) / elapsed_secs
@@ -2083,6 +3390,7 @@ mod tests {
     use crate::cli::{EntryCli, EntryCommand};
     use clap::Parser;
     use serde_json::{Map, Value, json};
+    use spark_model::weight_map::VariantTensorMode;
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -2126,11 +3434,14 @@ mod tests {
             orthogonal_project: false,
             min_rel_frob: DEFAULT_MIN_REL_FROB,
             benchmark_lossless: false,
+            benchmark_proof_codecs: false,
             spark_plan: false,
             max_benchmark_tensors: 0,
             pack_tans_bf16: None,
             pack_tans_fp8: None,
             pack_progressive: None,
+            delta_base: None,
+            pack_variant_delta: None,
             pack_dense_spine_only: false,
         }
     }
@@ -2233,11 +3544,14 @@ mod tests {
         assert!(!min_args.orthogonal_project);
         assert!((min_args.min_rel_frob - 1e-4).abs() < 1e-12);
         assert!(!min_args.benchmark_lossless);
+        assert!(!min_args.benchmark_proof_codecs);
         assert!(!min_args.spark_plan);
         assert_eq!(min_args.max_benchmark_tensors, 0);
         assert_eq!(min_args.pack_tans_bf16, None);
         assert_eq!(min_args.pack_tans_fp8, None);
         assert_eq!(min_args.pack_progressive, None);
+        assert_eq!(min_args.delta_base, None);
+        assert_eq!(min_args.pack_variant_delta, None);
         assert!(!min_args.pack_dense_spine_only);
 
         // --pack-* flags conflict with --verify-cert.
@@ -3122,5 +4436,535 @@ mod tests {
             ProgressiveWeightStore::open(&spine_flxp, ProgressiveBacking::InRam).unwrap();
         assert_eq!(spine_store.len(), 3);
         assert!(!spine_store.contains("model.layers.2.mlp.experts.7.gate_proj.weight"));
+    }
+
+    #[test]
+    fn benchmark_proof_codecs_verifies_voronoi_dyadic_and_pascal_shells_zero_bit_diffs() {
+        // Verify CLI parsing, defaults, and --verify-cert conflict for --benchmark-proof-codecs.
+        let parsed = EntryCli::try_parse_from([
+            "flux-cli",
+            "verify-weights",
+            "/tmp/ckpt",
+            "--benchmark-proof-codecs",
+            "--max-benchmark-tensors",
+            "4",
+        ])
+        .unwrap();
+        let EntryCommand::VerifyWeights(cli_args) = parsed.command else {
+            panic!("expected VerifyWeights subcommand");
+        };
+        assert!(cli_args.benchmark_proof_codecs);
+        assert_eq!(cli_args.max_benchmark_tensors, 4);
+
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/ckpt",
+                "--benchmark-proof-codecs",
+                "--verify-cert",
+                "/tmp/in.json",
+            ])
+            .is_err(),
+            "--benchmark-proof-codecs must conflict with --verify-cert"
+        );
+
+        let dir = TempDir::new("e2e-proof-codecs");
+        let w_k256 = synthetic_bf16_bits(0xB00F_0001, 64 * 256);
+        let w_k64 = synthetic_bf16_bits(0xB00F_0002, 16 * 64);
+        let w_k48 = synthetic_bf16_bits(0xB00F_0003, 8 * 48);
+        let w_engram = synthetic_bf16_bits(0xB00F_0004, 32 * 128);
+        let w_ple = synthetic_bf16_bits(0xB00F_0005, 16 * 128);
+        let norm_1d = vec![0x3F80u16; 64];
+        let aux_scale = vec![0x3F80u16; 4 * 16];
+
+        write_safetensors_fixture(
+            dir.path(),
+            "model.safetensors",
+            &[
+                (
+                    "model.layers.0.mlp.gate_proj.weight",
+                    "BF16",
+                    &[64, 256],
+                    &bf16_to_le_bytes(&w_k256),
+                ),
+                (
+                    "model.layers.0.self_attn.q_proj.weight",
+                    "BF16",
+                    &[16, 64],
+                    &bf16_to_le_bytes(&w_k64),
+                ),
+                (
+                    "model.layers.0.proj_k48.weight",
+                    "BF16",
+                    &[8, 48],
+                    &bf16_to_le_bytes(&w_k48),
+                ),
+                (
+                    "model.engram.embed.weight",
+                    "BF16",
+                    &[32, 128],
+                    &bf16_to_le_bytes(&w_engram),
+                ),
+                (
+                    "model.layers.0.ple_embedding.weight",
+                    "BF16",
+                    &[16, 128],
+                    &bf16_to_le_bytes(&w_ple),
+                ),
+                (
+                    "model.layers.0.input_layernorm.weight",
+                    "BF16",
+                    &[64],
+                    &bf16_to_le_bytes(&norm_1d),
+                ),
+                (
+                    "model.layers.0.mlp.gate_proj.weight_scale",
+                    "BF16",
+                    &[4, 16],
+                    &bf16_to_le_bytes(&aux_scale),
+                ),
+            ],
+        );
+
+        let report = benchmark_proof_codecs_checkpoint(dir.path(), &["model.safetensors"]).unwrap();
+        assert_eq!(report.voronoi_tensors_tested, 3);
+        assert_eq!(
+            report.voronoi_total_elements,
+            (64 * 256 + 16 * 64 + 8 * 48) as u64
+        );
+        assert_eq!(report.voronoi_raw_bytes, report.voronoi_total_elements * 2);
+        assert_eq!(report.voronoi_bit_diffs, 0);
+        assert_eq!(report.voronoi_rows_spot_checked, 6);
+        assert!(report.voronoi_plane0_bpw > 4.4 && report.voronoi_plane0_bpw < 4.7);
+        assert!(report.voronoi_plane1_bpw > 5.0 && report.voronoi_plane1_bpw < 8.0);
+        assert!(report.voronoi_total_bpw < 12.5);
+        assert!(report.voronoi_savings_vs_bf16_pct > 20.0);
+        assert!(report.voronoi_compression_ratio > 1.25);
+
+        assert_eq!(report.dyadic_tensors_tested, 2); // K=256 and K=64 (K=48 skipped for % 32)
+        assert_eq!(report.dyadic_total_elements, (64 * 256 + 16 * 64) as u64);
+        assert_eq!(report.dyadic_bit_diffs, 0);
+        assert!(
+            report.dyadic_stage0_bpw > 3.0
+                && report.dyadic_stage0_bpw < report.dyadic_stage1_cum_bpw
+        );
+        assert!(report.dyadic_stage1_cum_bpw < report.dyadic_total_bpw);
+        assert!(report.dyadic_stage0_rel_l2 > 0.0);
+        assert!(report.dyadic_stage1_rel_l2 < report.dyadic_stage0_rel_l2);
+        assert!(
+            report.dyadic_contraction_ratio < 0.35,
+            "expected geometric contraction ~0.25, got {:.4}",
+            report.dyadic_contraction_ratio
+        );
+
+        assert_eq!(report.pascal40_tensors_tested, 3);
+        assert_eq!(
+            report.pascal40_blocks_tested,
+            ((64 * 256 + 16 * 64 + 8 * 48) / 16) as u64
+        );
+        assert!((report.pascal40_payload_bpw - 2.50).abs() < 1e-12);
+        assert_eq!(report.pascal40_invalid_nibbles, 0);
+        assert!(
+            report.pascal40_sqnr_db > 12.0,
+            "expected PascalShell16 SQNR > 12.0 dB, got {:.2}",
+            report.pascal40_sqnr_db
+        );
+
+        assert_eq!(report.pascal24_tensors_tested, 1); // K=256 only (K % 128 == 0)
+        assert_eq!(report.pascal24_groups_tested, ((64 * 256) / 128) as u64);
+        assert!((report.pascal24_effective_bpw - 1.5625).abs() < 1e-12);
+        assert_eq!(report.pascal24_invalid_nibbles, 0);
+        assert!(
+            report.pascal24_sqnr_db >= 7.4,
+            "expected PascalShell16_24Bit SQNR >= 7.4 dB, got {:.2}",
+            report.pascal24_sqnr_db
+        );
+
+        // NVMe offloaded (engram + ple_embedding) + 1D norm + auxiliary scale = 4 skipped.
+        assert_eq!(report.tensors_skipped, 4);
+        assert!(!report.reached_tensor_limit);
+
+        // Sampling limit caps eligible tensors cleanly.
+        let sampled =
+            benchmark_proof_codecs_checkpoint_with_limit(dir.path(), &["model.safetensors"], 1)
+                .unwrap();
+        assert_eq!(sampled.voronoi_tensors_tested, 1);
+        assert!(sampled.reached_tensor_limit);
+        assert_eq!(sampled.max_benchmark_tensors, 1);
+
+        // Verify human summary formatting and full CLI run in both human & JSON modes.
+        let mut rendered = String::new();
+        append_proof_codecs_benchmark_summary(&mut rendered, &report);
+        assert!(rendered.contains("Book-of-Proof Codecs Benchmark:"));
+        assert!(rendered.contains("Voronoi-BF16 (0-tANS):"));
+        assert!(rendered.contains("Dyadic-BF16 (3-Stage):"));
+        assert!(rendered.contains("PascalShell16 (40-bit):"));
+        assert!(rendered.contains("PascalShell16 (24-bit/128):"));
+
+        run(VerifyWeightsArgs {
+            benchmark_proof_codecs: true,
+            json: false,
+            ..default_verify_args(dir.path().to_path_buf())
+        })
+        .unwrap();
+        run(VerifyWeightsArgs {
+            benchmark_proof_codecs: true,
+            json: true,
+            ..default_verify_args(dir.path().to_path_buf())
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn pack_variant_delta_flxd01_roundtrips_nvfp4_fp8_and_bf16_with_zero_bit_diffs() {
+        use spark_model::atlas_quant::proof_codecs::{
+            ord_bf16, ord_u4, ord_u8, unord_bf16, unord_u4, unord_u8,
+        };
+        use spark_model::weight_map::VariantDeltaDtype;
+
+        // 1. CLI arg validation: --delta-base and --pack-variant-delta require each other and
+        //    conflict with --verify-cert.
+        let parsed = EntryCli::try_parse_from([
+            "flux-cli",
+            "verify-weights",
+            "/tmp/target",
+            "--delta-base",
+            "/tmp/base",
+            "--pack-variant-delta",
+            "/tmp/variant.flxd",
+        ])
+        .unwrap();
+        let EntryCommand::VerifyWeights(cli_args) = parsed.command else {
+            panic!("expected VerifyWeights subcommand");
+        };
+        assert_eq!(cli_args.model_dir, PathBuf::from("/tmp/target"));
+        assert_eq!(cli_args.delta_base, Some(PathBuf::from("/tmp/base")));
+        assert_eq!(
+            cli_args.pack_variant_delta,
+            Some(PathBuf::from("/tmp/variant.flxd"))
+        );
+
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/target",
+                "--pack-variant-delta",
+                "/tmp/variant.flxd",
+            ])
+            .is_err(),
+            "--pack-variant-delta must require --delta-base"
+        );
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/target",
+                "--delta-base",
+                "/tmp/base",
+            ])
+            .is_err(),
+            "--delta-base must require --pack-variant-delta"
+        );
+        assert!(
+            EntryCli::try_parse_from([
+                "flux-cli",
+                "verify-weights",
+                "/tmp/target",
+                "--delta-base",
+                "/tmp/base",
+                "--pack-variant-delta",
+                "/tmp/variant.flxd",
+                "--verify-cert",
+                "/tmp/cert.json",
+            ])
+            .is_err(),
+            "--pack-variant-delta must conflict with --verify-cert"
+        );
+
+        // 2. Build correlated base & target multi-dtype checkpoints (NVFP4 U8+scale, FP8, BF16,
+        //    identical tensor, tiny F32 scale_2 raw replace, and non-NVFP4 U8).
+        let base_dir = TempDir::new("flxd-base");
+        let target_dir = TempDir::new("flxd-target");
+        let out_dir = TempDir::new("flxd-out");
+
+        // Packed NVFP4 U8 (64 x 128 bytes = 16,384 E2M1 weights) with ~94% matching nibbles.
+        let nvfp4_len = 64 * 128;
+        let mut base_nvfp4 = Vec::with_capacity(nvfp4_len);
+        let mut target_nvfp4 = Vec::with_capacity(nvfp4_len);
+        for i in 0..nvfp4_len {
+            let b_lo = ((i * 7 + 3) & 0x0F) as u8;
+            let b_hi = ((i * 11 + 5) & 0x0F) as u8;
+            let t_lo = if i % 17 == 0 {
+                unord_u4(ord_u4(b_lo).wrapping_add(1) & 0x0F)
+            } else {
+                b_lo
+            };
+            let t_hi = if i % 23 == 0 {
+                unord_u4(ord_u4(b_hi).wrapping_sub(1) & 0x0F)
+            } else {
+                b_hi
+            };
+            base_nvfp4.push(b_lo | (b_hi << 4));
+            target_nvfp4.push(t_lo | (t_hi << 4));
+        }
+        let base_nvfp4_scale = vec![0x38u8; 64 * 16];
+        let target_nvfp4_scale = base_nvfp4_scale.clone(); // Identical!
+        let base_scale2 = 0.0125_f32.to_le_bytes().to_vec();
+        let target_scale2 = 0.0130_f32.to_le_bytes().to_vec(); // Tiny 4B diff -> RawReplace!
+
+        // Correlated F8_E4M3 tensor (128 x 128) with ~90% matching elements -> ModularDelta (U8).
+        let base_fp8 = synthetic_fp8_bytes(0xF8DE_17A1, 128 * 128);
+        let mut target_fp8 = base_fp8.clone();
+        for (i, b) in target_fp8.iter_mut().enumerate() {
+            if i % 11 == 0 {
+                *b = unord_u8(ord_u8(*b).wrapping_add(1));
+            }
+        }
+
+        // Correlated BF16 tensor (64 x 128) with small ±1 ULP fine-tune deltas -> ModularDelta (Bf16).
+        let base_bf16 = synthetic_bf16_bits(0xBFDE_17A2, 64 * 128);
+        let mut target_bf16 = base_bf16.clone();
+        for (i, v) in target_bf16.iter_mut().enumerate() {
+            if i % 5 == 0 {
+                let step: u16 = if i % 10 == 0 { 1 } else { u16::MAX };
+                *v = unord_bf16(ord_bf16(*v).wrapping_add(step));
+            }
+        }
+        let base_bf16_bytes = bf16_to_le_bytes(&base_bf16);
+        let target_bf16_bytes = bf16_to_le_bytes(&target_bf16);
+
+        // Identical BF16 tensor (32 x 64) -> Identical (0 payload bytes).
+        let ident_bf16 = bf16_to_le_bytes(&synthetic_bf16_bits(0x1DE7_0003, 32 * 64));
+
+        // Non-NVFP4 U8 tensor (no sibling _scale/_scale_2) -> VariantDeltaDtype::U8 (not U4).
+        let base_aux_u8 = vec![0x40u8; 64];
+        let target_aux_u8 = base_aux_u8.clone();
+
+        let base_tensors: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                "U8",
+                &[64, 128],
+                &base_nvfp4,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale",
+                "F8_E4M3",
+                &[64, 16],
+                &base_nvfp4_scale,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale_2",
+                "F32",
+                &[1],
+                &base_scale2,
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                "F8_E4M3",
+                &[128, 128],
+                &base_fp8,
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                "BF16",
+                &[64, 128],
+                &base_bf16_bytes,
+            ),
+            (
+                "model.layers.1.mlp.down_proj.weight",
+                "BF16",
+                &[32, 64],
+                &ident_bf16,
+            ),
+            ("model.aux.flags", "U8", &[64], &base_aux_u8),
+        ];
+        let target_tensors: Vec<(&str, &str, &[usize], &[u8])> = vec![
+            (
+                "model.layers.0.self_attn.q_proj.weight",
+                "U8",
+                &[64, 128],
+                &target_nvfp4,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale",
+                "F8_E4M3",
+                &[64, 16],
+                &target_nvfp4_scale,
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.weight_scale_2",
+                "F32",
+                &[1],
+                &target_scale2,
+            ),
+            (
+                "model.layers.0.mlp.gate_proj.weight",
+                "F8_E4M3",
+                &[128, 128],
+                &target_fp8,
+            ),
+            (
+                "model.layers.0.mlp.down_proj.weight",
+                "BF16",
+                &[64, 128],
+                &target_bf16_bytes,
+            ),
+            (
+                "model.layers.1.mlp.down_proj.weight",
+                "BF16",
+                &[32, 64],
+                &ident_bf16,
+            ),
+            ("model.aux.flags", "U8", &[64], &target_aux_u8),
+        ];
+
+        write_safetensors_fixture(base_dir.path(), "model.safetensors", &base_tensors);
+        write_safetensors_fixture(target_dir.path(), "model.safetensors", &target_tensors);
+
+        let sha256_arr = |bytes: &[u8]| -> [u8; FLXD_SHA256_BYTES] {
+            let d = ring::digest::digest(&SHA256, bytes);
+            let mut out = [0u8; FLXD_SHA256_BYTES];
+            out.copy_from_slice(d.as_ref());
+            out
+        };
+        let base_hashes: Vec<(&str, [u8; FLXD_SHA256_BYTES])> = base_tensors
+            .iter()
+            .map(|&(name, _, _, raw)| (name, sha256_arr(raw)))
+            .collect();
+        let target_hashes: Vec<(&str, [u8; FLXD_SHA256_BYTES])> = target_tensors
+            .iter()
+            .map(|&(name, _, _, raw)| (name, sha256_arr(raw)))
+            .collect();
+        let expected_base_merkle = compute_checkpoint_merkle_root(&base_hashes);
+        let expected_target_merkle = compute_checkpoint_merkle_root(&target_hashes);
+
+        let out_flxd = out_dir.path().join("variant.flxd");
+        let summary =
+            pack_checkpoint_variant_delta(base_dir.path(), target_dir.path(), &out_flxd, 0, false)
+                .unwrap();
+
+        assert_eq!(summary.tensors_total, 7);
+        assert_eq!(summary.tensors_identical, 3); // weight_scale, ident_bf16, aux.flags
+        assert_eq!(summary.tensors_modular_delta, 3); // NVFP4 U4, FP8 U8, BF16
+        assert_eq!(summary.tensors_raw_replace, 1); // tiny 4-byte F32 scale_2
+        assert_eq!(summary.tensors_skipped, 0);
+        assert_eq!(summary.bit_diffs_verified, 0);
+        assert!(summary.compression_ratio > 1.5);
+        assert!(summary.effective_bpw > 0.0 && summary.effective_bpw < 6.0);
+        assert_eq!(
+            summary.base_merkle_root,
+            spark_model::weight_map::format_sha256_hex(&expected_base_merkle)
+        );
+        assert_eq!(
+            summary.target_merkle_root,
+            spark_model::weight_map::format_sha256_hex(&expected_target_merkle)
+        );
+
+        // Reopen FLXD01 archive and independently verify Merkle binding, dtypes, modes, apply & undo.
+        let mut reader = VariantDeltaPackReader::open(&out_flxd).unwrap();
+        reader.verify_base_binding(&expected_base_merkle).unwrap();
+        let mut wrong_merkle = expected_base_merkle;
+        wrong_merkle[0] ^= 0xFF;
+        assert!(reader.verify_base_binding(&wrong_merkle).is_err());
+        assert_eq!(reader.header().target_merkle_root, expected_target_merkle);
+
+        assert_eq!(
+            reader
+                .entry("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .dtype,
+            VariantDeltaDtype::U4
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.self_attn.q_proj.weight")
+                .unwrap()
+                .mode,
+            VariantTensorMode::ModularDelta
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.mlp.gate_proj.weight")
+                .unwrap()
+                .dtype,
+            VariantDeltaDtype::U8
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.mlp.gate_proj.weight")
+                .unwrap()
+                .mode,
+            VariantTensorMode::ModularDelta
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.mlp.down_proj.weight")
+                .unwrap()
+                .dtype,
+            VariantDeltaDtype::Bf16
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.mlp.down_proj.weight")
+                .unwrap()
+                .mode,
+            VariantTensorMode::ModularDelta
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.1.mlp.down_proj.weight")
+                .unwrap()
+                .mode,
+            VariantTensorMode::Identical
+        );
+        assert_eq!(
+            reader
+                .entry("model.layers.0.self_attn.q_proj.weight_scale_2")
+                .unwrap()
+                .mode,
+            VariantTensorMode::RawReplace
+        );
+        assert_eq!(
+            reader.entry("model.aux.flags").unwrap().dtype,
+            VariantDeltaDtype::U8
+        );
+
+        for (&(name, _, _, base_raw), &(_, _, _, target_raw)) in
+            base_tensors.iter().zip(&target_tensors)
+        {
+            let delta = reader.read_tensor_delta(name).unwrap();
+            let recon = delta.apply_cpu(base_raw).unwrap();
+            assert_eq!(recon, target_raw, "forward apply mismatch on {name}");
+            if delta.mode() == VariantTensorMode::ModularDelta {
+                let undone = delta.undo_cpu(&recon).unwrap();
+                assert_eq!(undone, base_raw, "undo mismatch on {name}");
+            }
+        }
+
+        // Exercise standalone fast CLI path in both human and JSON modes, plus sampling limit.
+        let cli_flxd = out_dir.path().join("cli_variant.flxd");
+        run(VerifyWeightsArgs {
+            delta_base: Some(base_dir.path().to_path_buf()),
+            pack_variant_delta: Some(cli_flxd.clone()),
+            json: false,
+            ..default_verify_args(target_dir.path().to_path_buf())
+        })
+        .unwrap();
+        assert!(cli_flxd.is_file());
+
+        let cli_json_flxd = out_dir.path().join("cli_variant_sampled.flxd");
+        run(VerifyWeightsArgs {
+            delta_base: Some(base_dir.path().to_path_buf()),
+            pack_variant_delta: Some(cli_json_flxd.clone()),
+            max_benchmark_tensors: 2,
+            json: true,
+            ..default_verify_args(target_dir.path().to_path_buf())
+        })
+        .unwrap();
+        let sampled_reader = VariantDeltaPackReader::open(&cli_json_flxd).unwrap();
+        assert_eq!(sampled_reader.len(), 2);
     }
 }

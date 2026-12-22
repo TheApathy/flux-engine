@@ -53,6 +53,21 @@ Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
       `mul.wide.u32` / `mul.lo.s64` tile-offset/`sm_bytes`/`out_fp8`/`A_row`/
       `scale_row_ptr`/`sm_r0` addressing, odd-`K` store guard, and `s_tiles[wid]`
       SMEM offset bounds (`wid * 3920 < 7840`).
+  - PTX-EQ-9 (`modular_delta_apply.cu` / `modular_delta_apply_{u4,u8,bf16}`):
+      Lifts real `sm_121a` PTX prologues, scalar paths, and 4x32-bit SWAR apply &
+      undo blocks across ALL three dtypes (`u4`, `u8`, `bf16`), proving bit-exact
+      equivalence to Rust `atlas_quant::proof_codecs::{ord_*, unord_*}` + ZigZag
+      decode across ALL `2^32` SWAR words (zero cross-lane carry/borrow bleed),
+      exact compiled PTX reversibility `undo(apply(base, zz)) == base` (0 differing
+      bits), exact `num_elems == 0` & 16-byte alignment guards, and 64-bit indexing.
+  - PTX-EQ-10 (`dyadic_bf16_gemv.cu` / `dyadic_bf16_reconstruct_exact` +
+      `pascal_shell16_gemv.cu` / `pascal_shell16_unpack_e2m1`):
+      Lifts real `sm_121a` PTX of 8-way vectorized `uint4` + scalar exact BF16
+      `sign|exp|m0|m1|m2` reassembly across all `65,536` BF16 bit patterns (with
+      arbitrary upper 24-bit `s_tans` metadata and 64-bit `out_bf16`/stride
+      addressing), AND lifts `pascal_shell16_unpack_e2m1` 5-byte `code40` decode,
+      `code40 >= 1_053_888_675_840` OOB zero-clamping, 3-shell offset dispatch,
+      E2M1 nibble packing, and aligned `u64` vs unaligned `8 x u8` store parity.
 """
 
 from __future__ import annotations
@@ -102,6 +117,15 @@ BOUND_SOURCES: dict[str, tuple[str, ...]] = {
     "PTX-EQ-8": (
         "kernels/gb10/common/tans_fp8_gemv.cu",
         "crates/atlas-quant/src/tans_fp8.rs",
+    ),
+    "PTX-EQ-9": (
+        "kernels/gb10/common/modular_delta_apply.cu",
+        "crates/atlas-quant/src/proof_codecs.rs",
+    ),
+    "PTX-EQ-10": (
+        "kernels/gb10/common/dyadic_bf16_gemv.cu",
+        "kernels/gb10/common/pascal_shell16_gemv.cu",
+        "crates/atlas-quant/src/proof_codecs.rs",
     ),
 }
 
@@ -170,6 +194,42 @@ SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
         "pub const fn fp8_join_exp_sm(exp4: u8, sm4: u8) -> u8",
         "pub const fn fp8_pair_split(w0: u8, w1: u8) -> (u8, u8)",
         "pub const fn fp8_pair_join(exp_pair: u8, sm_pair: u8) -> (u8, u8)",
+    ),
+    "kernels/gb10/common/modular_delta_apply.cu": (
+        "modular_delta_apply_u4",
+        "modular_delta_apply_u8",
+        "modular_delta_apply_bf16",
+        "apply_u4_word",
+        "apply_u8_word",
+        "apply_bf16_word",
+        "if (num_bytes == 0u)",
+        "if (num_elems == 0u)",
+    ),
+    "kernels/gb10/common/dyadic_bf16_gemv.cu": (
+        "dyadic_bf16_reconstruct_exact",
+        "dyadic_stage2_u16",
+        "swar_has_byte_ff",
+        "if (N == 0u || K == 0u || (K & 31u) != 0u)",
+        "const uint64_t row_3b_stride = (K_ull >> 3) * 3ull;",
+        "const uint64_t row_2b_stride = K_ull >> 2;",
+    ),
+    "kernels/gb10/common/pascal_shell16_gemv.cu": (
+        "pascal_shell16_unpack_e2m1",
+        "pascal_shell16_24bit_gemv_bf16",
+        "static constexpr uint64_t SHELL40_TOTAL = 1053888675840ULL;",
+        "static constexpr uint32_t SHELL24_TOTAL = 16765632u;",
+        "if (code40 >= SHELL40_TOTAL)",
+        "if (N == 0u || K == 0u || (K & 15u) != 0u)",
+    ),
+    "crates/atlas-quant/src/proof_codecs.rs": (
+        "pub const fn ord_u4(nibble: u8) -> u8",
+        "pub const fn unord_u4(ord: u8) -> u8",
+        "pub const fn ord_u8(fp8: u8) -> u8",
+        "pub const fn unord_u8(ord: u8) -> u8",
+        "pub const fn ord_bf16(bits: u16) -> u16",
+        "pub const fn unord_bf16(ord: u16) -> u16",
+        "pub struct DyadicSeriesGpuTileLayout",
+        "pub struct PascalShell16_24Bit",
     ),
 }
 
@@ -1072,6 +1132,1320 @@ $L__BB1_478:
 	ret;
 }
 """,
+    "modular_delta_apply": """
+.visible .entry modular_delta_apply_u4(
+	.param .u64 .ptr .align 1 modular_delta_apply_u4_param_0,
+	.param .u64 .ptr .align 1 modular_delta_apply_u4_param_1,
+	.param .u64 .ptr .align 1 modular_delta_apply_u4_param_2,
+	.param .u64 modular_delta_apply_u4_param_3,
+	.param .u32 modular_delta_apply_u4_param_4
+)
+.maxntid 256
+{
+	.reg .pred 	%p<21>;
+	.reg .b16 	%rs<81>;
+	.reg .b32 	%r<190>;
+	.reg .b64 	%rd<52>;
+
+	ld.param.u64 	%rd24, [modular_delta_apply_u4_param_0];
+	ld.param.u64 	%rd25, [modular_delta_apply_u4_param_1];
+	ld.param.u64 	%rd26, [modular_delta_apply_u4_param_2];
+	ld.param.u64 	%rd27, [modular_delta_apply_u4_param_3];
+	ld.param.u32 	%r1, [modular_delta_apply_u4_param_4];
+	cvta.to.global.u64 	%rd1, %rd26;
+	cvta.to.global.u64 	%rd2, %rd25;
+	cvta.to.global.u64 	%rd3, %rd24;
+	setp.eq.s64 	%p1, %rd27, 0;
+	@%p1 bra 	$L__BB0_12;
+	mov.u32 	%r2, %ctaid.x;
+	mov.u32 	%r3, %ntid.x;
+	mul.wide.u32 	%rd28, %r2, %r3;
+	mov.u32 	%r4, %tid.x;
+	cvt.u64.u32 	%rd29, %r4;
+	add.s64 	%rd51, %rd28, %rd29;
+	mov.u32 	%r5, %nctaid.x;
+	mul.wide.u32 	%rd5, %r5, %r3;
+	or.b64  	%rd30, %rd25, %rd24;
+	or.b64  	%rd31, %rd30, %rd26;
+	and.b64  	%rd32, %rd31, 15;
+	setp.eq.s64 	%p2, %rd32, 0;
+	@%p2 bra 	$L__BB0_4;
+	setp.ge.u64 	%p3, %rd51, %rd27;
+	@%p3 bra 	$L__BB0_12;
+$L__BB0_3:
+	setp.gt.s32 	%p4, %r1, -1;
+	add.s64 	%rd33, %rd3, %rd51;
+	ld.global.u8 	%rs1, [%rd33];
+	cvt.s16.s8 	%rs2, %rs1;
+	add.s64 	%rd34, %rd2, %rd51;
+	ld.global.u8 	%rs3, [%rd34];
+	and.b16  	%rs4, %rs1, 8;
+	setp.eq.s16 	%p5, %rs4, 0;
+	and.b16  	%rs5, %rs1, 7;
+	selp.b16 	%rs6, 8, 7, %p5;
+	xor.b16  	%rs7, %rs6, %rs5;
+	shr.u16 	%rs8, %rs1, 4;
+	not.b16 	%rs9, %rs8;
+	and.b16  	%rs10, %rs9, 7;
+	xor.b16  	%rs11, %rs8, 8;
+	setp.lt.s16 	%p6, %rs2, 0;
+	selp.b16 	%rs12, %rs10, %rs11, %p6;
+	shr.u16 	%rs13, %rs3, 1;
+	and.b16  	%rs14, %rs13, 7;
+	and.b16  	%rs15, %rs3, 1;
+	neg.s16 	%rs16, %rs15;
+	and.b16  	%rs17, %rs16, 15;
+	xor.b16  	%rs18, %rs17, %rs14;
+	shr.u16 	%rs19, %rs3, 5;
+	shl.b16 	%rs20, %rs3, 3;
+	cvt.s16.s8 	%rs21, %rs20;
+	shr.u16 	%rs22, %rs21, 7;
+	and.b16  	%rs23, %rs22, 15;
+	xor.b16  	%rs24, %rs23, %rs19;
+	neg.s16 	%rs25, %rs18;
+	selp.b16 	%rs26, %rs18, %rs25, %p4;
+	add.s16 	%rs27, %rs26, %rs7;
+	neg.s16 	%rs28, %rs24;
+	selp.b16 	%rs29, %rs24, %rs28, %p4;
+	add.s16 	%rs30, %rs29, %rs12;
+	and.b16  	%rs31, %rs27, 8;
+	setp.eq.s16 	%p7, %rs31, 0;
+	and.b16  	%rs32, %rs27, 7;
+	xor.b16  	%rs33, %rs32, 15;
+	selp.b16 	%rs34, %rs33, %rs32, %p7;
+	and.b16  	%rs35, %rs30, 8;
+	setp.eq.s16 	%p8, %rs35, 0;
+	shl.b16 	%rs36, %rs30, 4;
+	and.b16  	%rs37, %rs36, 112;
+	xor.b16  	%rs38, %rs37, 240;
+	selp.b16 	%rs39, %rs38, %rs37, %p8;
+	or.b16  	%rs40, %rs39, %rs34;
+	add.s64 	%rd35, %rd1, %rd51;
+	st.global.u8 	[%rd35], %rs40;
+	add.s64 	%rd51, %rd51, %rd5;
+	setp.lt.u64 	%p9, %rd51, %rd27;
+	@%p9 bra 	$L__BB0_3;
+	bra.uni 	$L__BB0_12;
+$L__BB0_4:
+	shr.u64 	%rd6, %rd27, 4;
+	setp.ge.u64 	%p10, %rd51, %rd6;
+	@%p10 bra 	$L__BB0_10;
+	setp.gt.s32 	%p11, %r1, -1;
+	@%p11 bra 	$L__BB0_8;
+	shl.b64 	%rd48, %rd51, 4;
+	shl.b64 	%rd8, %rd5, 4;
+	mov.u64 	%rd49, %rd51;
+$L__BB0_7:
+	add.s64 	%rd36, %rd3, %rd48;
+	ld.global.v4.u32 	{%r6, %r7, %r8, %r9}, [%rd36];
+	add.s64 	%rd37, %rd2, %rd48;
+	ld.global.v4.u32 	{%r10, %r11, %r12, %r13}, [%rd37];
+	and.b32  	%r14, %r6, -2004318072;
+	shr.u32 	%r15, %r14, 3;
+	sub.s32 	%r16, %r14, %r15;
+	or.b32  	%r17, %r16, -2004318072;
+	xor.b32  	%r18, %r17, %r6;
+	and.b32  	%r19, %r10, 286331153;
+	shr.u32 	%r20, %r10, 1;
+	mul.lo.s32 	%r21, %r19, 15;
+	xor.b32  	%r22, %r20, %r21;
+	or.b32  	%r23, %r18, -2004318072;
+	and.b32  	%r24, %r22, 2004318071;
+	sub.s32 	%r25, %r23, %r24;
+	xor.b32  	%r26, %r21, %r18;
+	and.b32  	%r27, %r26, -2004318072;
+	xor.b32  	%r28, %r27, %r25;
+	and.b32  	%r29, %r28, -2004318072;
+	shr.u32 	%r30, %r29, 3;
+	sub.s32 	%r31, %r29, %r30;
+	or.b32  	%r32, %r31, -2004318072;
+	xor.b32  	%r33, %r28, %r32;
+	xor.b32  	%r34, %r33, -2004318072;
+	and.b32  	%r35, %r7, -2004318072;
+	shr.u32 	%r36, %r35, 3;
+	sub.s32 	%r37, %r35, %r36;
+	or.b32  	%r38, %r37, -2004318072;
+	xor.b32  	%r39, %r38, %r7;
+	and.b32  	%r40, %r11, 286331153;
+	shr.u32 	%r41, %r11, 1;
+	mul.lo.s32 	%r42, %r40, 15;
+	xor.b32  	%r43, %r41, %r42;
+	or.b32  	%r44, %r39, -2004318072;
+	and.b32  	%r45, %r43, 2004318071;
+	sub.s32 	%r46, %r44, %r45;
+	xor.b32  	%r47, %r42, %r39;
+	and.b32  	%r48, %r47, -2004318072;
+	xor.b32  	%r49, %r48, %r46;
+	and.b32  	%r50, %r49, -2004318072;
+	shr.u32 	%r51, %r50, 3;
+	sub.s32 	%r52, %r50, %r51;
+	or.b32  	%r53, %r52, -2004318072;
+	xor.b32  	%r54, %r49, %r53;
+	xor.b32  	%r55, %r54, -2004318072;
+	and.b32  	%r56, %r8, -2004318072;
+	shr.u32 	%r57, %r56, 3;
+	sub.s32 	%r58, %r56, %r57;
+	or.b32  	%r59, %r58, -2004318072;
+	xor.b32  	%r60, %r59, %r8;
+	and.b32  	%r61, %r12, 286331153;
+	shr.u32 	%r62, %r12, 1;
+	mul.lo.s32 	%r63, %r61, 15;
+	xor.b32  	%r64, %r62, %r63;
+	or.b32  	%r65, %r60, -2004318072;
+	and.b32  	%r66, %r64, 2004318071;
+	sub.s32 	%r67, %r65, %r66;
+	xor.b32  	%r68, %r63, %r60;
+	and.b32  	%r69, %r68, -2004318072;
+	xor.b32  	%r70, %r69, %r67;
+	and.b32  	%r71, %r70, -2004318072;
+	shr.u32 	%r72, %r71, 3;
+	sub.s32 	%r73, %r71, %r72;
+	or.b32  	%r74, %r73, -2004318072;
+	xor.b32  	%r75, %r70, %r74;
+	xor.b32  	%r76, %r75, -2004318072;
+	and.b32  	%r77, %r9, -2004318072;
+	shr.u32 	%r78, %r77, 3;
+	sub.s32 	%r79, %r77, %r78;
+	or.b32  	%r80, %r79, -2004318072;
+	xor.b32  	%r81, %r80, %r9;
+	and.b32  	%r82, %r13, 286331153;
+	shr.u32 	%r83, %r13, 1;
+	mul.lo.s32 	%r84, %r82, 15;
+	xor.b32  	%r85, %r83, %r84;
+	or.b32  	%r86, %r81, -2004318072;
+	and.b32  	%r87, %r85, 2004318071;
+	sub.s32 	%r88, %r86, %r87;
+	xor.b32  	%r89, %r84, %r81;
+	and.b32  	%r90, %r89, -2004318072;
+	xor.b32  	%r91, %r90, %r88;
+	and.b32  	%r92, %r91, -2004318072;
+	shr.u32 	%r93, %r92, 3;
+	sub.s32 	%r94, %r92, %r93;
+	or.b32  	%r95, %r94, -2004318072;
+	xor.b32  	%r96, %r91, %r95;
+	xor.b32  	%r97, %r96, -2004318072;
+	add.s64 	%rd38, %rd1, %rd48;
+	st.global.v4.u32 	[%rd38], {%r34, %r55, %r76, %r97};
+	add.s64 	%rd49, %rd49, %rd5;
+	add.s64 	%rd48, %rd48, %rd8;
+	setp.lt.u64 	%p12, %rd49, %rd6;
+	@%p12 bra 	$L__BB0_7;
+	bra.uni 	$L__BB0_10;
+$L__BB0_8:
+	shl.b64 	%rd46, %rd51, 4;
+	shl.b64 	%rd10, %rd5, 4;
+	mov.u64 	%rd47, %rd51;
+$L__BB0_9:
+	add.s64 	%rd39, %rd3, %rd46;
+	ld.global.v4.u32 	{%r98, %r99, %r100, %r101}, [%rd39];
+	add.s64 	%rd40, %rd2, %rd46;
+	ld.global.v4.u32 	{%r102, %r103, %r104, %r105}, [%rd40];
+	and.b32  	%r106, %r98, -2004318072;
+	shr.u32 	%r107, %r106, 3;
+	sub.s32 	%r108, %r106, %r107;
+	or.b32  	%r109, %r108, -2004318072;
+	xor.b32  	%r110, %r109, %r98;
+	and.b32  	%r111, %r102, 286331153;
+	shr.u32 	%r112, %r102, 1;
+	mul.lo.s32 	%r113, %r111, 15;
+	xor.b32  	%r114, %r112, %r113;
+	and.b32  	%r115, %r110, 2004318071;
+	and.b32  	%r116, %r114, 2004318071;
+	add.s32 	%r117, %r116, %r115;
+	xor.b32  	%r118, %r113, %r110;
+	and.b32  	%r119, %r118, -2004318072;
+	xor.b32  	%r120, %r117, %r119;
+	not.b32 	%r121, %r120;
+	and.b32  	%r122, %r121, -2004318072;
+	shr.u32 	%r123, %r122, 3;
+	sub.s32 	%r124, %r122, %r123;
+	or.b32  	%r125, %r124, -2004318072;
+	xor.b32  	%r126, %r125, %r120;
+	and.b32  	%r127, %r99, -2004318072;
+	shr.u32 	%r128, %r127, 3;
+	sub.s32 	%r129, %r127, %r128;
+	or.b32  	%r130, %r129, -2004318072;
+	xor.b32  	%r131, %r130, %r99;
+	and.b32  	%r132, %r103, 286331153;
+	shr.u32 	%r133, %r103, 1;
+	mul.lo.s32 	%r134, %r132, 15;
+	xor.b32  	%r135, %r133, %r134;
+	and.b32  	%r136, %r131, 2004318071;
+	and.b32  	%r137, %r135, 2004318071;
+	add.s32 	%r138, %r137, %r136;
+	xor.b32  	%r139, %r134, %r131;
+	and.b32  	%r140, %r139, -2004318072;
+	xor.b32  	%r141, %r138, %r140;
+	not.b32 	%r142, %r141;
+	and.b32  	%r143, %r142, -2004318072;
+	shr.u32 	%r144, %r143, 3;
+	sub.s32 	%r145, %r143, %r144;
+	or.b32  	%r146, %r145, -2004318072;
+	xor.b32  	%r147, %r146, %r141;
+	and.b32  	%r148, %r100, -2004318072;
+	shr.u32 	%r149, %r148, 3;
+	sub.s32 	%r150, %r148, %r149;
+	or.b32  	%r151, %r150, -2004318072;
+	xor.b32  	%r152, %r151, %r100;
+	and.b32  	%r153, %r104, 286331153;
+	shr.u32 	%r154, %r104, 1;
+	mul.lo.s32 	%r155, %r153, 15;
+	xor.b32  	%r156, %r154, %r155;
+	and.b32  	%r157, %r152, 2004318071;
+	and.b32  	%r158, %r156, 2004318071;
+	add.s32 	%r159, %r158, %r157;
+	xor.b32  	%r160, %r155, %r152;
+	and.b32  	%r161, %r160, -2004318072;
+	xor.b32  	%r162, %r159, %r161;
+	not.b32 	%r163, %r162;
+	and.b32  	%r164, %r163, -2004318072;
+	shr.u32 	%r165, %r164, 3;
+	sub.s32 	%r166, %r164, %r165;
+	or.b32  	%r167, %r166, -2004318072;
+	xor.b32  	%r168, %r167, %r162;
+	and.b32  	%r169, %r101, -2004318072;
+	shr.u32 	%r170, %r169, 3;
+	sub.s32 	%r171, %r169, %r170;
+	or.b32  	%r172, %r171, -2004318072;
+	xor.b32  	%r173, %r172, %r101;
+	and.b32  	%r174, %r105, 286331153;
+	shr.u32 	%r175, %r105, 1;
+	mul.lo.s32 	%r176, %r174, 15;
+	xor.b32  	%r177, %r175, %r176;
+	and.b32  	%r178, %r173, 2004318071;
+	and.b32  	%r179, %r177, 2004318071;
+	add.s32 	%r180, %r179, %r178;
+	xor.b32  	%r181, %r176, %r173;
+	and.b32  	%r182, %r181, -2004318072;
+	xor.b32  	%r183, %r180, %r182;
+	not.b32 	%r184, %r183;
+	and.b32  	%r185, %r184, -2004318072;
+	shr.u32 	%r186, %r185, 3;
+	sub.s32 	%r187, %r185, %r186;
+	or.b32  	%r188, %r187, -2004318072;
+	xor.b32  	%r189, %r188, %r183;
+	add.s64 	%rd41, %rd1, %rd46;
+	st.global.v4.u32 	[%rd41], {%r126, %r147, %r168, %r189};
+	add.s64 	%rd47, %rd47, %rd5;
+	add.s64 	%rd46, %rd46, %rd10;
+	setp.lt.u64 	%p13, %rd47, %rd6;
+	@%p13 bra 	$L__BB0_9;
+$L__BB0_12:
+	ret;
+
+}
+.visible .entry modular_delta_apply_u8(
+	.param .u64 .ptr .align 1 modular_delta_apply_u8_param_0,
+	.param .u64 .ptr .align 1 modular_delta_apply_u8_param_1,
+	.param .u64 .ptr .align 1 modular_delta_apply_u8_param_2,
+	.param .u64 modular_delta_apply_u8_param_3,
+	.param .u32 modular_delta_apply_u8_param_4
+)
+.maxntid 256
+{
+	.reg .pred 	%p<17>;
+	.reg .b16 	%rs<31>;
+	.reg .b32 	%r<190>;
+	.reg .b64 	%rd<52>;
+
+	ld.param.u64 	%rd24, [modular_delta_apply_u8_param_0];
+	ld.param.u64 	%rd25, [modular_delta_apply_u8_param_1];
+	ld.param.u64 	%rd26, [modular_delta_apply_u8_param_2];
+	ld.param.u64 	%rd27, [modular_delta_apply_u8_param_3];
+	ld.param.u32 	%r1, [modular_delta_apply_u8_param_4];
+	cvta.to.global.u64 	%rd1, %rd26;
+	cvta.to.global.u64 	%rd2, %rd25;
+	cvta.to.global.u64 	%rd3, %rd24;
+	setp.eq.s64 	%p1, %rd27, 0;
+	@%p1 bra 	$L__BB1_12;
+	mov.u32 	%r2, %ctaid.x;
+	mov.u32 	%r3, %ntid.x;
+	mul.wide.u32 	%rd28, %r2, %r3;
+	mov.u32 	%r4, %tid.x;
+	cvt.u64.u32 	%rd29, %r4;
+	add.s64 	%rd51, %rd28, %rd29;
+	mov.u32 	%r5, %nctaid.x;
+	mul.wide.u32 	%rd5, %r5, %r3;
+	or.b64  	%rd30, %rd25, %rd24;
+	or.b64  	%rd31, %rd30, %rd26;
+	and.b64  	%rd32, %rd31, 15;
+	setp.eq.s64 	%p2, %rd32, 0;
+	@%p2 bra 	$L__BB1_4;
+	setp.ge.u64 	%p3, %rd51, %rd27;
+	@%p3 bra 	$L__BB1_12;
+$L__BB1_3:
+	setp.lt.s32 	%p4, %r1, 0;
+	add.s64 	%rd33, %rd3, %rd51;
+	ld.global.s8 	%rs1, [%rd33];
+	add.s64 	%rd34, %rd2, %rd51;
+	ld.global.u8 	%rs2, [%rd34];
+	setp.gt.s16 	%p5, %rs1, -1;
+	selp.b16 	%rs3, -128, -1, %p5;
+	xor.b16  	%rs4, %rs3, %rs1;
+	shr.u16 	%rs5, %rs2, 1;
+	and.b16  	%rs6, %rs2, 1;
+	neg.s16 	%rs7, %rs6;
+	xor.b16  	%rs8, %rs5, %rs7;
+	neg.s16 	%rs9, %rs8;
+	selp.b16 	%rs10, %rs9, %rs8, %p4;
+	add.s16 	%rs11, %rs10, %rs4;
+	cvt.s16.s8 	%rs12, %rs11;
+	and.b16  	%rs13, %rs11, 127;
+	not.b16 	%rs14, %rs11;
+	setp.lt.s16 	%p6, %rs12, 0;
+	selp.b16 	%rs15, %rs13, %rs14, %p6;
+	add.s64 	%rd35, %rd1, %rd51;
+	st.global.u8 	[%rd35], %rs15;
+	add.s64 	%rd51, %rd51, %rd5;
+	setp.lt.u64 	%p7, %rd51, %rd27;
+	@%p7 bra 	$L__BB1_3;
+	bra.uni 	$L__BB1_12;
+$L__BB1_4:
+	shr.u64 	%rd6, %rd27, 4;
+	setp.ge.u64 	%p8, %rd51, %rd6;
+	@%p8 bra 	$L__BB1_10;
+	setp.gt.s32 	%p9, %r1, -1;
+	@%p9 bra 	$L__BB1_8;
+	shl.b64 	%rd48, %rd51, 4;
+	shl.b64 	%rd8, %rd5, 4;
+	mov.u64 	%rd49, %rd51;
+$L__BB1_7:
+	add.s64 	%rd36, %rd3, %rd48;
+	ld.global.v4.u32 	{%r6, %r7, %r8, %r9}, [%rd36];
+	add.s64 	%rd37, %rd2, %rd48;
+	ld.global.v4.u32 	{%r10, %r11, %r12, %r13}, [%rd37];
+	and.b32  	%r14, %r6, -2139062144;
+	shr.u32 	%r15, %r14, 7;
+	sub.s32 	%r16, %r14, %r15;
+	or.b32  	%r17, %r16, -2139062144;
+	xor.b32  	%r18, %r17, %r6;
+	and.b32  	%r19, %r10, 16843009;
+	shr.u32 	%r20, %r10, 1;
+	mul.lo.s32 	%r21, %r19, 255;
+	xor.b32  	%r22, %r20, %r21;
+	or.b32  	%r23, %r18, -2139062144;
+	and.b32  	%r24, %r22, 2139062143;
+	sub.s32 	%r25, %r23, %r24;
+	xor.b32  	%r26, %r21, %r18;
+	and.b32  	%r27, %r26, -2139062144;
+	xor.b32  	%r28, %r27, %r25;
+	and.b32  	%r29, %r28, -2139062144;
+	shr.u32 	%r30, %r29, 7;
+	sub.s32 	%r31, %r29, %r30;
+	or.b32  	%r32, %r31, -2139062144;
+	xor.b32  	%r33, %r28, %r32;
+	xor.b32  	%r34, %r33, -2139062144;
+	and.b32  	%r35, %r7, -2139062144;
+	shr.u32 	%r36, %r35, 7;
+	sub.s32 	%r37, %r35, %r36;
+	or.b32  	%r38, %r37, -2139062144;
+	xor.b32  	%r39, %r38, %r7;
+	and.b32  	%r40, %r11, 16843009;
+	shr.u32 	%r41, %r11, 1;
+	mul.lo.s32 	%r42, %r40, 255;
+	xor.b32  	%r43, %r41, %r42;
+	or.b32  	%r44, %r39, -2139062144;
+	and.b32  	%r45, %r43, 2139062143;
+	sub.s32 	%r46, %r44, %r45;
+	xor.b32  	%r47, %r42, %r39;
+	and.b32  	%r48, %r47, -2139062144;
+	xor.b32  	%r49, %r48, %r46;
+	and.b32  	%r50, %r49, -2139062144;
+	shr.u32 	%r51, %r50, 7;
+	sub.s32 	%r52, %r50, %r51;
+	or.b32  	%r53, %r52, -2139062144;
+	xor.b32  	%r54, %r49, %r53;
+	xor.b32  	%r55, %r54, -2139062144;
+	and.b32  	%r56, %r8, -2139062144;
+	shr.u32 	%r57, %r56, 7;
+	sub.s32 	%r58, %r56, %r57;
+	or.b32  	%r59, %r58, -2139062144;
+	xor.b32  	%r60, %r59, %r8;
+	and.b32  	%r61, %r12, 16843009;
+	shr.u32 	%r62, %r12, 1;
+	mul.lo.s32 	%r63, %r61, 255;
+	xor.b32  	%r64, %r62, %r63;
+	or.b32  	%r65, %r60, -2139062144;
+	and.b32  	%r66, %r64, 2139062143;
+	sub.s32 	%r67, %r65, %r66;
+	xor.b32  	%r68, %r63, %r60;
+	and.b32  	%r69, %r68, -2139062144;
+	xor.b32  	%r70, %r69, %r67;
+	and.b32  	%r71, %r70, -2139062144;
+	shr.u32 	%r72, %r71, 7;
+	sub.s32 	%r73, %r71, %r72;
+	or.b32  	%r74, %r73, -2139062144;
+	xor.b32  	%r75, %r70, %r74;
+	xor.b32  	%r76, %r75, -2139062144;
+	and.b32  	%r77, %r9, -2139062144;
+	shr.u32 	%r78, %r77, 7;
+	sub.s32 	%r79, %r77, %r78;
+	or.b32  	%r80, %r79, -2139062144;
+	xor.b32  	%r81, %r80, %r9;
+	and.b32  	%r82, %r13, 16843009;
+	shr.u32 	%r83, %r13, 1;
+	mul.lo.s32 	%r84, %r82, 255;
+	xor.b32  	%r85, %r83, %r84;
+	or.b32  	%r86, %r81, -2139062144;
+	and.b32  	%r87, %r85, 2139062143;
+	sub.s32 	%r88, %r86, %r87;
+	xor.b32  	%r89, %r84, %r81;
+	and.b32  	%r90, %r89, -2139062144;
+	xor.b32  	%r91, %r90, %r88;
+	and.b32  	%r92, %r91, -2139062144;
+	shr.u32 	%r93, %r92, 7;
+	sub.s32 	%r94, %r92, %r93;
+	or.b32  	%r95, %r94, -2139062144;
+	xor.b32  	%r96, %r91, %r95;
+	xor.b32  	%r97, %r96, -2139062144;
+	add.s64 	%rd38, %rd1, %rd48;
+	st.global.v4.u32 	[%rd38], {%r34, %r55, %r76, %r97};
+	add.s64 	%rd49, %rd49, %rd5;
+	add.s64 	%rd48, %rd48, %rd8;
+	setp.lt.u64 	%p10, %rd49, %rd6;
+	@%p10 bra 	$L__BB1_7;
+	bra.uni 	$L__BB1_10;
+$L__BB1_8:
+	shl.b64 	%rd46, %rd51, 4;
+	shl.b64 	%rd10, %rd5, 4;
+	mov.u64 	%rd47, %rd51;
+$L__BB1_9:
+	add.s64 	%rd39, %rd3, %rd46;
+	ld.global.v4.u32 	{%r98, %r99, %r100, %r101}, [%rd39];
+	add.s64 	%rd40, %rd2, %rd46;
+	ld.global.v4.u32 	{%r102, %r103, %r104, %r105}, [%rd40];
+	and.b32  	%r106, %r98, -2139062144;
+	shr.u32 	%r107, %r106, 7;
+	sub.s32 	%r108, %r106, %r107;
+	or.b32  	%r109, %r108, -2139062144;
+	xor.b32  	%r110, %r109, %r98;
+	and.b32  	%r111, %r102, 16843009;
+	shr.u32 	%r112, %r102, 1;
+	mul.lo.s32 	%r113, %r111, 255;
+	xor.b32  	%r114, %r112, %r113;
+	and.b32  	%r115, %r110, 2139062143;
+	and.b32  	%r116, %r114, 2139062143;
+	add.s32 	%r117, %r116, %r115;
+	xor.b32  	%r118, %r113, %r110;
+	and.b32  	%r119, %r118, -2139062144;
+	xor.b32  	%r120, %r117, %r119;
+	not.b32 	%r121, %r120;
+	and.b32  	%r122, %r121, -2139062144;
+	shr.u32 	%r123, %r122, 7;
+	sub.s32 	%r124, %r122, %r123;
+	or.b32  	%r125, %r124, -2139062144;
+	xor.b32  	%r126, %r125, %r120;
+	and.b32  	%r127, %r99, -2139062144;
+	shr.u32 	%r128, %r127, 7;
+	sub.s32 	%r129, %r127, %r128;
+	or.b32  	%r130, %r129, -2139062144;
+	xor.b32  	%r131, %r130, %r99;
+	and.b32  	%r132, %r103, 16843009;
+	shr.u32 	%r133, %r103, 1;
+	mul.lo.s32 	%r134, %r132, 255;
+	xor.b32  	%r135, %r133, %r134;
+	and.b32  	%r136, %r131, 2139062143;
+	and.b32  	%r137, %r135, 2139062143;
+	add.s32 	%r138, %r137, %r136;
+	xor.b32  	%r139, %r134, %r131;
+	and.b32  	%r140, %r139, -2139062144;
+	xor.b32  	%r141, %r138, %r140;
+	not.b32 	%r142, %r141;
+	and.b32  	%r143, %r142, -2139062144;
+	shr.u32 	%r144, %r143, 7;
+	sub.s32 	%r145, %r143, %r144;
+	or.b32  	%r146, %r145, -2139062144;
+	xor.b32  	%r147, %r146, %r141;
+	and.b32  	%r148, %r100, -2139062144;
+	shr.u32 	%r149, %r148, 7;
+	sub.s32 	%r150, %r148, %r149;
+	or.b32  	%r151, %r150, -2139062144;
+	xor.b32  	%r152, %r151, %r100;
+	and.b32  	%r153, %r104, 16843009;
+	shr.u32 	%r154, %r104, 1;
+	mul.lo.s32 	%r155, %r153, 255;
+	xor.b32  	%r156, %r154, %r155;
+	and.b32  	%r157, %r152, 2139062143;
+	and.b32  	%r158, %r156, 2139062143;
+	add.s32 	%r159, %r158, %r157;
+	xor.b32  	%r160, %r155, %r152;
+	and.b32  	%r161, %r160, -2139062144;
+	xor.b32  	%r162, %r159, %r161;
+	not.b32 	%r163, %r162;
+	and.b32  	%r164, %r163, -2139062144;
+	shr.u32 	%r165, %r164, 7;
+	sub.s32 	%r166, %r164, %r165;
+	or.b32  	%r167, %r166, -2139062144;
+	xor.b32  	%r168, %r167, %r162;
+	and.b32  	%r169, %r101, -2139062144;
+	shr.u32 	%r170, %r169, 7;
+	sub.s32 	%r171, %r169, %r170;
+	or.b32  	%r172, %r171, -2139062144;
+	xor.b32  	%r173, %r172, %r101;
+	and.b32  	%r174, %r105, 16843009;
+	shr.u32 	%r175, %r105, 1;
+	mul.lo.s32 	%r176, %r174, 255;
+	xor.b32  	%r177, %r175, %r176;
+	and.b32  	%r178, %r173, 2139062143;
+	and.b32  	%r179, %r177, 2139062143;
+	add.s32 	%r180, %r179, %r178;
+	xor.b32  	%r181, %r176, %r173;
+	and.b32  	%r182, %r181, -2139062144;
+	xor.b32  	%r183, %r180, %r182;
+	not.b32 	%r184, %r183;
+	and.b32  	%r185, %r184, -2139062144;
+	shr.u32 	%r186, %r185, 7;
+	sub.s32 	%r187, %r185, %r186;
+	or.b32  	%r188, %r187, -2139062144;
+	xor.b32  	%r189, %r188, %r183;
+	add.s64 	%rd41, %rd1, %rd46;
+	st.global.v4.u32 	[%rd41], {%r126, %r147, %r168, %r189};
+	add.s64 	%rd47, %rd47, %rd5;
+	add.s64 	%rd46, %rd46, %rd10;
+	setp.lt.u64 	%p11, %rd47, %rd6;
+	@%p11 bra 	$L__BB1_9;
+$L__BB1_12:
+	ret;
+
+}
+.visible .entry modular_delta_apply_bf16(
+	.param .u64 .ptr .align 1 modular_delta_apply_bf16_param_0,
+	.param .u64 .ptr .align 1 modular_delta_apply_bf16_param_1,
+	.param .u64 .ptr .align 1 modular_delta_apply_bf16_param_2,
+	.param .u64 modular_delta_apply_bf16_param_3,
+	.param .u32 modular_delta_apply_bf16_param_4
+)
+.maxntid 256
+{
+	.reg .pred 	%p<17>;
+	.reg .b16 	%rs<27>;
+	.reg .b32 	%r<190>;
+	.reg .b64 	%rd<54>;
+
+	ld.param.u64 	%rd24, [modular_delta_apply_bf16_param_0];
+	ld.param.u64 	%rd25, [modular_delta_apply_bf16_param_1];
+	ld.param.u64 	%rd26, [modular_delta_apply_bf16_param_2];
+	ld.param.u64 	%rd27, [modular_delta_apply_bf16_param_3];
+	ld.param.u32 	%r1, [modular_delta_apply_bf16_param_4];
+	cvta.to.global.u64 	%rd1, %rd26;
+	cvta.to.global.u64 	%rd2, %rd25;
+	cvta.to.global.u64 	%rd3, %rd24;
+	setp.eq.s64 	%p1, %rd27, 0;
+	@%p1 bra 	$L__BB2_12;
+	mov.u32 	%r2, %ctaid.x;
+	mov.u32 	%r3, %ntid.x;
+	mul.wide.u32 	%rd28, %r2, %r3;
+	mov.u32 	%r4, %tid.x;
+	cvt.u64.u32 	%rd29, %r4;
+	add.s64 	%rd53, %rd28, %rd29;
+	mov.u32 	%r5, %nctaid.x;
+	mul.wide.u32 	%rd5, %r5, %r3;
+	or.b64  	%rd30, %rd25, %rd24;
+	or.b64  	%rd31, %rd30, %rd26;
+	and.b64  	%rd32, %rd31, 15;
+	setp.eq.s64 	%p2, %rd32, 0;
+	@%p2 bra 	$L__BB2_4;
+	setp.ge.u64 	%p3, %rd53, %rd27;
+	@%p3 bra 	$L__BB2_12;
+$L__BB2_3:
+	setp.lt.s32 	%p4, %r1, 0;
+	shl.b64 	%rd33, %rd53, 1;
+	add.s64 	%rd34, %rd3, %rd33;
+	ld.global.u16 	%rs1, [%rd34];
+	add.s64 	%rd35, %rd2, %rd33;
+	ld.global.u16 	%rs2, [%rd35];
+	setp.gt.s16 	%p5, %rs1, -1;
+	selp.b16 	%rs3, -32768, -1, %p5;
+	xor.b16  	%rs4, %rs3, %rs1;
+	shr.u16 	%rs5, %rs2, 1;
+	and.b16  	%rs6, %rs2, 1;
+	neg.s16 	%rs7, %rs6;
+	xor.b16  	%rs8, %rs5, %rs7;
+	neg.s16 	%rs9, %rs8;
+	selp.b16 	%rs10, %rs9, %rs8, %p4;
+	add.s16 	%rs11, %rs10, %rs4;
+	setp.gt.s16 	%p6, %rs11, -1;
+	selp.b16 	%rs12, -1, -32768, %p6;
+	xor.b16  	%rs13, %rs12, %rs11;
+	add.s64 	%rd36, %rd1, %rd33;
+	st.global.u16 	[%rd36], %rs13;
+	add.s64 	%rd53, %rd53, %rd5;
+	setp.lt.u64 	%p7, %rd53, %rd27;
+	@%p7 bra 	$L__BB2_3;
+	bra.uni 	$L__BB2_12;
+$L__BB2_4:
+	shr.u64 	%rd6, %rd27, 3;
+	setp.ge.u64 	%p8, %rd53, %rd6;
+	@%p8 bra 	$L__BB2_10;
+	setp.gt.s32 	%p9, %r1, -1;
+	@%p9 bra 	$L__BB2_8;
+	shl.b64 	%rd50, %rd53, 4;
+	shl.b64 	%rd8, %rd5, 4;
+	mov.u64 	%rd51, %rd53;
+$L__BB2_7:
+	add.s64 	%rd37, %rd3, %rd50;
+	ld.global.v4.u32 	{%r6, %r7, %r8, %r9}, [%rd37];
+	add.s64 	%rd38, %rd2, %rd50;
+	ld.global.v4.u32 	{%r10, %r11, %r12, %r13}, [%rd38];
+	and.b32  	%r14, %r6, -2147450880;
+	shr.u32 	%r15, %r14, 15;
+	sub.s32 	%r16, %r14, %r15;
+	or.b32  	%r17, %r16, -2147450880;
+	xor.b32  	%r18, %r17, %r6;
+	and.b32  	%r19, %r10, 65537;
+	shr.u32 	%r20, %r10, 1;
+	mul.lo.s32 	%r21, %r19, 65535;
+	xor.b32  	%r22, %r20, %r21;
+	or.b32  	%r23, %r18, -2147450880;
+	and.b32  	%r24, %r22, 2147450879;
+	sub.s32 	%r25, %r23, %r24;
+	xor.b32  	%r26, %r21, %r18;
+	and.b32  	%r27, %r26, -2147450880;
+	xor.b32  	%r28, %r27, %r25;
+	and.b32  	%r29, %r28, -2147450880;
+	shr.u32 	%r30, %r29, 15;
+	sub.s32 	%r31, %r29, %r30;
+	or.b32  	%r32, %r31, -2147450880;
+	xor.b32  	%r33, %r28, %r32;
+	xor.b32  	%r34, %r33, -2147450880;
+	and.b32  	%r35, %r7, -2147450880;
+	shr.u32 	%r36, %r35, 15;
+	sub.s32 	%r37, %r35, %r36;
+	or.b32  	%r38, %r37, -2147450880;
+	xor.b32  	%r39, %r38, %r7;
+	and.b32  	%r40, %r11, 65537;
+	shr.u32 	%r41, %r11, 1;
+	mul.lo.s32 	%r42, %r40, 65535;
+	xor.b32  	%r43, %r41, %r42;
+	or.b32  	%r44, %r39, -2147450880;
+	and.b32  	%r45, %r43, 2147450879;
+	sub.s32 	%r46, %r44, %r45;
+	xor.b32  	%r47, %r42, %r39;
+	and.b32  	%r48, %r47, -2147450880;
+	xor.b32  	%r49, %r48, %r46;
+	and.b32  	%r50, %r49, -2147450880;
+	shr.u32 	%r51, %r50, 15;
+	sub.s32 	%r52, %r50, %r51;
+	or.b32  	%r53, %r52, -2147450880;
+	xor.b32  	%r54, %r49, %r53;
+	xor.b32  	%r55, %r54, -2147450880;
+	and.b32  	%r56, %r8, -2147450880;
+	shr.u32 	%r57, %r56, 15;
+	sub.s32 	%r58, %r56, %r57;
+	or.b32  	%r59, %r58, -2147450880;
+	xor.b32  	%r60, %r59, %r8;
+	and.b32  	%r61, %r12, 65537;
+	shr.u32 	%r62, %r12, 1;
+	mul.lo.s32 	%r63, %r61, 65535;
+	xor.b32  	%r64, %r62, %r63;
+	or.b32  	%r65, %r60, -2147450880;
+	and.b32  	%r66, %r64, 2147450879;
+	sub.s32 	%r67, %r65, %r66;
+	xor.b32  	%r68, %r63, %r60;
+	and.b32  	%r69, %r68, -2147450880;
+	xor.b32  	%r70, %r69, %r67;
+	and.b32  	%r71, %r70, -2147450880;
+	shr.u32 	%r72, %r71, 15;
+	sub.s32 	%r73, %r71, %r72;
+	or.b32  	%r74, %r73, -2147450880;
+	xor.b32  	%r75, %r70, %r74;
+	xor.b32  	%r76, %r75, -2147450880;
+	and.b32  	%r77, %r9, -2147450880;
+	shr.u32 	%r78, %r77, 15;
+	sub.s32 	%r79, %r77, %r78;
+	or.b32  	%r80, %r79, -2147450880;
+	xor.b32  	%r81, %r80, %r9;
+	and.b32  	%r82, %r13, 65537;
+	shr.u32 	%r83, %r13, 1;
+	mul.lo.s32 	%r84, %r82, 65535;
+	xor.b32  	%r85, %r83, %r84;
+	or.b32  	%r86, %r81, -2147450880;
+	and.b32  	%r87, %r85, 2147450879;
+	sub.s32 	%r88, %r86, %r87;
+	xor.b32  	%r89, %r84, %r81;
+	and.b32  	%r90, %r89, -2147450880;
+	xor.b32  	%r91, %r90, %r88;
+	and.b32  	%r92, %r91, -2147450880;
+	shr.u32 	%r93, %r92, 15;
+	sub.s32 	%r94, %r92, %r93;
+	or.b32  	%r95, %r94, -2147450880;
+	xor.b32  	%r96, %r91, %r95;
+	xor.b32  	%r97, %r96, -2147450880;
+	add.s64 	%rd39, %rd1, %rd50;
+	st.global.v4.u32 	[%rd39], {%r34, %r55, %r76, %r97};
+	add.s64 	%rd51, %rd51, %rd5;
+	add.s64 	%rd50, %rd50, %rd8;
+	setp.lt.u64 	%p10, %rd51, %rd6;
+	@%p10 bra 	$L__BB2_7;
+	bra.uni 	$L__BB2_10;
+$L__BB2_8:
+	shl.b64 	%rd48, %rd53, 4;
+	shl.b64 	%rd10, %rd5, 4;
+	mov.u64 	%rd49, %rd53;
+$L__BB2_9:
+	add.s64 	%rd40, %rd3, %rd48;
+	ld.global.v4.u32 	{%r98, %r99, %r100, %r101}, [%rd40];
+	add.s64 	%rd41, %rd2, %rd48;
+	ld.global.v4.u32 	{%r102, %r103, %r104, %r105}, [%rd41];
+	and.b32  	%r106, %r98, -2147450880;
+	shr.u32 	%r107, %r106, 15;
+	sub.s32 	%r108, %r106, %r107;
+	or.b32  	%r109, %r108, -2147450880;
+	xor.b32  	%r110, %r109, %r98;
+	and.b32  	%r111, %r102, 65537;
+	shr.u32 	%r112, %r102, 1;
+	mul.lo.s32 	%r113, %r111, 65535;
+	xor.b32  	%r114, %r112, %r113;
+	and.b32  	%r115, %r110, 2147450879;
+	and.b32  	%r116, %r114, 2147450879;
+	add.s32 	%r117, %r116, %r115;
+	xor.b32  	%r118, %r113, %r110;
+	and.b32  	%r119, %r118, -2147450880;
+	xor.b32  	%r120, %r117, %r119;
+	not.b32 	%r121, %r120;
+	and.b32  	%r122, %r121, -2147450880;
+	shr.u32 	%r123, %r122, 15;
+	sub.s32 	%r124, %r122, %r123;
+	or.b32  	%r125, %r124, -2147450880;
+	xor.b32  	%r126, %r125, %r120;
+	and.b32  	%r127, %r99, -2147450880;
+	shr.u32 	%r128, %r127, 15;
+	sub.s32 	%r129, %r127, %r128;
+	or.b32  	%r130, %r129, -2147450880;
+	xor.b32  	%r131, %r130, %r99;
+	and.b32  	%r132, %r103, 65537;
+	shr.u32 	%r133, %r103, 1;
+	mul.lo.s32 	%r134, %r132, 65535;
+	xor.b32  	%r135, %r133, %r134;
+	and.b32  	%r136, %r131, 2147450879;
+	and.b32  	%r137, %r135, 2147450879;
+	add.s32 	%r138, %r137, %r136;
+	xor.b32  	%r139, %r134, %r131;
+	and.b32  	%r140, %r139, -2147450880;
+	xor.b32  	%r141, %r138, %r140;
+	not.b32 	%r142, %r141;
+	and.b32  	%r143, %r142, -2147450880;
+	shr.u32 	%r144, %r143, 15;
+	sub.s32 	%r145, %r143, %r144;
+	or.b32  	%r146, %r145, -2147450880;
+	xor.b32  	%r147, %r146, %r141;
+	and.b32  	%r148, %r100, -2147450880;
+	shr.u32 	%r149, %r148, 15;
+	sub.s32 	%r150, %r148, %r149;
+	or.b32  	%r151, %r150, -2147450880;
+	xor.b32  	%r152, %r151, %r100;
+	and.b32  	%r153, %r104, 65537;
+	shr.u32 	%r154, %r104, 1;
+	mul.lo.s32 	%r155, %r153, 65535;
+	xor.b32  	%r156, %r154, %r155;
+	and.b32  	%r157, %r152, 2147450879;
+	and.b32  	%r158, %r156, 2147450879;
+	add.s32 	%r159, %r158, %r157;
+	xor.b32  	%r160, %r155, %r152;
+	and.b32  	%r161, %r160, -2147450880;
+	xor.b32  	%r162, %r159, %r161;
+	not.b32 	%r163, %r162;
+	and.b32  	%r164, %r163, -2147450880;
+	shr.u32 	%r165, %r164, 15;
+	sub.s32 	%r166, %r164, %r165;
+	or.b32  	%r167, %r166, -2147450880;
+	xor.b32  	%r168, %r167, %r162;
+	and.b32  	%r169, %r101, -2147450880;
+	shr.u32 	%r170, %r169, 15;
+	sub.s32 	%r171, %r169, %r170;
+	or.b32  	%r172, %r171, -2147450880;
+	xor.b32  	%r173, %r172, %r101;
+	and.b32  	%r174, %r105, 65537;
+	shr.u32 	%r175, %r105, 1;
+	mul.lo.s32 	%r176, %r174, 65535;
+	xor.b32  	%r177, %r175, %r176;
+	and.b32  	%r178, %r173, 2147450879;
+	and.b32  	%r179, %r177, 2147450879;
+	add.s32 	%r180, %r179, %r178;
+	xor.b32  	%r181, %r176, %r173;
+	and.b32  	%r182, %r181, -2147450880;
+	xor.b32  	%r183, %r180, %r182;
+	not.b32 	%r184, %r183;
+	and.b32  	%r185, %r184, -2147450880;
+	shr.u32 	%r186, %r185, 15;
+	sub.s32 	%r187, %r185, %r186;
+	or.b32  	%r188, %r187, -2147450880;
+	xor.b32  	%r189, %r188, %r183;
+	add.s64 	%rd42, %rd1, %rd48;
+	st.global.v4.u32 	[%rd42], {%r126, %r147, %r168, %r189};
+	add.s64 	%rd49, %rd49, %rd5;
+	add.s64 	%rd48, %rd48, %rd10;
+	setp.lt.u64 	%p11, %rd49, %rd6;
+	@%p11 bra 	$L__BB2_9;
+$L__BB2_12:
+	ret;
+
+}
+""",
+    "dyadic_bf16_gemv": """
+.visible .entry dyadic_bf16_reconstruct_exact(
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_0,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_1,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_2,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_3,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_4,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_5,
+	.param .u64 .ptr .align 1 dyadic_bf16_reconstruct_exact_param_6,
+	.param .u32 dyadic_bf16_reconstruct_exact_param_7,
+	.param .u32 dyadic_bf16_reconstruct_exact_param_8
+)
+{
+	.reg .pred 	%p<35>;
+	.reg .b16 	%rs<7>;
+	.reg .b32 	%r<572>;
+	.reg .b64 	%rd<132>;
+	// demoted variable
+	.shared .align 16 .b8 _ZZ29dyadic_bf16_reconstruct_exactE6s_tans[8192];
+	ld.param.u64 	%rd57, [dyadic_bf16_reconstruct_exact_param_0];
+	ld.param.u64 	%rd58, [dyadic_bf16_reconstruct_exact_param_1];
+	ld.param.u64 	%rd59, [dyadic_bf16_reconstruct_exact_param_2];
+	ld.param.u64 	%rd60, [dyadic_bf16_reconstruct_exact_param_3];
+	ld.param.u64 	%rd61, [dyadic_bf16_reconstruct_exact_param_4];
+	ld.param.u64 	%rd62, [dyadic_bf16_reconstruct_exact_param_5];
+	ld.param.u64 	%rd63, [dyadic_bf16_reconstruct_exact_param_6];
+	ld.param.u32 	%r147, [dyadic_bf16_reconstruct_exact_param_7];
+	ld.param.u32 	%r148, [dyadic_bf16_reconstruct_exact_param_8];
+	cvta.to.global.u64 	%rd1, %rd63;
+	cvta.to.global.u64 	%rd2, %rd59;
+	cvta.to.global.u64 	%rd3, %rd58;
+	cvta.to.global.u64 	%rd4, %rd57;
+	setp.eq.s32 	%p1, %r147, 0;
+	setp.eq.s32 	%p2, %r148, 0;
+	or.pred  	%p3, %p1, %p2;
+	and.b32  	%r149, %r148, 31;
+	setp.ne.s32 	%p4, %r149, 0;
+	or.pred  	%p5, %p3, %p4;
+	@%p5 bra 	$L__BB3_19;
+	add.s32 	%r150, %r148, 2047;
+	shr.u32 	%r1, %r150, 11;
+	mov.u32 	%r2, %ctaid.y;
+	setp.ge.u32 	%p6, %r2, %r1;
+	@%p6 bra 	$L__BB3_19;
+	mov.u32 	%r3, %tid.x;
+	add.s32 	%r151, %r147, 3;
+	shr.u32 	%r152, %r151, 2;
+	cvta.to.global.u64 	%rd64, %rd62;
+	mul.wide.u32 	%rd65, %r3, 4;
+	add.s64 	%rd66, %rd64, %rd65;
+	ld.global.nc.u32 	%r153, [%rd66];
+	shl.b32 	%r154, %r3, 2;
+	mov.u32 	%r155, _ZZ29dyadic_bf16_reconstruct_exactE6s_tans;
+	add.s32 	%r156, %r155, %r154;
+	st.shared.u32 	[%r156], %r153;
+	ld.global.nc.u32 	%r157, [%rd66+1024];
+	st.shared.u32 	[%r156+1024], %r157;
+	ld.global.nc.u32 	%r158, [%rd66+2048];
+	st.shared.u32 	[%r156+2048], %r158;
+	ld.global.nc.u32 	%r159, [%rd66+3072];
+	st.shared.u32 	[%r156+3072], %r159;
+	ld.global.nc.u32 	%r160, [%rd66+4096];
+	st.shared.u32 	[%r156+4096], %r160;
+	ld.global.nc.u32 	%r161, [%rd66+5120];
+	st.shared.u32 	[%r156+5120], %r161;
+	ld.global.nc.u32 	%r162, [%rd66+6144];
+	st.shared.u32 	[%r156+6144], %r162;
+	ld.global.nc.u32 	%r163, [%rd66+7168];
+	st.shared.u32 	[%r156+7168], %r163;
+	bar.sync 	0;
+	shr.u32 	%r164, %r3, 5;
+	and.b32  	%r4, %r3, 31;
+	mov.u32 	%r165, %ctaid.x;
+	shl.b32 	%r166, %r165, 3;
+	add.s32 	%r5, %r166, %r164;
+	setp.ge.u32 	%p7, %r5, %r152;
+	@%p7 bra 	$L__BB3_19;
+	shl.b32 	%r6, %r5, 2;
+	sub.s32 	%r7, %r147, %r6;
+	min.u32 	%r8, %r7, 4;
+	shl.b32 	%r9, %r2, 11;
+	sub.s32 	%r167, %r148, %r9;
+	min.u32 	%r10, %r167, 2048;
+	mul.wide.u32 	%rd67, %r1, %r5;
+	cvt.u64.u32 	%rd68, %r2;
+	add.s64 	%rd69, %rd67, %rd68;
+	cvta.to.global.u64 	%rd70, %rd61;
+	shl.b64 	%rd71, %rd69, 3;
+	add.s64 	%rd72, %rd70, %rd71;
+	ld.global.nc.u64 	%rd73, [%rd72];
+	shl.b32 	%r168, %r4, 1;
+	cvt.u64.u32 	%rd74, %r168;
+	add.s64 	%rd75, %rd73, %rd74;
+	cvta.to.global.u64 	%rd76, %rd60;
+	add.s64 	%rd77, %rd76, %rd75;
+	ld.global.u8 	%r169, [%rd77];
+	ld.global.u8 	%r170, [%rd77+1];
+	shl.b32 	%r171, %r170, 8;
+	and.b32  	%r172, %r171, 1792;
+	or.b32  	%r554, %r172, %r169;
+	ld.global.u8 	%rd78, [%rd77+64];
+	ld.global.u8 	%r173, [%rd77+65];
+	mul.wide.u32 	%rd79, %r173, 256;
+	or.b64  	%rd80, %rd79, %rd78;
+	add.s64 	%rd81, %rd73, %rd80;
+	add.s64 	%rd82, %rd60, %rd81;
+	add.s64 	%rd83, %rd82, 128;
+	and.b64  	%rd84, %rd83, -4;
+	cvt.u32.u64 	%r174, %rd83;
+	shl.b32 	%r175, %r174, 3;
+	and.b32  	%r519, %r175, 24;
+	ld.u32 	%r527, [%rd84];
+	ld.u32 	%r528, [%rd84+4];
+	add.s64 	%rd116, %rd84, 8;
+	cvt.u64.u32 	%rd6, %r148;
+	shr.u64 	%rd7, %rd6, 3;
+	mul.lo.s64 	%rd8, %rd7, 3;
+	shr.u64 	%rd9, %rd6, 2;
+$L__BB3_17:
+	and.b32  	%r495, %r494, 7;
+	shl.b32 	%r496, %r485, 13;
+	and.b32  	%r497, %r496, 32768;
+	shl.b32 	%r498, %r133, 7;
+	and.b32  	%r499, %r498, 32640;
+	shl.b32 	%r500, %r485, 5;
+	and.b32  	%r501, %r500, 96;
+	shl.b32 	%r502, %r487, 3;
+	and.b32  	%r503, %r502, 24;
+	or.b32  	%r504, %r503, %r499;
+	or.b32  	%r505, %r504, %r497;
+	or.b32  	%r506, %r505, %r501;
+	or.b32  	%r507, %r506, %r495;
+	st.global.u16 	[%rd128], %r507;
+$L__BB3_45:
+	shr.u32 	%r329, %r526, 21;
+	shr.u32 	%r330, %r523, 8;
+	and.b32  	%r331, %r330, 32768;
+	shl.b32 	%r332, %r109, 7;
+	and.b32  	%r333, %r332, 32640;
+	shr.u32 	%r334, %r523, 16;
+	and.b32  	%r335, %r334, 96;
+	shr.u32 	%r336, %r524, 11;
+	and.b32  	%r337, %r336, 24;
+	or.b32  	%r338, %r335, %r331;
+	or.b32  	%r339, %r338, %r337;
+	add.s32 	%r340, %r339, %r329;
+	add.s32 	%r341, %r340, %r333;
+	shl.b32 	%r342, %r523, 2;
+	and.b32  	%r343, %r342, 96;
+	shl.b32 	%r344, %r523, 10;
+	and.b32  	%r345, %r344, 32768;
+	or.b32  	%r346, %r343, %r345;
+	shl.b32 	%r347, %r524, 1;
+	and.b32  	%r348, %r347, 24;
+	or.b32  	%r349, %r346, %r348;
+	shr.u32 	%r350, %r526, 3;
+	and.b32  	%r351, %r350, 7;
+	or.b32  	%r352, %r349, %r351;
+	shl.b32 	%r353, %r61, 7;
+	and.b32  	%r354, %r353, 32640;
+	or.b32  	%r355, %r352, %r354;
+	shl.b32 	%r356, %r355, 16;
+	shl.b32 	%r357, %r524, 3;
+	and.b32  	%r358, %r357, 24;
+	shl.b32 	%r359, %r523, 5;
+	and.b32  	%r360, %r359, 96;
+	shl.b32 	%r361, %r53, 7;
+	and.b32  	%r362, %r361, 32640;
+	shl.b32 	%r363, %r523, 13;
+	and.b32  	%r364, %r363, 32768;
+	or.b32  	%r365, %r364, %r362;
+	or.b32  	%r366, %r360, %r365;
+	or.b32  	%r367, %r358, %r366;
+	and.b32  	%r368, %r526, 7;
+	or.b32  	%r369, %r368, %r367;
+	or.b32  	%r370, %r356, %r369;
+	shr.u32 	%r371, %r523, 4;
+	and.b32  	%r372, %r371, 96;
+	shl.b32 	%r373, %r523, 4;
+	and.b32  	%r374, %r373, 32768;
+	or.b32  	%r375, %r372, %r374;
+	shr.u32 	%r376, %r524, 3;
+	and.b32  	%r377, %r376, 24;
+	or.b32  	%r378, %r375, %r377;
+	shr.u32 	%r379, %r526, 9;
+	and.b32  	%r380, %r379, 7;
+	or.b32  	%r381, %r378, %r380;
+	shl.b32 	%r382, %r77, 7;
+	and.b32  	%r383, %r382, 32640;
+	or.b32  	%r384, %r381, %r383;
+	shl.b32 	%r385, %r384, 16;
+	shr.u32 	%r386, %r524, 1;
+	and.b32  	%r387, %r386, 24;
+	shr.u32 	%r388, %r523, 1;
+	and.b32  	%r389, %r388, 96;
+	shl.b32 	%r390, %r69, 7;
+	and.b32  	%r391, %r390, 32640;
+	shl.b32 	%r392, %r523, 7;
+	and.b32  	%r393, %r392, 32768;
+	or.b32  	%r394, %r393, %r391;
+	or.b32  	%r395, %r389, %r394;
+	or.b32  	%r396, %r387, %r395;
+	shr.u32 	%r397, %r526, 6;
+	and.b32  	%r398, %r397, 7;
+	or.b32  	%r399, %r398, %r396;
+	or.b32  	%r400, %r385, %r399;
+	shr.u32 	%r401, %r523, 10;
+	and.b32  	%r402, %r401, 96;
+	shr.u32 	%r403, %r523, 2;
+	and.b32  	%r404, %r403, 32768;
+	or.b32  	%r405, %r402, %r404;
+	shr.u32 	%r406, %r524, 7;
+	and.b32  	%r407, %r406, 24;
+	or.b32  	%r408, %r405, %r407;
+	shr.u32 	%r409, %r526, 15;
+	and.b32  	%r410, %r409, 7;
+	or.b32  	%r411, %r408, %r410;
+	shl.b32 	%r412, %r93, 7;
+	and.b32  	%r413, %r412, 32640;
+	or.b32  	%r414, %r411, %r413;
+	shl.b32 	%r415, %r414, 16;
+	shr.u32 	%r416, %r524, 5;
+	and.b32  	%r417, %r416, 24;
+	shr.u32 	%r418, %r523, 7;
+	and.b32  	%r419, %r418, 96;
+	shl.b32 	%r420, %r85, 7;
+	and.b32  	%r421, %r420, 32640;
+	shl.b32 	%r422, %r523, 1;
+	and.b32  	%r423, %r422, 32768;
+	or.b32  	%r424, %r423, %r421;
+	or.b32  	%r425, %r419, %r424;
+	or.b32  	%r426, %r417, %r425;
+	shr.u32 	%r427, %r526, 12;
+	and.b32  	%r428, %r427, 7;
+	or.b32  	%r429, %r428, %r426;
+	or.b32  	%r430, %r415, %r429;
+	shl.b32 	%r431, %r341, 16;
+	shr.u32 	%r432, %r524, 9;
+	and.b32  	%r433, %r432, 24;
+	shr.u32 	%r434, %r523, 13;
+	and.b32  	%r435, %r434, 96;
+	shl.b32 	%r436, %r101, 7;
+	and.b32  	%r437, %r436, 32640;
+	shr.u32 	%r438, %r523, 5;
+	and.b32  	%r439, %r438, 32768;
+	or.b32  	%r440, %r439, %r437;
+	or.b32  	%r441, %r435, %r440;
+	or.b32  	%r442, %r433, %r441;
+	shr.u32 	%r443, %r526, 18;
+	and.b32  	%r444, %r443, 7;
+	or.b32  	%r445, %r444, %r442;
+	or.b32  	%r446, %r431, %r445;
+	shl.b32 	%r447, %r512, 8;
+	add.s32 	%r448, %r447, %r9;
+	shl.b32 	%r449, %r4, 3;
+	add.s32 	%r450, %r448, %r449;
+	cvt.u64.u32 	%rd100, %r450;
+	mad.lo.s64 	%rd101, %rd20, %rd6, %rd100;
+	shl.b64 	%rd102, %rd101, 1;
+	add.s64 	%rd103, %rd1, %rd102;
+	st.global.v4.u32 	[%rd103], {%r370, %r400, %r430, %r446};
+$L__BB3_19:
+	ret;
+}
+""",
+    "pascal_shell16_gemv": """
+.visible .entry pascal_shell16_unpack_e2m1(
+	.param .u64 .ptr .align 1 pascal_shell16_unpack_e2m1_param_0,
+	.param .u64 .ptr .align 1 pascal_shell16_unpack_e2m1_param_1,
+	.param .u32 pascal_shell16_unpack_e2m1_param_2,
+	.param .u32 pascal_shell16_unpack_e2m1_param_3
+)
+.maxntid 128
+.minnctapersm 12
+{
+	.reg .pred 	%p<105>;
+	.reg .b16 	%rs<6>;
+	.reg .b32 	%r<796>;
+	.reg .b64 	%rd<64>;
+	// demoted variable
+	.shared .align 1 .b8 _ZZ26pascal_shell16_unpack_e2m1E4s_u8[256];
+	// demoted variable
+	.shared .align 1 .b8 _ZZ26pascal_shell16_unpack_e2m1E8s_u8_off[9];
+	// demoted variable
+	.shared .align 1 .b8 _ZZ26pascal_shell16_unpack_e2m1E5s_st2[56];
+	// demoted variable
+	.shared .align 8 .b8 _ZZ26pascal_shell16_unpack_e2m1E4s_q8[64];
+	// demoted variable
+	.shared .align 8 .b8 _ZZ26pascal_shell16_unpack_e2m1E5s_q12[24];
+	ld.param.u64 	%rd21, [pascal_shell16_unpack_e2m1_param_0];
+	ld.param.u64 	%rd22, [pascal_shell16_unpack_e2m1_param_1];
+	ld.param.u32 	%r264, [pascal_shell16_unpack_e2m1_param_2];
+	ld.param.u32 	%r265, [pascal_shell16_unpack_e2m1_param_3];
+	setp.eq.s32 	%p1, %r264, 0;
+	setp.eq.s32 	%p2, %r265, 0;
+	or.pred  	%p3, %p1, %p2;
+	and.b32  	%r266, %r265, 15;
+	setp.ne.s32 	%p4, %r266, 0;
+	or.pred  	%p5, %p3, %p4;
+	@%p5 bra 	$L__BB0_90;
+	mov.u32 	%r267, %tid.x;
+	cvt.u64.u32 	%rd1, %r267;
+$L__BB0_6:
+	bar.sync 	0;
+	shr.u32 	%r288, %r265, 4;
+	mul.wide.u32 	%rd2, %r288, %r264;
+	mov.u32 	%r289, %nctaid.x;
+	mov.u32 	%r290, %ntid.x;
+	mul.wide.u32 	%rd3, %r289, %r290;
+	mov.u32 	%r291, %ctaid.x;
+	mul.wide.u32 	%rd35, %r291, %r290;
+	add.s64 	%rd62, %rd35, %rd1;
+	setp.ge.u64 	%p10, %rd62, %rd2;
+	@%p10 bra 	$L__BB0_90;
+	and.b64  	%rd5, %rd22, 7;
+	shl.b64 	%rd36, %rd62, 3;
+	cvta.to.global.u64 	%rd37, %rd22;
+	add.s64 	%rd38, %rd36, %rd37;
+	add.s64 	%rd61, %rd38, 3;
+	shl.b64 	%rd7, %rd3, 3;
+	mad.lo.s64 	%rd39, %rd62, 5, %rd21;
+	add.s64 	%rd60, %rd39, 4;
+	mul.lo.s64 	%rd9, %rd3, 5;
+$L__BB0_8:
+	add.s64 	%rd40, %rd60, -4;
+	// begin inline asm
+	ld.global.nc.u8 %r292, [%rd40];
+	// end inline asm
+	and.b32  	%r298, %r292, 255;
+	add.s64 	%rd41, %rd60, -3;
+	// begin inline asm
+	ld.global.nc.u8 %r293, [%rd41];
+	// end inline asm
+	shl.b32 	%r299, %r293, 8;
+	and.b32  	%r300, %r299, 65280;
+	or.b32  	%r301, %r300, %r298;
+	add.s64 	%rd42, %rd60, -2;
+	// begin inline asm
+	ld.global.nc.u8 %r294, [%rd42];
+	// end inline asm
+	shl.b32 	%r302, %r294, 16;
+	and.b32  	%r303, %r302, 16711680;
+	or.b32  	%r304, %r301, %r303;
+	add.s64 	%rd43, %rd60, -1;
+	// begin inline asm
+	ld.global.nc.u8 %r295, [%rd43];
+	// end inline asm
+	shl.b32 	%r305, %r295, 24;
+	or.b32  	%r306, %r304, %r305;
+	cvt.u64.u32 	%rd45, %r306;
+	// begin inline asm
+	ld.global.nc.u8 %r296, [%rd60];
+	// end inline asm
+	cvt.u64.u32 	%rd46, %r296;
+	shl.b64 	%rd47, %rd46, 32;
+	and.b64  	%rd48, %rd47, 1095216660480;
+	or.b64  	%rd63, %rd48, %rd45;
+	setp.gt.u64 	%p11, %rd63, 1053888675839;
+	mov.b32 	%r677, 0;
+	mov.u32 	%r669, %r677;
+	mov.u32 	%r678, %r677;
+	mov.u32 	%r671, %r677;
+	mov.u32 	%r679, %r677;
+	mov.u32 	%r673, %r677;
+	@%p11 bra 	$L__BB0_22;
+	setp.lt.u64 	%p12, %rd63, 826579353600;
+	mov.b32 	%r673, 0;
+	@%p12 bra 	$L__BB0_11;
+	setp.lt.u64 	%p13, %rd63, 1033224192000;
+	selp.b32 	%r673, 1, 2, %p13;
+	selp.b64 	%rd49, -826579353600, -1033224192000, %p13;
+	add.s64 	%rd63, %rd49, %rd63;
+$L__BB0_11:
+$L__BB0_22:
+	setp.eq.s32 	%p36, %r673, 2;
+	selp.b32 	%r38, 4, 3, %p36;
+	setp.eq.s32 	%p37, %r673, 0;
+	selp.b32 	%r39, 4, 5, %p37;
+	and.b32  	%r501, %r669, 1;
+	setp.eq.b32 	%p38, %r501, 1;
+	not.pred 	%p39, %p38;
+	mov.b32 	%r688, 0;
+	mov.u32 	%r681, %r688;
+	@%p39 bra 	$L__BB0_26;
+	and.b32  	%r504, %r677, 1;
+	setp.eq.b32 	%p40, %r504, 1;
+	mov.b32 	%r676, 1;
+	mov.b32 	%r688, 0;
+	@%p40 bra 	$L__BB0_25;
+	and.b32  	%r505, %r678, 1;
+	setp.eq.s32 	%p41, %r505, 0;
+	setp.eq.s32 	%p42, %r671, 0;
+	selp.b32 	%r506, %r39, %r38, %p42;
+	xor.b32  	%r688, %r505, 1;
+	selp.b32 	%r676, %r506, 2, %p41;
+	shr.u32 	%r678, %r678, 1;
+$L__BB0_25:
+	shr.u32 	%r677, %r677, 1;
+	shl.b32 	%r507, %r679, 3;
+	and.b32  	%r508, %r507, 8;
+	or.b32  	%r681, %r676, %r508;
+	shr.u32 	%r679, %r679, 1;
+$L__BB0_26:
+	and.b32  	%r510, %r669, 2;
+	setp.eq.s32 	%p43, %r510, 0;
+	mov.b32 	%r689, 0;
+	@%p43 bra 	$L__BB0_30;
+	and.b32  	%r512, %r677, 1;
+	setp.eq.b32 	%p44, %r512, 1;
+	mov.b32 	%r684, 1;
+	@%p44 bra 	$L__BB0_29;
+	and.b32  	%r513, %r678, 1;
+	setp.eq.s32 	%p45, %r513, 0;
+	setp.eq.s32 	%p46, %r688, %r671;
+	selp.b32 	%r514, %r39, %r38, %p46;
+	xor.b32  	%r515, %r513, 1;
+	add.s32 	%r688, %r688, %r515;
+	selp.b32 	%r684, %r514, 2, %p45;
+	shr.u32 	%r678, %r678, 1;
+$L__BB0_29:
+	shr.u32 	%r677, %r677, 1;
+	shl.b32 	%r516, %r679, 3;
+	and.b32  	%r517, %r516, 8;
+	or.b32  	%r518, %r684, %r517;
+	shr.u32 	%r679, %r679, 1;
+	shl.b32 	%r689, %r518, 4;
+$L__BB0_30:
+	or.b32  	%r68, %r689, %r681;
+$L__BB0_86:
+	setp.ne.s64 	%p103, %rd5, 0;
+	or.b32  	%r658, %r795, %r259;
+	cvt.u64.u32 	%rd16, %r155;
+	cvt.u64.u32 	%rd51, %r658;
+	shl.b64 	%rd52, %rd51, 32;
+	or.b64  	%rd17, %rd52, %rd16;
+	@%p103 bra 	$L__BB0_88;
+	st.global.u64 	[%rd61+-3], %rd17;
+	bra.uni 	$L__BB0_89;
+$L__BB0_88:
+	st.global.u8 	[%rd61+-3], %r68;
+	shr.u64 	%rd53, %rd16, 8;
+	st.global.u8 	[%rd61+-2], %rd53;
+	shr.u64 	%rd54, %rd16, 16;
+	st.global.u8 	[%rd61+-1], %rd54;
+	shr.u64 	%rd55, %rd16, 24;
+	st.global.u8 	[%rd61], %rd55;
+	shr.u64 	%rd56, %rd17, 32;
+	st.global.u8 	[%rd61+1], %rd56;
+	shr.u64 	%rd57, %rd17, 40;
+	st.global.u8 	[%rd61+2], %rd57;
+	shr.u64 	%rd58, %rd17, 48;
+	st.global.u8 	[%rd61+3], %rd58;
+	shr.u64 	%rd59, %rd17, 56;
+	st.global.u8 	[%rd61+4], %rd59;
+$L__BB0_89:
+	add.s64 	%rd62, %rd62, %rd3;
+	add.s64 	%rd61, %rd61, %rd7;
+	add.s64 	%rd60, %rd60, %rd9;
+	setp.lt.u64 	%p104, %rd62, %rd2;
+	@%p104 bra 	$L__BB0_8;
+$L__BB0_90:
+	ret;
+}
+""",
 }
 
 
@@ -1167,7 +2541,7 @@ def _compile_ptx(
 
 
 def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
-    """Compile all 8 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    """Compile all 11 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
     topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
     topk_driver.write_text(
         '#include "sampler_topk_candidates.cu"\n'
@@ -1231,6 +2605,24 @@ def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
         "tans_fp8_gemv": (
             common_dir / "tans_fp8_gemv.cu",
             tmp_dir / "tans_fp8_gemv.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "modular_delta_apply": (
+            common_dir / "modular_delta_apply.cu",
+            tmp_dir / "modular_delta_apply.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "dyadic_bf16_gemv": (
+            common_dir / "dyadic_bf16_gemv.cu",
+            tmp_dir / "dyadic_bf16_gemv.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "pascal_shell16_gemv": (
+            common_dir / "pascal_shell16_gemv.cu",
+            tmp_dir / "pascal_shell16_gemv.ptx",
             FAST_MATH_FLAGS,
             (common_dir,),
         ),
@@ -4368,6 +5760,1293 @@ def verify_ptx_eq_8_tans_fp8_bijection_swar_and_64bit_addr(ptx_text: str) -> The
 
 
 # ---------------------------------------------------------------------------
+# Theorem PTX-EQ-9: `modular_delta_apply.cu` Reversible SWAR + Scalar Group
+# ---------------------------------------------------------------------------
+
+
+def _extract_modular_delta_slices(
+    fn: lifter.PtxFunction,
+    entry_name: str,
+) -> tuple[
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    dict[str, object],
+]:
+    """Structurally extract prologue, scalar, SWAR-undo, and SWAR-apply slices for `modular_delta_apply_*`."""
+    instrs = fn.instrs
+    if len(fn.params) != 5:
+        raise RuntimeError(f"Expected 5 params in {entry_name}, got {len(fn.params)}")
+
+    # 1. Prologue: 0 through 16-byte alignment `and.b64 ..., 15; setp.eq.s64 <p_align>, ..., 0`.
+    zero_pred = ""
+    align_pred = ""
+    pro_end = None
+    tid_reg = ""
+    stride_reg = ""
+    wide_muls: list[int] = []
+    for i, ins in enumerate(instrs):
+        if ins.label is not None:
+            break
+        if ins.opcode == "setp.eq.s64" and ins.operands[2] == "0" and not zero_pred:
+            zero_pred = ins.operands[0]
+        if ins.opcode == "mul.wide.u32":
+            wide_muls.append(i)
+            if len(wide_muls) == 2:
+                stride_reg = ins.operands[0]
+        if len(wide_muls) == 1 and ins.opcode == "add.s64" and not tid_reg:
+            tid_reg = ins.operands[0]
+        if (
+            ins.opcode == "and.b64"
+            and ins.operands[2] == "15"
+            and i + 1 < len(instrs)
+            and instrs[i + 1].opcode == "setp.eq.s64"
+            and instrs[i + 1].operands[2] == "0"
+        ):
+            align_pred = instrs[i + 1].operands[0]
+            pro_end = i + 2
+            break
+    if not (zero_pred and align_pred and tid_reg and stride_reg and pro_end is not None):
+        raise RuntimeError(f"Could not extract prologue alignment/guard slice in {entry_name}")
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end, name=f"{entry_name}_prologue")
+
+    # 2. Scalar single-element body: first label `$L__BB*_3` from `setp.{gt,lt}.s32` through `st.global.u{8,16}`.
+    sc_start = None
+    sc_end = None
+    sc_dir_reg = ""
+    sc_base_ptr_reg = ""
+    sc_zz_ptr_reg = ""
+    sc_out_ptr_reg = ""
+    sc_idx_reg = ""
+    for i in range(pro_end, len(instrs)):
+        ins = instrs[i]
+        if ins.label is not None and ins.label.endswith("_3"):
+            sc_start = i + 1
+            break
+    if sc_start is None:
+        raise RuntimeError(f"Could not locate scalar loop body in {entry_name}")
+    for i in range(sc_start, len(instrs)):
+        ins = instrs[i]
+        if ins.label is not None:
+            break
+        if ins.opcode in ("setp.gt.s32", "setp.lt.s32") and not sc_dir_reg:
+            sc_dir_reg = ins.operands[1]
+        if ins.opcode == "shl.b64" and ins.operands[2] == "1" and not sc_idx_reg:
+            sc_idx_reg = ins.operands[1]
+        if ins.opcode == "ld.global.u8" or ins.opcode == "ld.global.s8" or ins.opcode == "ld.global.u16":
+            prev = instrs[i - 1]
+            if prev.opcode == "add.s64":
+                if not sc_base_ptr_reg:
+                    sc_base_ptr_reg = prev.operands[1]
+                    if not sc_idx_reg:
+                        sc_idx_reg = prev.operands[2]
+                elif not sc_zz_ptr_reg:
+                    sc_zz_ptr_reg = prev.operands[1]
+        if ins.opcode in ("st.global.u8", "st.global.u16"):
+            prev = instrs[i - 1]
+            if prev.opcode == "add.s64":
+                sc_out_ptr_reg = prev.operands[1]
+            sc_end = i + 1
+            break
+    if not (sc_end and sc_dir_reg and sc_base_ptr_reg and sc_zz_ptr_reg and sc_out_ptr_reg and sc_idx_reg):
+        raise RuntimeError(f"Could not locate scalar operands in {entry_name}")
+    sc_slice = lifter.slice_ptx_function(fn, sc_start, sc_end, name=f"{entry_name}_scalar")
+
+    # 3. Vectorized 4x32-bit SWAR UNDO (`dir < 0`) and APPLY (`dir >= 0`) blocks via `ld/st.global.v4.u32`.
+    v4_lds = [i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "ld.global.v4.u32"]
+    v4_sts = [i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "st.global.v4.u32"]
+    if len(v4_lds) != 4 or len(v4_sts) != 2:
+        raise RuntimeError(
+            f"Expected 4 `ld.global.v4.u32` and 2 `st.global.v4.u32` in {entry_name}, "
+            f"got {len(v4_lds)}/{len(v4_sts)}"
+        )
+
+    def _parse_vec4(op: str) -> tuple[str, ...]:
+        regs = tuple(r.strip() for r in op.strip("{}").split(","))
+        if len(regs) != 4:
+            raise RuntimeError(f"Expected 4-vector operand in {entry_name}, got {op!r}")
+        return regs
+
+    undo_end = v4_sts[0] - 1 if instrs[v4_sts[0] - 1].opcode == "add.s64" else v4_sts[0]
+    app_end = v4_sts[1] - 1 if instrs[v4_sts[1] - 1].opcode == "add.s64" else v4_sts[1]
+    undo_slice = lifter.slice_ptx_function(fn, v4_lds[1] + 1, undo_end, name=f"{entry_name}_swar_undo")
+    app_slice = lifter.slice_ptx_function(fn, v4_lds[3] + 1, app_end, name=f"{entry_name}_swar_apply")
+
+    meta: dict[str, object] = {
+        "zero_pred": zero_pred,
+        "align_pred": align_pred,
+        "tid_reg": tid_reg,
+        "stride_reg": stride_reg,
+        "sc_dir_reg": sc_dir_reg,
+        "sc_base_ptr_reg": sc_base_ptr_reg,
+        "sc_zz_ptr_reg": sc_zz_ptr_reg,
+        "sc_out_ptr_reg": sc_out_ptr_reg,
+        "sc_idx_reg": sc_idx_reg,
+        "undo_b_regs": _parse_vec4(instrs[v4_lds[0]].operands[0]),
+        "undo_z_regs": _parse_vec4(instrs[v4_lds[1]].operands[0]),
+        "undo_out_regs": _parse_vec4(instrs[v4_sts[0]].operands[1]),
+        "app_b_regs": _parse_vec4(instrs[v4_lds[2]].operands[0]),
+        "app_z_regs": _parse_vec4(instrs[v4_lds[3]].operands[0]),
+        "app_out_regs": _parse_vec4(instrs[v4_sts[1]].operands[1]),
+    }
+    return pro_slice, sc_slice, undo_slice, app_slice, meta
+
+
+def verify_ptx_eq_9_modular_delta_apply(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+
+    def _rust_ord(x: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        msb = z3.BitVecVal(1 << (bits - 1), bits)
+        return z3.If((x & msb) != z3.BitVecVal(0, bits), ~x, x ^ msb)
+
+    def _rust_unord(o: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        msb = z3.BitVecVal(1 << (bits - 1), bits)
+        low = z3.BitVecVal((1 << (bits - 1)) - 1, bits)
+        return z3.If((o & msb) != z3.BitVecVal(0, bits), o & low, ~o)
+
+    def _rust_zz_dec(zz: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        return z3.LShR(zz, 1) ^ -(zz & z3.BitVecVal(1, bits))
+
+    def _rust_lane(base: z3.BitVecRef, zz: z3.BitVecRef, bits: int, apply_fwd: bool) -> z3.BitVecRef:
+        d = _rust_zz_dec(zz, bits)
+        o = _rust_ord(base, bits)
+        return _rust_unord(o + d if apply_fwd else o - d, bits)
+
+    def _rust_swar_word(base32: z3.BitVecRef, zz32: z3.BitVecRef, bits: int, apply_fwd: bool) -> z3.BitVecRef:
+        lanes = [
+            _rust_lane(
+                z3.Extract(i * bits + bits - 1, i * bits, base32),
+                z3.Extract(i * bits + bits - 1, i * bits, zz32),
+                bits,
+                apply_fwd,
+            )
+            for i in range(32 // bits)
+        ]
+        return z3.Concat(*reversed(lanes))
+
+    specs = (
+        ("modular_delta_apply_u4", 4),
+        ("modular_delta_apply_u8", 8),
+        ("modular_delta_apply_bf16", 16),
+    )
+
+    n_lifted = 0
+    extracted: dict[int, tuple[lifter.PtxFunction, lifter.PtxFunction, lifter.PtxFunction, lifter.PtxFunction, dict[str, object]]] = {}
+
+    base_ptr = z3.BitVec("m_base_ptr", 64)
+    zz_ptr = z3.BitVec("m_zz_ptr", 64)
+    out_ptr = z3.BitVec("m_out_ptr", 64)
+    num_elems = z3.BitVec("m_num_elems", 64)
+    direction = z3.BitVec("m_direction", 32)
+    ctaid_x = z3.BitVec("m_ctaid_x", 32)
+    ntid_x = z3.BitVec("m_ntid_x", 32)
+    tid_x = z3.BitVec("m_tid_x", 32)
+    nctaid_x = z3.BitVec("m_nctaid_x", 32)
+    elem_idx = z3.BitVec("m_elem_idx", 64)
+
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+    spec_zero = num_elems == BV64(0, 64)
+    spec_tid = z3.ZeroExt(32, ctaid_x) * z3.ZeroExt(32, ntid_x) + z3.ZeroExt(32, tid_x)
+    spec_stride = z3.ZeroExt(32, nctaid_x) * z3.ZeroExt(32, ntid_x)
+    spec_aligned16 = ((base_ptr | zz_ptr | out_ptr) & BV64(15, 64)) == BV64(0, 64)
+    dir_pos = direction >= BV32(0, 32)
+
+    witness_exprs: dict[int, tuple[z3.BitVecRef, z3.BitVecRef, z3.BitVecRef, z3.BitVecRef]] = {}
+
+    for entry, bits in specs:
+        fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, entry))
+        pro_sl, sc_sl, undo_sl, app_sl, meta = _extract_modular_delta_slices(fn, entry)
+        extracted[bits] = (pro_sl, sc_sl, undo_sl, app_sl, meta)
+
+        pro_wides = sum(1 for ins in pro_sl.instrs if ins.label is None and ins.opcode == "mul.wide.u32")
+        if pro_wides != 2:
+            raise AssertionError(f"Expected 2 `mul.wide.u32` in {entry} prologue, got {pro_wides}")
+
+        # 9a. Lift prologue: `num_elems == 0`, 64-bit `tid` & `stride`, 16-byte alignment guard.
+        p_names = [p.name for p in fn.params]
+        res_pro = lifter.PtxSymbolicExecutor(
+            pro_sl,
+            params={
+                p_names[0]: base_ptr,
+                p_names[1]: zz_ptr,
+                p_names[2]: out_ptr,
+                p_names[3]: num_elems,
+                p_names[4]: direction,
+            },
+            special_regs={
+                "%ctaid.x": ctaid_x,
+                "%ntid.x": ntid_x,
+                "%tid.x": tid_x,
+                "%nctaid.x": nctaid_x,
+            },
+        ).execute()
+        n_lifted += res_pro.instructions_lifted
+        pro_regs = res_pro.exit_state.regs
+        _prove_unsat(
+            "PTX-EQ-9",
+            [],
+            z3.Not(
+                z3.And(
+                    pro_regs[str(meta["zero_pred"])] == spec_zero,
+                    z3.Implies(
+                        z3.Not(spec_zero),
+                        z3.And(
+                            pro_regs[str(meta["tid_reg"])] == spec_tid,
+                            pro_regs[str(meta["stride_reg"])] == spec_stride,
+                            pro_regs[str(meta["align_pred"])] == spec_aligned16,
+                        ),
+                    ),
+                )
+            ),
+        )
+
+        # 9b. Lift scalar path (both apply `dir >= 0` & undo `dir < 0`, plus PTX round-trip & 64-bit store addr).
+        sc_w = 16 if bits == 16 else 8
+        sc_b = z3.BitVec(f"sc_b_{bits}", sc_w)
+        sc_z = z3.BitVec(f"sc_z_{bits}", sc_w)
+
+        def _lift_scalar(
+            target_sc: lifter.PtxFunction,
+            b_in: z3.BitVecRef,
+            z_in: z3.BitVecRef,
+            d_in: z3.BitVecRef,
+            _meta: dict[str, object] = meta,
+            _sc_w: int = sc_w,
+        ) -> tuple[z3.BitVecRef, z3.BitVecRef, int]:
+            cnt = [0]
+
+            def _hook(_addr: z3.BitVecRef, width: int, _idx: int) -> z3.BitVecRef:
+                val = b_in if cnt[0] == 0 else z_in
+                cnt[0] += 1
+                return z3.ZeroExt(width - val.size(), val) if val.size() < width else val
+
+            r = lifter.PtxSymbolicExecutor(
+                target_sc,
+                init_regs={
+                    str(_meta["sc_dir_reg"]): d_in,
+                    str(_meta["sc_base_ptr_reg"]): base_ptr,
+                    str(_meta["sc_zz_ptr_reg"]): zz_ptr,
+                    str(_meta["sc_out_ptr_reg"]): out_ptr,
+                    str(_meta["sc_idx_reg"]): elem_idx,
+                },
+                global_load_hook=_hook,
+            ).execute()
+            st_acc = [a for a in r.global_accesses if a.kind == "store"][0]
+            assert st_acc.value is not None
+            return z3.Extract(_sc_w - 1, 0, st_acc.value), st_acc.addr, r.instructions_lifted
+
+        sc_out, sc_addr, n_sc = _lift_scalar(sc_sl, sc_b, sc_z, direction)
+        n_lifted += n_sc
+        sc_fwd, _, _ = _lift_scalar(sc_sl, sc_b, sc_z, BV32(1, 32))
+        sc_rt, _, _ = _lift_scalar(sc_sl, sc_fwd, sc_z, BV32(-1, 32))
+
+        if bits == 4:
+            spec_sc_fwd = z3.Concat(
+                _rust_lane(z3.Extract(7, 4, sc_b), z3.Extract(7, 4, sc_z), 4, True),
+                _rust_lane(z3.Extract(3, 0, sc_b), z3.Extract(3, 0, sc_z), 4, True),
+            )
+            spec_sc_und = z3.Concat(
+                _rust_lane(z3.Extract(7, 4, sc_b), z3.Extract(7, 4, sc_z), 4, False),
+                _rust_lane(z3.Extract(3, 0, sc_b), z3.Extract(3, 0, sc_z), 4, False),
+            )
+            spec_sc_addr = out_ptr + elem_idx
+        elif bits == 8:
+            spec_sc_fwd = _rust_lane(sc_b, sc_z, 8, True)
+            spec_sc_und = _rust_lane(sc_b, sc_z, 8, False)
+            spec_sc_addr = out_ptr + elem_idx
+        else:
+            spec_sc_fwd = _rust_lane(sc_b, sc_z, 16, True)
+            spec_sc_und = _rust_lane(sc_b, sc_z, 16, False)
+            spec_sc_addr = out_ptr + (elem_idx << BV64(1, 64))
+
+        _prove_unsat(
+            "PTX-EQ-9",
+            [],
+            z3.Or(
+                sc_out != z3.If(dir_pos, spec_sc_fwd, spec_sc_und),
+                sc_addr != spec_sc_addr,
+                sc_rt != sc_b,
+            ),
+        )
+
+        # 9c. Lift 4x32-bit SWAR APPLY & UNDO blocks: exact Rust parity + `undo(apply(b, z)) == b` across ALL 2^64 pairs!
+        sw_b = z3.BitVec(f"sw_b_{bits}", 32)
+        sw_z = z3.BitVec(f"sw_z_{bits}", 32)
+        app_b_regs = meta["app_b_regs"]
+        app_z_regs = meta["app_z_regs"]
+        app_out_regs = meta["app_out_regs"]
+        undo_b_regs = meta["undo_b_regs"]
+        undo_z_regs = meta["undo_z_regs"]
+        undo_out_regs = meta["undo_out_regs"]
+        assert isinstance(app_b_regs, tuple) and isinstance(app_z_regs, tuple) and isinstance(app_out_regs, tuple)
+        assert isinstance(undo_b_regs, tuple) and isinstance(undo_z_regs, tuple) and isinstance(undo_out_regs, tuple)
+
+        def _lift_swar(
+            target_sl: lifter.PtxFunction,
+            b_regs: tuple[str, ...],
+            z_regs: tuple[str, ...],
+            o_regs: tuple[str, ...],
+            b_vals: tuple[z3.BitVecRef, ...],
+            z_vals: tuple[z3.BitVecRef, ...],
+        ) -> tuple[tuple[z3.BitVecRef, ...], int]:
+            init_r: dict[str, z3.ExprRef] = {}
+            for r_b, v_b in zip(b_regs, b_vals):
+                init_r[r_b] = v_b
+            for r_z, v_z in zip(z_regs, z_vals):
+                init_r[r_z] = v_z
+            r = lifter.PtxSymbolicExecutor(target_sl, init_regs=init_r).execute()
+            return tuple(r.exit_state.regs[ro] for ro in o_regs), r.instructions_lifted
+
+        app_outs, n_app = _lift_swar(
+            app_sl, app_b_regs, app_z_regs, app_out_regs, (sw_b, sw_b, sw_b, sw_b), (sw_z, sw_z, sw_z, sw_z)
+        )
+        undo_outs, n_und = _lift_swar(
+            undo_sl, undo_b_regs, undo_z_regs, undo_out_regs, (app_outs[0], sw_b, sw_b, sw_b), (sw_z, sw_z, sw_z, sw_z)
+        )
+        n_lifted += n_app + n_und
+
+        spec_sw_app = _rust_swar_word(sw_b, sw_z, bits, True)
+        spec_sw_und = _rust_swar_word(sw_b, sw_z, bits, False)
+        _prove_unsat(
+            "PTX-EQ-9",
+            [],
+            z3.Or(
+                app_outs[0] != spec_sw_app,
+                app_outs[1] != spec_sw_app,
+                app_outs[2] != spec_sw_app,
+                app_outs[3] != spec_sw_app,
+                undo_outs[0] != sw_b,
+                undo_outs[1] != spec_sw_und,
+                undo_outs[2] != spec_sw_und,
+                undo_outs[3] != spec_sw_und,
+            ),
+        )
+        witness_exprs[bits] = (sw_b, sw_z, app_outs[0], undo_outs[0])
+
+    # Anti-vacuity witness across non-trivial negative/wraparound SWAR words in u4, u8, bf16 + >2^32 tid!
+    w4_b, w4_z, w4_a, w4_rt = witness_exprs[4]
+    w8_b, w8_z, w8_a, w8_rt = witness_exprs[8]
+    w16_b, w16_z, w16_a, w16_rt = witness_exprs[16]
+    witness = _check_anti_vacuity(
+        "PTX-EQ-9",
+        [
+            z3.Not(spec_zero),
+            spec_aligned16,
+            z3.UGE(spec_tid, BV64(1 << 32, 64)),
+            w4_b == BV32(0x87654321, 32),
+            w4_z == BV32(0xFEDCBA98, 32),
+            w8_b == BV32(0xFF807F00, 32),
+            w8_z == BV32(0x01020305, 32),
+            w16_b == BV32(0xBF803F80, 32),
+            w16_z == BV32(0x00030005, 32),
+        ],
+        lambda m: (
+            f"u4=0x{m.eval(w4_b, model_completion=True).as_long():08X}"
+            f"->0x{m.eval(w4_a, model_completion=True).as_long():08X}"
+            f"->rt=0x{m.eval(w4_rt, model_completion=True).as_long():08X}, "
+            f"u8=0x{m.eval(w8_b, model_completion=True).as_long():08X}"
+            f"->rt=0x{m.eval(w8_rt, model_completion=True).as_long():08X}, "
+            f"bf16=0x{m.eval(w16_b, model_completion=True).as_long():08X}"
+            f"->0x{m.eval(w16_a, model_completion=True).as_long():08X}"
+            f"->rt=0x{m.eval(w16_rt, model_completion=True).as_long():08X}, "
+            f"tid={m.eval(spec_tid, model_completion=True).as_long()} (>2^32)"
+        ),
+    )
+
+    # Stage-3 Triple PTX-Level Mutations (one per dtype!):
+    #   (1) u4 SWAR apply: corrupt carry-barrier mask `2004318071` (0x77777777) -> `2004318079` (0x7777777F)
+    _, _, _, u4_app_sl, u4_meta = extracted[4]
+    mut_u4_sl, mut_u4_desc = lifter.mutate_replace_imm(u4_app_sl, "and.b32", "2004318071", "2004318079", occurrence=0)
+    mb4, mz4 = z3.BitVecs("mut_b4 mut_z4", 32)
+    m4_outs = lifter.PtxSymbolicExecutor(
+        mut_u4_sl,
+        init_regs={
+            **{r: mb4 for r in u4_meta["app_b_regs"]},  # type: ignore[union-attr]
+            **{r: mz4 for r in u4_meta["app_z_regs"]},  # type: ignore[union-attr]
+        },
+    ).execute().exit_state.regs[u4_meta["app_out_regs"][0]]  # type: ignore[index]
+    s4_spec = _rust_swar_word(mb4, mz4, 4, True)
+    mut_u4_ce = _check_mutation_sat(
+        "PTX-EQ-9",
+        [],
+        m4_outs != s4_spec,
+        lambda m: (
+            f"base=0x{m.eval(mb4, model_completion=True).as_long():08X}, "
+            f"zz=0x{m.eval(mz4, model_completion=True).as_long():08X} -> "
+            f"mut=0x{m.eval(m4_outs, model_completion=True).as_long():08X} "
+            f"vs spec=0x{m.eval(s4_spec, model_completion=True).as_long():08X} (nibble carry bleed!)"
+        ),
+    )
+
+    #   (2) u8 SWAR apply: corrupt ZigZag sign-ext multiplier `mul.lo.s32 ..., 255` -> `254`
+    _, _, _, u8_app_sl, u8_meta = extracted[8]
+    mut_u8_sl, mut_u8_desc = lifter.mutate_replace_imm(u8_app_sl, "mul.lo.s32", "255", "254", occurrence=0)
+    mb8, mz8 = z3.BitVecs("mut_b8 mut_z8", 32)
+    m8_outs = lifter.PtxSymbolicExecutor(
+        mut_u8_sl,
+        init_regs={
+            **{r: mb8 for r in u8_meta["app_b_regs"]},  # type: ignore[union-attr]
+            **{r: mz8 for r in u8_meta["app_z_regs"]},  # type: ignore[union-attr]
+        },
+    ).execute().exit_state.regs[u8_meta["app_out_regs"][0]]  # type: ignore[index]
+    s8_spec = _rust_swar_word(mb8, mz8, 8, True)
+    mut_u8_ce = _check_mutation_sat(
+        "PTX-EQ-9",
+        [],
+        m8_outs != s8_spec,
+        lambda m: (
+            f"base=0x{m.eval(mb8, model_completion=True).as_long():08X}, "
+            f"zz=0x{m.eval(mz8, model_completion=True).as_long():08X} -> "
+            f"mut=0x{m.eval(m8_outs, model_completion=True).as_long():08X} "
+            f"vs spec=0x{m.eval(s8_spec, model_completion=True).as_long():08X}"
+        ),
+    )
+
+    #   (3) bf16 SWAR undo: corrupt dual-lane sign mask `-2147450880` (0x80008000) -> `-2147483648` (0x80000000)
+    _, _, bf_undo_sl, bf_app_sl, bf_meta = extracted[16]
+    mut_bf_sl, mut_bf_desc = lifter.mutate_replace_imm(
+        bf_undo_sl, "and.b32", "-2147450880", "-2147483648", occurrence=0
+    )
+    mb16, mz16 = z3.BitVecs("mut_b16 mut_z16", 32)
+    bf_applied = lifter.PtxSymbolicExecutor(
+        bf_app_sl,
+        init_regs={
+            **{r: mb16 for r in bf_meta["app_b_regs"]},  # type: ignore[union-attr]
+            **{r: mz16 for r in bf_meta["app_z_regs"]},  # type: ignore[union-attr]
+        },
+    ).execute().exit_state.regs[bf_meta["app_out_regs"][0]]  # type: ignore[index]
+    bf_mut_rt = lifter.PtxSymbolicExecutor(
+        mut_bf_sl,
+        init_regs={
+            **{r: bf_applied for r in bf_meta["undo_b_regs"]},  # type: ignore[union-attr]
+            **{r: mz16 for r in bf_meta["undo_z_regs"]},  # type: ignore[union-attr]
+        },
+    ).execute().exit_state.regs[bf_meta["undo_out_regs"][0]]  # type: ignore[index]
+    mut_bf_ce = _check_mutation_sat(
+        "PTX-EQ-9",
+        [],
+        bf_mut_rt != mb16,
+        lambda m: (
+            f"base=0x{m.eval(mb16, model_completion=True).as_long():08X}, "
+            f"zz=0x{m.eval(mz16, model_completion=True).as_long():08X} -> "
+            f"mut_undo(apply)=0x{m.eval(bf_mut_rt, model_completion=True).as_long():08X} != base"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-9",
+        kernel_source="kernels/gb10/common/modular_delta_apply.cu",
+        ptx_entry="modular_delta_apply_u4 + modular_delta_apply_u8 + modular_delta_apply_bf16",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_u4_desc} || {mut_u8_desc} || {mut_bf_desc}",
+        mutation_counterexample=f"[u4] {mut_u4_ce} || [u8] {mut_u8_ce} || [bf16] {mut_bf_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_swar_4x32_apply_undo_bit_exact_rust_proof_codecs_all_u4_u8_bf16_words",
+            "compiled_ptx_roundtrip_undo_apply_eq_base_zero_differing_bits_and_zero_cross_lane_bleed",
+            "compiled_scalar_paths_plus_num_elems_zero_and_16B_alignment_guards_and_64bit_addr",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-10: `dyadic_bf16_gemv.cu` + `pascal_shell16_gemv.cu`
+# ---------------------------------------------------------------------------
+
+
+def _extract_dyadic_reconstruct_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, lifter.PtxFunction, dict[str, object]]:
+    """Structurally extract prologue, scalar tail, and 8-way vectorized `uint4` reassembly from `dyadic_bf16_reconstruct_exact`."""
+    instrs = fn.instrs
+    if len(fn.params) != 9:
+        raise RuntimeError(f"Expected 9 params in dyadic_bf16_reconstruct_exact, got {len(fn.params)}")
+
+    # 1. Prologue: 0 through `shr.u64 <row_2b_stride>, <K64>, 2` (includes dim/kt/rt guards, tile_idx, row strides).
+    guard_dims_pred = ""
+    guard_kt_pred = ""
+    guard_rt_pred = ""
+    row_3b_stride_reg = ""
+    row_2b_stride_reg = ""
+    pro_end = None
+    bar_seen = False
+    for i, ins in enumerate(instrs):
+        if ins.label is not None:
+            break
+        if ins.opcode == "bar.sync":
+            bar_seen = True
+        if ins.opcode == "and.b32" and ins.operands[2] == "31" and not guard_dims_pred:
+            for j in range(i + 1, min(len(instrs), i + 5)):
+                if instrs[j].opcode == "or.pred":
+                    guard_dims_pred = instrs[j].operands[0]
+                    break
+        if ins.opcode == "setp.ge.u32" and not bar_seen and not guard_kt_pred:
+            guard_kt_pred = ins.operands[0]
+        if ins.opcode == "setp.ge.u32" and bar_seen and not guard_rt_pred:
+            guard_rt_pred = ins.operands[0]
+        if ins.opcode == "mul.lo.s64" and ins.operands[2] == "3" and bar_seen:
+            row_3b_stride_reg = ins.operands[0]
+        if ins.opcode == "shr.u64" and ins.operands[2] == "2" and row_3b_stride_reg:
+            row_2b_stride_reg = ins.operands[0]
+            pro_end = i + 1
+            break
+    if not (guard_dims_pred and guard_kt_pred and guard_rt_pred and row_3b_stride_reg and row_2b_stride_reg and pro_end):
+        raise RuntimeError("Could not extract prologue/stride slice in dyadic_bf16_reconstruct_exact")
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end, name="dyadic_bf16_reconstruct_prologue")
+
+    # 2. Scalar tail `dyadic_stage2_u16` reassembly immediately before unique `st.global.u16`.
+    st16_idx = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "st.global.u16"),
+        None,
+    )
+    if st16_idx is None:
+        raise RuntimeError("Could not locate `st.global.u16` in dyadic_bf16_reconstruct_exact")
+    sc_start = None
+    sc_m2_reg = ""
+    sc_sm0_reg = ""
+    sc_exp_reg = ""
+    sc_m1_reg = ""
+    for i in range(st16_idx - 1, max(-1, st16_idx - 20), -1):
+        ins = instrs[i]
+        if ins.label is not None:
+            break
+        if ins.opcode == "and.b32" and ins.operands[2] == "7":
+            sc_start = i
+            sc_m2_reg = ins.operands[1]
+            break
+    if sc_start is None:
+        raise RuntimeError("Could not locate scalar `dyadic_stage2_u16` start in dyadic_bf16_reconstruct_exact")
+    for i in range(sc_start, st16_idx):
+        ins = instrs[i]
+        if ins.opcode == "shl.b32" and ins.operands[2] == "13":
+            sc_sm0_reg = ins.operands[1]
+        elif ins.opcode == "shl.b32" and ins.operands[2] == "7":
+            sc_exp_reg = ins.operands[1]
+        elif ins.opcode == "shl.b32" and ins.operands[2] == "3":
+            sc_m1_reg = ins.operands[1]
+    sc_out_reg = instrs[st16_idx].operands[1]
+    sc_slice = lifter.slice_ptx_function(fn, sc_start, st16_idx, name="dyadic_bf16_reconstruct_scalar")
+
+    # 3. 8-way vectorized `uint4` exact BF16 reassembly + 64-bit `out_bf16` store (`st.global.v4.u32`).
+    stv4_idx = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "st.global.v4.u32"),
+        None,
+    )
+    if stv4_idx is None:
+        raise RuntimeError("Could not locate `st.global.v4.u32` in dyadic_bf16_reconstruct_exact")
+    vec_start = stv4_idx
+    while vec_start > 0 and instrs[vec_start - 1].label is None:
+        vec_start -= 1
+    vec_slice = lifter.slice_ptx_function(fn, vec_start, stv4_idx + 1, name="dyadic_bf16_reconstruct_vec8")
+
+    m2_pack_reg = ""
+    sm0_pack_reg = ""
+    m1_pack_reg = ""
+    exp_lut_in_order: list[str] = []
+    iter_reg = ""
+    k_start_reg = ""
+    lane_reg = ""
+    row_idx_reg = ""
+    k64_reg = ""
+    out_base_reg = ""
+    vec_instrs = vec_slice.instrs
+    for i, ins in enumerate(vec_instrs):
+        if ins.label is not None:
+            continue
+        if ins.opcode == "shr.u32" and ins.operands[2] == "21" and not m2_pack_reg:
+            m2_pack_reg = ins.operands[1]
+        if (
+            ins.opcode == "shr.u32"
+            and ins.operands[2] == "8"
+            and i + 1 < len(vec_instrs)
+            and vec_instrs[i + 1].opcode == "and.b32"
+            and vec_instrs[i + 1].operands[2] == "32768"
+            and not sm0_pack_reg
+        ):
+            sm0_pack_reg = ins.operands[1]
+        if (
+            ins.opcode == "shr.u32"
+            and ins.operands[2] == "11"
+            and i + 1 < len(vec_instrs)
+            and vec_instrs[i + 1].opcode == "and.b32"
+            and vec_instrs[i + 1].operands[2] == "24"
+            and not m1_pack_reg
+        ):
+            m1_pack_reg = ins.operands[1]
+        if (
+            ins.opcode == "shl.b32"
+            and ins.operands[2] == "7"
+            and i + 1 < len(vec_instrs)
+            and vec_instrs[i + 1].opcode == "and.b32"
+            and vec_instrs[i + 1].operands[2] == "32640"
+        ):
+            exp_lut_in_order.append(ins.operands[1])
+        if ins.opcode == "mad.lo.s64":
+            row_idx_reg = ins.operands[1]
+            k64_reg = ins.operands[2]
+            for j in range(max(0, i - 6), i):
+                jins = vec_instrs[j]
+                if jins.opcode == "shl.b32" and jins.operands[2] == "8":
+                    iter_reg = jins.operands[1]
+                    k_start_reg = vec_instrs[j + 1].operands[2]
+                elif jins.opcode == "shl.b32" and jins.operands[2] == "3":
+                    lane_reg = jins.operands[1]
+            for j in range(i + 1, len(vec_instrs)):
+                if vec_instrs[j].opcode == "add.s64":
+                    out_base_reg = vec_instrs[j].operands[1]
+                    break
+
+    if len(exp_lut_in_order) != 8 or not (
+        m2_pack_reg and sm0_pack_reg and m1_pack_reg and iter_reg and k_start_reg and lane_reg and row_idx_reg and k64_reg and out_base_reg
+    ):
+        raise RuntimeError(
+            f"Could not resolve dyadic vec8 registers (exp_luts={len(exp_lut_in_order)})"
+        )
+
+    def_map = {ins.operands[0]: ins for ins in vec_instrs if ins.label is None and ins.operands}
+    stv4_regs = tuple(r.strip() for r in vec_instrs[-1].operands[1].strip("{}").split(","))
+
+    def _collect_exp_regs(root: str) -> set[str]:
+        found: set[str] = set()
+        seen: set[str] = set()
+        stack = [root]
+        exp_set = set(exp_lut_in_order)
+        while stack:
+            r = stack.pop()
+            if r in seen:
+                continue
+            seen.add(r)
+            if r in exp_set:
+                found.add(r)
+            dins = def_map.get(r)
+            if dins is not None:
+                for op in dins.operands[1:]:
+                    if op.startswith("%"):
+                        stack.append(op)
+        return found
+
+    exp_lut_by_lane: list[str] = [""] * 8
+    for pair_idx, word_reg in enumerate(stv4_regs):
+        wins = def_map[word_reg]
+        hi_cand, lo_cand = wins.operands[1], wins.operands[2]
+        if def_map[lo_cand].opcode == "shl.b32" and def_map[lo_cand].operands[2] == "16":
+            hi_cand, lo_cand = lo_cand, hi_cand
+        lo_exps = _collect_exp_regs(lo_cand)
+        hi_exps = _collect_exp_regs(hi_cand)
+        if len(lo_exps) != 1 or len(hi_exps) != 1:
+            raise RuntimeError(f"Ambiguous exp_lut mapping for pair {pair_idx}: lo={lo_exps}, hi={hi_exps}")
+        exp_lut_by_lane[pair_idx * 2] = next(iter(lo_exps))
+        exp_lut_by_lane[pair_idx * 2 + 1] = next(iter(hi_exps))
+
+    meta: dict[str, object] = {
+        "guard_dims_pred": guard_dims_pred,
+        "guard_kt_pred": guard_kt_pred,
+        "guard_rt_pred": guard_rt_pred,
+        "row_3b_stride_reg": row_3b_stride_reg,
+        "row_2b_stride_reg": row_2b_stride_reg,
+        "sc_m2_reg": sc_m2_reg,
+        "sc_sm0_reg": sc_sm0_reg,
+        "sc_exp_reg": sc_exp_reg,
+        "sc_m1_reg": sc_m1_reg,
+        "sc_out_reg": sc_out_reg,
+        "m2_pack_reg": m2_pack_reg,
+        "sm0_pack_reg": sm0_pack_reg,
+        "m1_pack_reg": m1_pack_reg,
+        "exp_lut_by_lane": tuple(exp_lut_by_lane),
+        "stv4_regs": stv4_regs,
+        "iter_reg": iter_reg,
+        "k_start_reg": k_start_reg,
+        "lane_reg": lane_reg,
+        "row_idx_reg": row_idx_reg,
+        "k64_reg": k64_reg,
+        "out_base_reg": out_base_reg,
+    }
+    return pro_slice, sc_slice, vec_slice, meta
+
+
+def _extract_pascal_unpack_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    dict[str, object],
+]:
+    """Structurally extract dim+64bit addr, 5-byte `code40`+OOB+3shell, nibble-0/1 packer, and aligned/unaligned 64-bit store slices."""
+    instrs = fn.instrs
+    if len(fn.params) != 4:
+        raise RuntimeError(f"Expected 4 params in pascal_shell16_unpack_e2m1, got {len(fn.params)}")
+
+    dim_bra = next((i for i, ins in enumerate(instrs) if ins.label is None and ins.base_op == "bra"), None)
+    bb6 = next((i for i, ins in enumerate(instrs) if ins.label == "$L__BB0_6"), None)
+    bb8 = next((i for i, ins in enumerate(instrs) if ins.label == "$L__BB0_8"), None)
+    if dim_bra is None or bb6 is None or bb8 is None:
+        raise RuntimeError("Could not locate prologue/block-addressing labels in pascal_shell16_unpack_e2m1")
+    exit_lbl = instrs[dim_bra].operands[0]
+    dim_pred = instrs[dim_bra].guard_pred or ""
+    stitched_raw = (
+        "\n".join(ins.raw for ins in instrs[0 : dim_bra + 3])
+        + "\n"
+        + "\n".join(ins.raw for ins in instrs[bb6 + 2 : bb8])
+        + f"\n{exit_lbl}:\n\tret;\n"
+    )
+    param_decls = ",\n".join(f"\t.param .{p.ptype} {p.name}" for p in fn.params)
+    pro_addr_ptx = (
+        f".visible .entry pascal_unpack_pro_addr(\n{param_decls}\n)\n{{\n"
+        "\t.reg .pred %p<20>;\n\t.reg .b32 %r<400>;\n\t.reg .b64 %rd<100>;\n"
+        f"{stitched_raw}\n}}\n"
+    )
+    pro_addr_slice = lifter.parse_ptx_function(pro_addr_ptx)
+
+    tot_blk_reg = ""
+    blk_reg = ""
+    oob_blk_pred = ""
+    align8_reg = ""
+    in_ptr_reg = ""
+    out_ptr_reg = ""
+    for i in range(bb6 + 2, bb8):
+        ins = instrs[i]
+        if ins.opcode == "mul.wide.u32" and not tot_blk_reg:
+            tot_blk_reg = ins.operands[0]
+        if ins.opcode == "setp.ge.u64":
+            oob_blk_pred = ins.operands[0]
+            blk_reg = ins.operands[1]
+        if ins.opcode == "and.b64" and ins.operands[2] == "7":
+            align8_reg = ins.operands[0]
+        if ins.opcode == "add.s64" and ins.operands[2] == "3":
+            out_ptr_reg = ins.operands[0]
+        if ins.opcode == "add.s64" and ins.operands[2] == "4":
+            in_ptr_reg = ins.operands[0]
+    if not (dim_pred and tot_blk_reg and blk_reg and oob_blk_pred and align8_reg and in_ptr_reg and out_ptr_reg):
+        raise RuntimeError("Could not discover prologue/addressing regs in pascal_shell16_unpack_e2m1")
+
+    oob_cmp_idx = next(
+        (i for i in range(bb8, len(instrs)) if instrs[i].label is None and instrs[i].opcode == "setp.gt.u64" and instrs[i].operands[2] == "1053888675839"),
+        None,
+    )
+    if oob_cmp_idx is None:
+        raise RuntimeError("Could not locate `code40 > 1053888675839` OOB guard in pascal_shell16_unpack_e2m1")
+    oob_pred = instrs[oob_cmp_idx].operands[0]
+    code40_reg = instrs[oob_cmp_idx].operands[1]
+    bb11 = next((i for i in range(oob_cmp_idx, len(instrs)) if instrs[i].label == "$L__BB0_11"), None)
+    if bb11 is None:
+        raise RuntimeError("Could not locate `$L__BB0_11` after 3-shell dispatch in pascal_shell16_unpack_e2m1")
+    oob_bra_idx = next(
+        (i for i in range(oob_cmp_idx + 1, bb11) if instrs[i].base_op == "bra" and instrs[i].guard_pred == oob_pred),
+        None,
+    )
+    if oob_bra_idx is None:
+        raise RuntimeError("Could not locate OOB branch in pascal_shell16_unpack_e2m1")
+    oob_target_lbl = instrs[oob_bra_idx].operands[0]
+    zeroed_regs = [instrs[i].operands[0] for i in range(oob_cmp_idx + 1, oob_bra_idx) if instrs[i].base_op == "mov"]
+    sh_reg = next(
+        (instrs[i].operands[0] for i in range(oob_bra_idx + 1, bb11) if instrs[i].opcode == "selp.b32" and instrs[i].operands[1] == "1"),
+        "",
+    )
+    if not sh_reg or len(zeroed_regs) < 6:
+        raise RuntimeError("Could not locate shell/zeroed regs in pascal_shell16_unpack_e2m1")
+    code40_raw = "\n".join(ins.raw for ins in instrs[bb8 + 1 : bb11]) + f"\n$L__BB0_11:\n{oob_target_lbl}:\n\tret;\n"
+    code40_slice = lifter.parse_ptx_snippet(code40_raw, name="pascal_shell16_code40_oob")
+
+    bb22 = next((i for i, ins in enumerate(instrs) if ins.label == oob_target_lbl), None)
+    bb30 = next((i for i in range(bb22 or 0, len(instrs)) if instrs[i].label == "$L__BB0_30"), None)
+    if bb22 is None or bb30 is None:
+        raise RuntimeError("Could not locate nibble-0/1 E2M1 packer in pascal_shell16_unpack_e2m1")
+    nib01_slice = lifter.slice_ptx_function(fn, bb22, bb30 + 2, name="pascal_shell16_nib01_pack")
+    n_sh_reg = instrs[bb22 + 1].operands[1]
+    n_nz_reg = next(instrs[i].operands[1] for i in range(bb22 + 1, bb30) if instrs[i].opcode == "and.b32" and instrs[i].operands[2] == "1")
+    first_bra = next(i for i in range(bb22 + 1, bb30) if instrs[i].base_op == "bra")
+    and1s = [instrs[i].operands[1] for i in range(first_bra + 1, bb30) if instrs[i].opcode == "and.b32" and instrs[i].operands[2] == "1"]
+    n_sm_reg = and1s[0]
+    n_st2_reg = and1s[1]
+    n_big_idx_reg = next(
+        instrs[i].operands[1]
+        for i in range(first_bra + 1, bb30)
+        if instrs[i].opcode == "setp.eq.s32" and instrs[i].operands[2] == "0" and instrs[i].operands[1] not in (n_sm_reg, n_st2_reg) and instrs[i - 1].opcode == "setp.eq.s32"
+    )
+    n_sign_reg = next(instrs[i].operands[1] for i in range(first_bra + 1, bb30) if instrs[i].opcode == "shl.b32" and instrs[i].operands[2] == "3")
+    byte0_out_reg = instrs[bb30 + 1].operands[0]
+
+    st64_idx = next((i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "st.global.u64"), None)
+    if st64_idx is None:
+        raise RuntimeError("Could not locate `st.global.u64` in pascal_shell16_unpack_e2m1")
+    st_start = st64_idx
+    while st_start > 0 and instrs[st_start].label is None:
+        st_start -= 1
+    st_end = next((i for i in range(st64_idx + 1, len(instrs)) if instrs[i].label == "$L__BB0_89"), None)
+    if st_end is None:
+        raise RuntimeError("Could not locate `$L__BB0_89` after store block in pascal_shell16_unpack_e2m1")
+    store_slice = lifter.slice_ptx_function(fn, st_start, st_end, name="pascal_shell16_store64")
+
+    st_align_reg = instrs[st_start + 1].operands[1]
+    st_hi_a, st_hi_b = instrs[st_start + 2].operands[1], instrs[st_start + 2].operands[2]
+    st_lo32_reg = instrs[st_start + 3].operands[1]
+    first_st8 = next(i for i in range(st64_idx + 1, st_end) if instrs[i].opcode == "st.global.u8")
+    st_byte0_reg = instrs[first_st8].operands[1]
+    st_dst_ptr_reg = instrs[st64_idx].operands[0].strip("[]").split("+")[0]
+
+    meta: dict[str, object] = {
+        "dim_pred": dim_pred,
+        "tot_blk_reg": tot_blk_reg,
+        "blk_reg": blk_reg,
+        "oob_blk_pred": oob_blk_pred,
+        "align8_reg": align8_reg,
+        "in_ptr_reg": in_ptr_reg,
+        "out_ptr_reg": out_ptr_reg,
+        "oob_pred": oob_pred,
+        "code40_reg": code40_reg,
+        "sh_reg": sh_reg,
+        "zeroed_regs": tuple(zeroed_regs),
+        "n_sh_reg": n_sh_reg,
+        "n_nz_reg": n_nz_reg,
+        "n_sm_reg": n_sm_reg,
+        "n_st2_reg": n_st2_reg,
+        "n_big_idx_reg": n_big_idx_reg,
+        "n_sign_reg": n_sign_reg,
+        "byte0_out_reg": byte0_out_reg,
+        "st_align_reg": st_align_reg,
+        "st_hi_a": st_hi_a,
+        "st_hi_b": st_hi_b,
+        "st_lo32_reg": st_lo32_reg,
+        "st_byte0_reg": st_byte0_reg,
+        "st_dst_ptr_reg": st_dst_ptr_reg,
+    }
+    return pro_addr_slice, code40_slice, nib01_slice, store_slice, meta
+
+
+def verify_ptx_eq_10_dyadic_and_pascal_shell16(
+    ptx_dyadic_text: str,
+    ptx_pascal_text: str,
+) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    dy_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_dyadic_text, "dyadic_bf16_reconstruct_exact"))
+    ps_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_pascal_text, "pascal_shell16_unpack_e2m1"))
+
+    dy_pro, dy_sc, dy_vec, dy_meta = _extract_dyadic_reconstruct_slices(dy_fn)
+    ps_pro, ps_c40, ps_nib01, ps_store, ps_meta = _extract_pascal_unpack_slices(ps_fn)
+
+    BV4 = z3.BitVecVal
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    # --- Part A: `dyadic_bf16_reconstruct_exact` (prologue + scalar + 8-way vec uint4 exact BF16 reassembly) ---
+    dy_N, dy_K = z3.BitVecs("dy_N dy_K", 32)
+    dy_ctaid_x, dy_ctaid_y, dy_tid_x = z3.BitVecs("dy_ctaid_x dy_ctaid_y dy_tid_x", 32)
+    dy_sm0_base, dy_m1_base, dy_m2_base, dy_exp_base, dy_toff_base, dy_tans_base, dy_out_base = z3.BitVecs(
+        "dy_sm0_base dy_m1_base dy_m2_base dy_exp_base dy_toff_base dy_tans_base dy_out_base", 64
+    )
+    dy_pnames = [p.name for p in dy_fn.params]
+    res_dy_pro = lifter.PtxSymbolicExecutor(
+        dy_pro,
+        params={
+            dy_pnames[0]: dy_sm0_base,
+            dy_pnames[1]: dy_m1_base,
+            dy_pnames[2]: dy_m2_base,
+            dy_pnames[3]: dy_exp_base,
+            dy_pnames[4]: dy_toff_base,
+            dy_pnames[5]: dy_tans_base,
+            dy_pnames[6]: dy_out_base,
+            dy_pnames[7]: dy_N,
+            dy_pnames[8]: dy_K,
+        },
+        special_regs={"%ctaid.x": dy_ctaid_x, "%ctaid.y": dy_ctaid_y, "%tid.x": dy_tid_x},
+    ).execute()
+
+    dy_premises = [
+        z3.ULE(dy_N, BV32(262_144, 32)),
+        z3.ULE(dy_K, BV32(65_536, 32)),
+        z3.ULT(dy_tid_x, BV32(256, 32)),
+        z3.ULE(dy_ctaid_x, BV32(8192, 32)),
+        z3.ULE(dy_ctaid_y, BV32(64, 32)),
+    ]
+    dy_bad_dims = z3.Or(dy_N == BV32(0, 32), dy_K == BV32(0, 32), (dy_K & BV32(31, 32)) != BV32(0, 32))
+    dy_num_kt = z3.LShR(dy_K + BV32(2047, 32), 11)
+    dy_num_rt = z3.LShR(dy_N + BV32(3, 32), 2)
+    dy_rt = (dy_ctaid_x << BV32(3, 32)) + z3.LShR(dy_tid_x, 5)
+    dy_active = z3.And(z3.Not(dy_bad_dims), z3.ULT(dy_ctaid_y, dy_num_kt), z3.ULT(dy_rt, dy_num_rt))
+    dy_K64 = z3.ZeroExt(32, dy_K)
+    spec_3b_stride = z3.LShR(dy_K64, 3) * BV64(3, 64)
+    spec_2b_stride = z3.LShR(dy_K64, 2)
+    _prove_unsat(
+        "PTX-EQ-10",
+        dy_premises,
+        z3.Not(
+            z3.And(
+                res_dy_pro.exit_state.regs[str(dy_meta["guard_dims_pred"])] == dy_bad_dims,
+                z3.Implies(z3.Not(dy_bad_dims), res_dy_pro.exit_state.regs[str(dy_meta["guard_kt_pred"])] == z3.UGE(dy_ctaid_y, dy_num_kt)),
+                z3.Implies(
+                    z3.And(z3.Not(dy_bad_dims), z3.ULT(dy_ctaid_y, dy_num_kt)),
+                    res_dy_pro.exit_state.regs[str(dy_meta["guard_rt_pred"])] == z3.UGE(dy_rt, dy_num_rt),
+                ),
+                z3.Implies(
+                    dy_active,
+                    z3.And(
+                        res_dy_pro.exit_state.regs[str(dy_meta["row_3b_stride_reg"])] == spec_3b_stride,
+                        res_dy_pro.exit_state.regs[str(dy_meta["row_2b_stride_reg"])] == spec_2b_stride,
+                    ),
+                ),
+            )
+        ),
+    )
+
+    w_sc = z3.BitVec("dy_w_sc", 16)
+    sc_lut_hi = z3.BitVec("dy_sc_lut_hi", 24)
+    sc_sm0_hi = z3.BitVec("dy_sc_sm0_hi", 29)
+    sc_m1_hi = z3.BitVec("dy_sc_m1_hi", 30)
+    sc_m2_hi = z3.BitVec("dy_sc_m2_hi", 29)
+    res_dy_sc = lifter.PtxSymbolicExecutor(
+        dy_sc,
+        init_regs={
+            str(dy_meta["sc_exp_reg"]): z3.Concat(sc_lut_hi, z3.Extract(14, 7, w_sc)),
+            str(dy_meta["sc_sm0_reg"]): z3.Concat(sc_sm0_hi, z3.Extract(15, 15, w_sc), z3.Extract(6, 5, w_sc)),
+            str(dy_meta["sc_m1_reg"]): z3.Concat(sc_m1_hi, z3.Extract(4, 3, w_sc)),
+            str(dy_meta["sc_m2_reg"]): z3.Concat(sc_m2_hi, z3.Extract(2, 0, w_sc)),
+        },
+    ).execute()
+    lifted_sc_bf16 = z3.Extract(15, 0, res_dy_sc.exit_state.regs[str(dy_meta["sc_out_reg"])])
+    _prove_unsat("PTX-EQ-10", [], lifted_sc_bf16 != w_sc)
+
+    ws = [z3.BitVec(f"dy_w{k}", 16) for k in range(8)]
+    lut_his = [z3.BitVec(f"dy_lut_hi_{k}", 24) for k in range(8)]
+    sm0_pack = z3.ZeroExt(8, z3.Concat(*reversed([z3.Concat(z3.Extract(15, 15, w), z3.Extract(6, 5, w)) for w in ws])))
+    m1_pack = z3.ZeroExt(16, z3.Concat(*reversed([z3.Extract(4, 3, w) for w in ws])))
+    m2_pack = z3.ZeroExt(8, z3.Concat(*reversed([z3.Extract(2, 0, w) for w in ws])))
+    dy_iter, dy_k_start, dy_lane = z3.BitVecs("dy_iter dy_k_start dy_lane", 32)
+    dy_row_idx = z3.BitVec("dy_row_idx", 64)
+    exp_lut_by_lane = dy_meta["exp_lut_by_lane"]
+    stv4_regs = dy_meta["stv4_regs"]
+    assert isinstance(exp_lut_by_lane, tuple) and isinstance(stv4_regs, tuple)
+
+    def _lift_dy_vec(target_vec: lifter.PtxFunction) -> tuple[tuple[z3.BitVecRef, ...], z3.BitVecRef, int]:
+        init_v: dict[str, z3.ExprRef] = {
+            str(dy_meta["sm0_pack_reg"]): sm0_pack,
+            str(dy_meta["m1_pack_reg"]): m1_pack,
+            str(dy_meta["m2_pack_reg"]): m2_pack,
+            str(dy_meta["iter_reg"]): dy_iter,
+            str(dy_meta["k_start_reg"]): dy_k_start,
+            str(dy_meta["lane_reg"]): dy_lane,
+            str(dy_meta["row_idx_reg"]): dy_row_idx,
+            str(dy_meta["k64_reg"]): dy_K64,
+            str(dy_meta["out_base_reg"]): dy_out_base,
+        }
+        for k, reg in enumerate(exp_lut_by_lane):
+            init_v[reg] = z3.Concat(lut_his[k], z3.Extract(14, 7, ws[k]))
+        r = lifter.PtxSymbolicExecutor(target_vec, init_regs=init_v).execute()
+        st = [a for a in r.global_accesses if a.kind == "store"][0]
+        return tuple(r.exit_state.regs[sr] for sr in stv4_regs), st.addr, r.instructions_lifted
+
+    vec_words, vec_addr, n_dy_vec = _lift_dy_vec(dy_vec)
+    spec_vec_words = (
+        z3.Concat(ws[1], ws[0]),
+        z3.Concat(ws[3], ws[2]),
+        z3.Concat(ws[5], ws[4]),
+        z3.Concat(ws[7], ws[6]),
+    )
+    spec_k_base = dy_k_start + (dy_iter << BV32(8, 32)) + (dy_lane << BV32(3, 32))
+    spec_vec_off = (dy_row_idx * dy_K64 + z3.ZeroExt(32, spec_k_base)) << BV64(1, 64)
+    _prove_unsat(
+        "PTX-EQ-10",
+        [
+            z3.ULE(dy_row_idx, BV64(262_143, 64)),
+            z3.ULE(dy_K, BV32(65_536, 32)),
+            z3.ULT(dy_iter, BV32(8, 32)),
+            z3.ULT(dy_lane, BV32(32, 32)),
+            z3.ULE(dy_k_start, BV32(63_488, 32)),
+        ],
+        z3.Or(
+            vec_words[0] != spec_vec_words[0],
+            vec_words[1] != spec_vec_words[1],
+            vec_words[2] != spec_vec_words[2],
+            vec_words[3] != spec_vec_words[3],
+            vec_addr != dy_out_base + spec_vec_off,
+        ),
+    )
+
+    # --- Part B: `pascal_shell16_unpack_e2m1` (dim/64bit addr + 5B code40/OOB/3-shell + nibble packer + 64b store parity) ---
+    ps_in_base, ps_out_base = z3.BitVecs("ps_in_base ps_out_base", 64)
+    ps_N, ps_K = z3.BitVecs("ps_N ps_K", 32)
+    ps_ctaid_x, ps_ntid_x, ps_tid_x, ps_nctaid_x = z3.BitVecs("ps_ctaid_x ps_ntid_x ps_tid_x ps_nctaid_x", 32)
+    ps_pnames = [p.name for p in ps_pro.params]
+    res_ps_pro = lifter.PtxSymbolicExecutor(
+        ps_pro,
+        params={
+            ps_pnames[0]: ps_in_base,
+            ps_pnames[1]: ps_out_base,
+            ps_pnames[2]: ps_N,
+            ps_pnames[3]: ps_K,
+        },
+        special_regs={
+            "%ctaid.x": ps_ctaid_x,
+            "%ntid.x": ps_ntid_x,
+            "%tid.x": ps_tid_x,
+            "%nctaid.x": ps_nctaid_x,
+        },
+    ).execute()
+    ps_bad_dims = z3.Or(ps_N == BV32(0, 32), ps_K == BV32(0, 32), (ps_K & BV32(15, 32)) != BV32(0, 32))
+    ps_tot_blks = z3.ZeroExt(32, ps_N) * z3.ZeroExt(32, z3.LShR(ps_K, 4))
+    ps_blk = z3.ZeroExt(32, ps_ctaid_x) * z3.ZeroExt(32, ps_ntid_x) + z3.ZeroExt(32, ps_tid_x)
+    ps_active = z3.And(z3.Not(ps_bad_dims), z3.ULT(ps_blk, ps_tot_blks))
+    _prove_unsat(
+        "PTX-EQ-10",
+        [z3.ULE(ps_N, BV32(262_144, 32)), z3.ULE(ps_K, BV32(65_536, 32)), z3.ULT(ps_tid_x, BV32(128, 32))],
+        z3.Not(
+            z3.And(
+                res_ps_pro.exit_state.regs[str(ps_meta["dim_pred"])] == ps_bad_dims,
+                z3.Implies(
+                    z3.Not(ps_bad_dims),
+                    z3.And(
+                        res_ps_pro.exit_state.regs[str(ps_meta["tot_blk_reg"])] == ps_tot_blks,
+                        res_ps_pro.exit_state.regs[str(ps_meta["blk_reg"])] == ps_blk,
+                        res_ps_pro.exit_state.regs[str(ps_meta["oob_blk_pred"])] == z3.UGE(ps_blk, ps_tot_blks),
+                    ),
+                ),
+                z3.Implies(
+                    ps_active,
+                    z3.And(
+                        res_ps_pro.exit_state.regs[str(ps_meta["align8_reg"])] == (ps_out_base & BV64(7, 64)),
+                        res_ps_pro.exit_state.regs[str(ps_meta["in_ptr_reg"])] == ps_in_base + ps_blk * BV64(5, 64) + BV64(4, 64),
+                        res_ps_pro.exit_state.regs[str(ps_meta["out_ptr_reg"])] == ps_out_base + (ps_blk << BV64(3, 64)) + BV64(3, 64),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    c40_bytes = z3.BitVecs("ps_b0 ps_b1 ps_b2 ps_b3 ps_b4", 8)
+    c40_in_ptr = z3.BitVec("ps_c40_in_ptr", 64)
+
+    def _lift_c40(target_c40: lifter.PtxFunction) -> tuple[dict[str, z3.ExprRef], int]:
+        cnt = [0]
+
+        def _hook(_addr: z3.BitVecRef, width: int, _idx: int) -> z3.BitVecRef:
+            b = c40_bytes[cnt[0]]
+            cnt[0] += 1
+            return z3.ZeroExt(width - 8, b) if width > 8 else b
+
+        r = lifter.PtxSymbolicExecutor(
+            target_c40,
+            init_regs={str(ps_meta["in_ptr_reg"]): c40_in_ptr},
+            global_load_hook=_hook,
+        ).execute()
+        return r.exit_state.regs, r.instructions_lifted
+
+    c40_regs, n_ps_c40 = _lift_c40(ps_c40)
+    code40 = z3.ZeroExt(24, z3.Concat(c40_bytes[4], c40_bytes[3], c40_bytes[2], c40_bytes[1], c40_bytes[0]))
+    off1_40 = BV64(826_579_353_600, 64)
+    off2_40 = BV64(1_033_224_192_000, 64)
+    tot_40 = BV64(1_053_888_675_840, 64)
+    spec_oob40 = z3.UGE(code40, tot_40)
+    spec_sh40 = z3.If(
+        spec_oob40,
+        BV32(0, 32),
+        z3.If(z3.ULT(code40, off1_40), BV32(0, 32), z3.If(z3.ULT(code40, off2_40), BV32(1, 32), BV32(2, 32))),
+    )
+    spec_local40 = z3.If(
+        spec_oob40,
+        code40,
+        z3.If(z3.ULT(code40, off1_40), code40, z3.If(z3.ULT(code40, off2_40), code40 - off1_40, code40 - off2_40)),
+    )
+    zeroed_regs = ps_meta["zeroed_regs"]
+    assert isinstance(zeroed_regs, tuple)
+    _prove_unsat(
+        "PTX-EQ-10",
+        [],
+        z3.Or(
+            c40_regs[str(ps_meta["oob_pred"])] != spec_oob40,
+            c40_regs[str(ps_meta["sh_reg"])] != spec_sh40,
+            c40_regs[str(ps_meta["code40_reg"])] != spec_local40,
+            z3.And(spec_oob40, z3.Or(*[c40_regs[zr] != BV32(0, 32) for zr in zeroed_regs])),
+        ),
+    )
+
+    p_sh, p_nz, p_sm, p_st2, p_sign, p_big = z3.BitVecs("p_sh p_nz p_sm p_st2 p_sign p_big", 32)
+
+    def _lift_nib01(target_nib: lifter.PtxFunction) -> tuple[z3.BitVecRef, int]:
+        r = lifter.PtxSymbolicExecutor(
+            target_nib,
+            init_regs={
+                str(ps_meta["n_sh_reg"]): p_sh,
+                str(ps_meta["n_nz_reg"]): p_nz,
+                str(ps_meta["n_sm_reg"]): p_sm,
+                str(ps_meta["n_st2_reg"]): p_st2,
+                str(ps_meta["n_sign_reg"]): p_sign,
+                str(ps_meta["n_big_idx_reg"]): p_big,
+            },
+        ).execute()
+        return r.exit_state.regs[str(ps_meta["byte0_out_reg"])], r.instructions_lifted
+
+    lifted_b0, n_ps_nib = _lift_nib01(ps_nib01)
+    c_sm, c_st2, c_sign, c_big = p_sm, p_st2, p_sign, BV32(0, 32)
+    mag_a = z3.If(p_sh == BV32(2, 32), BV32(4, 32), BV32(3, 32))
+    mag_b = z3.If(p_sh == BV32(0, 32), BV32(4, 32), BV32(5, 32))
+    spec_nibs: list[z3.BitVecRef] = []
+    for i in range(2):
+        is_nz = (p_nz & BV32(1 << i, 32)) != BV32(0, 32)
+        is_sm = (c_sm & BV32(1, 32)) != BV32(0, 32)
+        is_st2 = (c_st2 & BV32(1, 32)) != BV32(0, 32)
+        mag = z3.If(is_sm, BV32(1, 32), z3.If(is_st2, BV32(2, 32), z3.If(c_big == p_big, mag_b, mag_a)))
+        sgn = (c_sign & BV32(1, 32)) << BV32(3, 32)
+        spec_nibs.append(z3.If(is_nz, z3.Extract(3, 0, mag | sgn), BV4(0, 4)))
+        c_sm = z3.If(is_nz, z3.LShR(c_sm, 1), c_sm)
+        c_st2 = z3.If(z3.And(is_nz, z3.Not(is_sm)), z3.LShR(c_st2, 1), c_st2)
+        c_big = z3.If(z3.And(is_nz, z3.Not(is_sm), z3.Not(is_st2)), c_big + BV32(1, 32), c_big)
+        c_sign = z3.If(is_nz, z3.LShR(c_sign, 1), c_sign)
+    spec_b0 = z3.ZeroExt(24, z3.Concat(spec_nibs[1], spec_nibs[0]))
+    _prove_unsat(
+        "PTX-EQ-10",
+        [z3.ULE(p_sh, BV32(2, 32))],
+        z3.Or(
+            lifted_b0 != spec_b0,
+            z3.And(p_nz == BV32(0, 32), lifted_b0 != BV32(0, 32)),
+        ),
+    )
+
+    st_lo32, st_hi_a, st_hi_b = z3.BitVecs("st_lo32 st_hi_a st_hi_b", 32)
+    st_out_ptr = z3.BitVec("st_out_ptr", 64)
+    res_ps_st = lifter.PtxSymbolicExecutor(
+        ps_store,
+        init_regs={
+            str(ps_meta["st_align_reg"]): st_out_ptr & BV64(7, 64),
+            str(ps_meta["st_dst_ptr_reg"]): st_out_ptr + BV64(3, 64),
+            str(ps_meta["st_lo32_reg"]): st_lo32,
+            str(ps_meta["st_byte0_reg"]): st_lo32 & BV32(0xFF, 32),
+            str(ps_meta["st_hi_a"]): st_hi_a,
+            str(ps_meta["st_hi_b"]): st_hi_b,
+        },
+    ).execute()
+    ps_stores = [a for a in res_ps_st.global_accesses if a.kind == "store"]
+    if len(ps_stores) != 9:
+        raise RuntimeError(f"Expected 1 u64 + 8 u8 stores in pascal_shell16_unpack_e2m1, got {len(ps_stores)}")
+    expected64 = z3.Concat(st_hi_a | st_hi_b, st_lo32)
+    st_aligned = (st_out_ptr & BV64(7, 64)) == BV64(0, 64)
+    st_checks: list[z3.BoolRef] = [
+        ps_stores[0].path_cond == st_aligned,
+        z3.Implies(st_aligned, z3.And(ps_stores[0].addr == st_out_ptr, ps_stores[0].value == expected64)),
+    ]
+    for b_idx, st8 in enumerate(ps_stores[1:]):
+        assert st8.value is not None
+        st_checks.append(st8.path_cond == z3.Not(st_aligned))
+        st_checks.append(
+            z3.Implies(
+                z3.Not(st_aligned),
+                z3.And(
+                    st8.addr == st_out_ptr + BV64(b_idx, 64),
+                    z3.Extract(7, 0, st8.value) == z3.Extract(b_idx * 8 + 7, b_idx * 8, expected64),
+                ),
+            )
+        )
+    _prove_unsat("PTX-EQ-10", [], z3.Not(z3.And(*st_checks)))
+
+    n_lifted = (
+        res_dy_pro.instructions_lifted
+        + res_dy_sc.instructions_lifted
+        + n_dy_vec
+        + res_ps_pro.instructions_lifted
+        + n_ps_c40
+        + n_ps_nib
+        + res_ps_st.instructions_lifted
+    )
+
+    witness = _check_anti_vacuity(
+        "PTX-EQ-10",
+        [
+            *dy_premises,
+            dy_active,
+            ws[0] == z3.BitVecVal(0x7F80, 16),
+            ws[1] == z3.BitVecVal(0xFF80, 16),
+            ws[2] == z3.BitVecVal(0x7FC1, 16),
+            ws[3] == z3.BitVecVal(0x8000, 16),
+            code40 == tot_40,
+            p_sh == BV32(2, 32),
+            p_nz == BV32(3, 32),
+            p_sm == BV32(1, 32),
+            p_st2 == BV32(0, 32),
+            p_sign == BV32(2, 32),
+            p_big == BV32(0, 32),
+        ],
+        lambda m: (
+            f"dyadic_v0=0x{m.eval(vec_words[0], model_completion=True).as_long():08X} (+Inf,-Inf), "
+            f"dyadic_v1=0x{m.eval(vec_words[1], model_completion=True).as_long():08X} (qNaN,-0.0), "
+            f"code40={m.eval(code40, model_completion=True).as_long()}->oob={m.eval(spec_oob40, model_completion=True)}, "
+            f"pascal_b0=0x{m.eval(lifted_b0, model_completion=True).as_long():02X}"
+        ),
+    )
+
+    # Stage-3 Triple PTX-Level Mutations (covering BOTH kernels!):
+    mut_dy_sl, mut_dy_desc = lifter.mutate_replace_imm(dy_vec, "and.b32", "32640", "32512", occurrence=0)
+    m_dy_words, _, _ = _lift_dy_vec(mut_dy_sl)
+    mut_dy_ce = _check_mutation_sat(
+        "PTX-EQ-10",
+        [],
+        z3.Or(*[m_dy_words[k] != spec_vec_words[k] for k in range(4)]),
+        lambda m: (
+            f"w7=0x{m.eval(ws[7], model_completion=True).as_long():04X} -> "
+            f"mut_v3=0x{m.eval(m_dy_words[3], model_completion=True).as_long():08X} "
+            f"vs spec_v3=0x{m.eval(spec_vec_words[3], model_completion=True).as_long():08X}"
+        ),
+    )
+
+    mut_c40_sl, mut_c40_desc = lifter.mutate_replace_imm(
+        ps_c40, "setp.gt.u64", "1053888675839", "1053888675840", occurrence=0
+    )
+    m_c40_regs, _ = _lift_c40(mut_c40_sl)
+    mut_c40_ce = _check_mutation_sat(
+        "PTX-EQ-10",
+        [],
+        m_c40_regs[str(ps_meta["oob_pred"])] != spec_oob40,
+        lambda m: (
+            f"code40={m.eval(code40, model_completion=True).as_long()} (==SHELL40_TOTAL) -> "
+            f"mut_oob={m.eval(m_c40_regs[str(ps_meta['oob_pred'])], model_completion=True)} vs spec=True"
+        ),
+    )
+
+    mut_nib_sl, mut_nib_desc = lifter.mutate_replace_imm(ps_nib01, "and.b32", "8", "0", occurrence=0)
+    m_b0, _ = _lift_nib01(mut_nib_sl)
+    mut_nib_ce = _check_mutation_sat(
+        "PTX-EQ-10",
+        [z3.ULE(p_sh, BV32(2, 32))],
+        m_b0 != spec_b0,
+        lambda m: (
+            f"sh={m.eval(p_sh, model_completion=True).as_long()}, "
+            f"nz=0x{m.eval(p_nz, model_completion=True).as_long():X}, "
+            f"sign=0x{m.eval(p_sign, model_completion=True).as_long():X} -> "
+            f"mut_b0=0x{m.eval(m_b0, model_completion=True).as_long():02X} "
+            f"vs spec_b0=0x{m.eval(spec_b0, model_completion=True).as_long():02X}"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-10",
+        kernel_source="kernels/gb10/common/dyadic_bf16_gemv.cu + kernels/gb10/common/pascal_shell16_gemv.cu",
+        ptx_entry="dyadic_bf16_reconstruct_exact + pascal_shell16_unpack_e2m1",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_dy_desc} || {mut_c40_desc} || {mut_nib_desc}",
+        mutation_counterexample=f"[dyadic] {mut_dy_ce} || [oob40] {mut_c40_ce} || [e2m1] {mut_nib_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_dyadic_vec8_and_scalar_bit_exact_all_65536_bf16_and_64bit_stride_addr",
+            "compiled_pascal_5byte_code40_oob_clamp_ge_1053888675840_and_3shell_dispatch",
+            "compiled_pascal_e2m1_nibble_pack_and_aligned_u64_vs_unaligned_8xu8_store_parity",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Suite Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -4389,6 +7068,9 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_eym_spike = OFFLINE_PTX_FIXTURES["eym_spike_gemm"]
         ptx_tans_bf16 = OFFLINE_PTX_FIXTURES["tans_bf16_gemv"]
         ptx_tans_fp8 = OFFLINE_PTX_FIXTURES["tans_fp8_gemv"]
+        ptx_modular = OFFLINE_PTX_FIXTURES["modular_delta_apply"]
+        ptx_dyadic = OFFLINE_PTX_FIXTURES["dyadic_bf16_gemv"]
+        ptx_pascal = OFFLINE_PTX_FIXTURES["pascal_shell16_gemv"]
     else:
         nvcc_version = _detect_nvcc_version()
         if nvcc_version is None:
@@ -4410,6 +7092,9 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_eym_spike = bundle["eym_spike_gemm"]
         ptx_tans_bf16 = bundle["tans_bf16_gemv"]
         ptx_tans_fp8 = bundle["tans_fp8_gemv"]
+        ptx_modular = bundle["modular_delta_apply"]
+        ptx_dyadic = bundle["dyadic_bf16_gemv"]
+        ptx_pascal = bundle["pascal_shell16_gemv"]
 
     proofs = [
         verify_ptx_eq_1_fq15_5trit(ptx_fq15),
@@ -4420,6 +7105,8 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         verify_ptx_eq_6_eym_spike_64bit_addr(ptx_eym_spike),
         verify_ptx_eq_7_tans_bf16_bijection_and_64bit_addr(ptx_tans_bf16),
         verify_ptx_eq_8_tans_fp8_bijection_swar_and_64bit_addr(ptx_tans_fp8),
+        verify_ptx_eq_9_modular_delta_apply(ptx_modular),
+        verify_ptx_eq_10_dyadic_and_pascal_shell16(ptx_dyadic, ptx_pascal),
     ]
 
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)

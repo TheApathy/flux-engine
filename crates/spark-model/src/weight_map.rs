@@ -55,6 +55,8 @@ mod ssm_qwen35;
 mod ssm_qwen35_more;
 #[path = "weight_map/tans_lossless.rs"]
 pub mod tans_lossless;
+#[path = "weight_map/variant_delta.rs"]
+pub mod variant_delta;
 #[path = "weight_map/w3_sidecar.rs"]
 pub mod w3_sidecar;
 
@@ -82,6 +84,14 @@ pub use tans_lossless::{
     TANS_FP8_KERNEL_MODULE, TANS_FP8_WEIGHTS_ENV, TansBf16GpuWeight, TansFp8GpuWeight,
     TansLosslessPackReader, TansLosslessPackWriter, TensorCodecTag, tans_bf16_dense_enabled,
     tans_bf16_pack_path, tans_fp8_weights_enabled,
+};
+pub use variant_delta::{
+    DecodedTensorDelta, DeltaDirection, FLXD_MAGIC, FLXD_MAX_HEADER_BYTES, FLXD_MAX_NAME_BYTES,
+    FLXD_MAX_TENSORS, FLXD_SHA256_BYTES, FLXD_VERSION, FlxdTensorEntry, MODULAR_DELTA_BF16_KERNEL,
+    MODULAR_DELTA_KERNEL_MODULE, MODULAR_DELTA_U4_KERNEL, MODULAR_DELTA_U8_KERNEL,
+    VariantDeltaDtype, VariantDeltaHeader, VariantDeltaHotSwapper, VariantDeltaPackReader,
+    VariantDeltaPackWriter, VariantDeltaSummary, VariantTensorMode, compute_checkpoint_merkle_root,
+    format_sha256_hex,
 };
 
 // Modules whose only exports are `pub(crate)` / `pub(super)` helpers.

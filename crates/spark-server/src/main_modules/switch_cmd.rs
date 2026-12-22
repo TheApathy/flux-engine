@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, bail};
+use spark_model::weight_map::variant_delta::{VariantDeltaPackReader, VariantDeltaSummary};
 
 use crate::api::model_control::{CatalogResponse, SwitchRequest};
 use crate::main_modules::model_catalog::{self, CatalogEntry, DrafterSelection};
@@ -107,6 +108,10 @@ pub struct SwitchArgs {
     /// Maximum seconds to wait for the target model to become ready.
     #[arg(long, default_value_t = 300, value_name = "SECS")]
     pub timeout: u64,
+
+    /// Optional `FLXD01` multi-variant delta pack (`.flxd`) to validate before switching.
+    #[arg(long, value_name = "PATH")]
+    pub delta_pack: Option<PathBuf>,
 }
 
 fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
@@ -436,6 +441,88 @@ pub(crate) fn format_catalog_table(
     out
 }
 
+/// Open and fail-closed validate a `FLXD01` multi-variant delta pack on disk.
+///
+/// # Errors
+/// Returns an error if the file does not exist or fails `FLXD01` magic, bounds, or SHA-256 checks.
+pub(crate) fn inspect_delta_pack(path: &Path) -> Result<VariantDeltaSummary> {
+    let reader = VariantDeltaPackReader::open(path)
+        .with_context(|| format!("validating FLXD01 delta pack '{}'", path.display()))?;
+    Ok(reader.summary())
+}
+
+/// Format verified `FLXD01` base -> target variant metadata for CLI status output.
+#[must_use]
+pub(crate) fn format_delta_pack_status(path: &Path, summary: &VariantDeltaSummary) -> String {
+    const GIB_F64: f64 = (1024u64 * 1024 * 1024) as f64;
+    let delta_gib = summary.archive_bytes as f64 / GIB_F64;
+    let human_size = format_size_gib(summary.archive_bytes);
+    let label = path
+        .file_name()
+        .map(|n| n.to_string_lossy())
+        .unwrap_or_else(|| path.to_string_lossy());
+    let mut out = String::with_capacity(256);
+    let _ = writeln!(
+        out,
+        "FLXD01 Delta |  {} -> {} ({label})",
+        summary.base_model_name, summary.target_model_name
+    );
+    let _ = writeln!(
+        out,
+        "             |  Delta: {delta_gib:.3} GiB ({human_size}) | Compression: {:.2}x | Tensors: {} total ({} identical skipped, {} modular, {} raw)",
+        summary.compression_ratio(),
+        summary.total_tensors,
+        summary.identical_tensors,
+        summary.modular_delta_tensors,
+        summary.raw_replace_tensors,
+    );
+    let _ = writeln!(
+        out,
+        "             |  Base SHA-256: {}",
+        summary.base_merkle_hex()
+    );
+    out
+}
+
+/// Discover sorted `.flxd` variant delta packs directly inside `dir`.
+#[must_use]
+pub(crate) fn discover_delta_packs_in_dir(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut packs: Vec<PathBuf> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.is_file()
+                && p.extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("flxd"))
+        })
+        .collect();
+    packs.sort();
+    packs
+}
+
+/// Format a status summary block for any `.flxd` variant delta packs found in `packs`.
+#[must_use]
+pub(crate) fn format_discovered_delta_packs(packs: &[PathBuf]) -> String {
+    if packs.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    let _ = writeln!(out);
+    for pack in packs {
+        match inspect_delta_pack(pack) {
+            Ok(summary) => out.push_str(&format_delta_pack_status(pack, &summary)),
+            Err(err) => {
+                let _ = writeln!(out, "FLXD01 Delta |  INVALID ({}): {err:#}", pack.display());
+            }
+        }
+    }
+    out
+}
+
 /// Execute `flux-cli models`.
 ///
 /// # Errors
@@ -463,6 +550,12 @@ pub(crate) fn run_models(args: ModelsArgs) -> Result<()> {
             "{}",
             format_catalog_table(&resp, &resp.models, &args.host, args.port, server_reachable)
         );
+        if let Some(ref dir) = args.models_dir {
+            let packs = discover_delta_packs_in_dir(dir);
+            if !packs.is_empty() {
+                print!("{}", format_discovered_delta_packs(&packs));
+            }
+        }
     }
     Ok(())
 }
@@ -704,6 +797,7 @@ fn has_switch_overrides(args: &SwitchArgs) -> bool {
         || args.max_seq_len.is_some()
         || args.max_batch_size.is_some()
         || args.kv_cache_dtype.is_some()
+        || args.delta_pack.is_some()
 }
 
 fn is_probable_hf_repo_id(path: &Path) -> bool {
@@ -1002,6 +1096,13 @@ fn run_interactive_switch(args: &SwitchArgs, api_key: Option<&str>) -> Result<()
 /// # Errors
 /// Returns an error if model resolution, offload, switch, or process launch fails.
 pub(crate) fn run_switch(args: SwitchArgs) -> Result<()> {
+    // Fail-closed validate any `--delta-pack <PATH.flxd>` archive BEFORE touching
+    // the running server, issuing an offload, or starting an interactive session.
+    if let Some(ref pack_path) = args.delta_pack {
+        let summary = inspect_delta_pack(pack_path)?;
+        print!("{}", format_delta_pack_status(pack_path, &summary));
+    }
+
     let api_key = env_api_key();
     let Some(ref query) = args.model else {
         return run_interactive_switch(&args, api_key.as_deref());
@@ -1582,6 +1683,7 @@ mod tests {
             kv_cache_dtype: Some("bogus_dtype".to_string()),
             no_wait: true,
             timeout: 10,
+            delta_pack: None,
         };
 
         let err =
@@ -1686,6 +1788,7 @@ mod tests {
             kv_cache_dtype: None,
             no_wait: true,
             timeout: 5,
+            delta_pack: None,
         };
         post_switch_and_wait_with_admin_token(
             &switch_args,
@@ -1748,5 +1851,120 @@ mod tests {
                 .map(String::as_str),
             Some("ATLAS_CUSTOM_GATE")
         );
+    }
+
+    #[test]
+    fn cli_parses_delta_pack_flag_on_switch_command() {
+        let parsed = EntryCli::try_parse_from([
+            "flux-cli",
+            "switch",
+            "glimmer",
+            "--delta-pack",
+            "/models/glimmer-uncensored.flxd",
+        ])
+        .expect("parse switch with --delta-pack");
+        let EntryCommand::Switch(s_args) = parsed.command else {
+            panic!("expected Switch");
+        };
+        assert_eq!(s_args.model.as_deref(), Some("glimmer"));
+        assert_eq!(
+            s_args.delta_pack,
+            Some(PathBuf::from("/models/glimmer-uncensored.flxd"))
+        );
+        assert!(has_switch_overrides(&s_args));
+
+        let without = EntryCli::try_parse_from(["flux-cli", "switch", "glimmer"])
+            .expect("parse switch without --delta-pack");
+        let EntryCommand::Switch(w_args) = without.command else {
+            panic!("expected Switch");
+        };
+        assert!(w_args.delta_pack.is_none());
+    }
+
+    #[test]
+    fn delta_pack_validation_formats_verified_status_and_fails_closed_on_missing_or_corrupt() {
+        use spark_model::weight_map::variant_delta::VariantDeltaPackWriter;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let valid_path = tmp.path().join("glimmer-uncensored.flxd");
+        let corrupt_path = tmp.path().join("corrupt.flxd");
+        let missing_path = tmp.path().join("does-not-exist.flxd");
+        let ignored_path = tmp.path().join("notes.txt");
+
+        let base_merkle = [0xABu8; 32];
+        let target_merkle = [0xCDu8; 32];
+        let base_u4 = vec![0x3Cu8; 2048];
+        let mut target_u4 = base_u4.clone();
+        for (idx, byte) in target_u4.iter_mut().enumerate().take(64) {
+            *byte = (*byte).wrapping_add((idx % 3) as u8);
+        }
+        let unchanged = vec![0x55u8; 1024];
+
+        let mut writer = VariantDeltaPackWriter::create(
+            &valid_path,
+            "Muse-Glimmer-1.5-30B-NVFP4",
+            "Muse-Glimmer-1.5-30B-Uncensored-NVFP4",
+            base_merkle,
+            target_merkle,
+        )
+        .expect("create flxd");
+        writer
+            .add_u4_tensor("blk.0.attn_q.weight", &base_u4, &target_u4)
+            .expect("add delta tensor");
+        writer
+            .add_u4_tensor("blk.1.unchanged.weight", &unchanged, &unchanged)
+            .expect("add identical tensor");
+        writer.finish().expect("finish flxd");
+
+        std::fs::write(&corrupt_path, b"NOT_A_VALID_FLXD01_ARCHIVE").expect("write corrupt");
+        std::fs::write(&ignored_path, b"ignore me").expect("write txt");
+
+        // Valid archive inspects and formats all required metadata cleanly.
+        let summary = inspect_delta_pack(&valid_path).expect("valid flxd must pass");
+        let status = format_delta_pack_status(&valid_path, &summary);
+        assert!(status.contains("Muse-Glimmer-1.5-30B-NVFP4"), "{status}");
+        assert!(
+            status.contains("Muse-Glimmer-1.5-30B-Uncensored-NVFP4"),
+            "{status}"
+        );
+        assert!(status.contains("GiB"), "{status}");
+        assert!(status.contains("Compression:"), "{status}");
+        assert!(status.contains("1 identical skipped"), "{status}");
+        assert!(status.contains(&"ab".repeat(32)), "{status}");
+
+        // Discovery finds sorted `.flxd` files and skips non-`.flxd` files.
+        let discovered = discover_delta_packs_in_dir(tmp.path());
+        assert_eq!(discovered, vec![corrupt_path.clone(), valid_path.clone()]);
+        let block = format_discovered_delta_packs(&discovered);
+        assert!(block.contains("INVALID"), "{block}");
+        assert!(
+            block.contains("Muse-Glimmer-1.5-30B-Uncensored-NVFP4"),
+            "{block}"
+        );
+
+        // Fail-closed in `run_switch` BEFORE any HTTP call on missing or corrupt `.flxd`!
+        for bad_path in [missing_path, corrupt_path] {
+            let args = SwitchArgs {
+                model: Some("glimmer".to_string()),
+                models_dir: None,
+                host: "127.0.0.1".to_string(),
+                port: 1, // unreachable port: must fail on FLXD01 validation before any connect!
+                offload_first: true,
+                no_drafter: false,
+                draft_model: None,
+                max_seq_len: None,
+                max_batch_size: None,
+                kv_cache_dtype: None,
+                no_wait: true,
+                timeout: 5,
+                delta_pack: Some(bad_path),
+            };
+            let err = run_switch(args)
+                .expect_err("corrupt/missing --delta-pack must fail closed before switch");
+            assert!(
+                err.to_string().contains("validating FLXD01 delta pack"),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 }

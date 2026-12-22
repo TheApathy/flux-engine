@@ -7,15 +7,17 @@
 //! 1. [`VoronoiProgressiveBf16Matrix`] (Ch. 1.1/1.2/1.8/1.9/3.2): two-plane Anytime-BF16 with
 //!    hardware `NVFP4` Plane 0 (`4.5 bpw`) and zero-`tANS`, `0 KB` SMEM truncated-binary Voronoi
 //!    Plane 1 with `O(1)` per-row random-access decoding.
-//! 2. [`DyadicSeriesBf16Matrix`] (Ch. 13.8 + Ch. 12.2–12.5): 3-stage convergent dyadic BF16 split
-//!    (`exp_tANS + s_m0(3b)`, `+m1(2b)`, `+m2(3b)`) with geometric error contraction `r = 1/4`
-//!    and bit-exact 65,536-pattern reconstruction at zero VRAM overhead over `tANS-BF16`.
+//! 2. [`DyadicSeriesBf16Matrix`] & [`DyadicSeriesGpuTileLayout`] (Ch. 13.8 + Ch. 12.2–12.5):
+//!    3-stage convergent dyadic BF16 split (`exp_tANS + s_m0(3b)`, `+m1(2b)`, `+m2(3b)`) with
+//!    geometric error contraction `r = 1/4`, `(4, 2048)` GPU warp-tile export matching
+//!    `dyadic_bf16_gemv.cu`, and bit-exact 65,536-pattern reconstruction at zero VRAM overhead.
 //! 3. [`ModularVariantDelta`] (Ch. 11.5 $\mathbb{Z}_{2^b}$ + Ch. 12.2–12.5 + Ch. 14.1):
 //!    order-preserving float-to-$\mathbb{Z}_{2^b}$ bijections (`u4`, `u8`, `bf16`) with
 //!    `0`-bit-error modular subtraction + ZigZag + `tANS` multi-variant delta compression.
-//! 4. [`PascalShell16`] (Ch. 3.3/3.5/3.6/3.8): `E2M1`-exact 40-bit (`2.50 bpw`) 3-shell spherical
-//!    vector quantizer (`1,053,888,675,840 < 2^40` states) with `O(16 log 16)` Rearrangement
-//!    Inequality encoding and exact Pascal combinadic unranking.
+//! 4. [`PascalShell16`] & [`PascalShell16_24Bit`] (Ch. 3.3/3.5/3.6/3.8): `E2M1`-exact 40-bit
+//!    (`2.50 bpw`, 3-shell) and 24-bit (`1.50 bpw` / `1.5625 bpw` per-128, 5-shell) spherical
+//!    vector quantizers with `O(16 log 16)` Rearrangement Inequality encoding and exact Pascal
+//!    combinadic unranking.
 
 use std::mem::size_of;
 
@@ -29,7 +31,10 @@ use crate::tans::{
     TANS_TABLE_SIZE, TANS_TAIL_PAD_BYTES, TANS_TILE_HEADER_BYTES, TANS_WARP_LANES, TansCodebook,
     TansError, decode_warp_tile_with_table,
 };
-use crate::tans_bf16::bf16_bits_to_f32;
+use crate::tans_bf16::{
+    TANS_BF16_TILE_K, TANS_BF16_TILE_ROWS, TANS_BF16_VEC, TANS_BF16_WARP_STEP, bf16_bits_to_f32,
+    validate_tans_table,
+};
 
 /// Maximum elements per 32-lane `tANS` exponent warp tile in [`DyadicSeriesBf16Matrix`] (`32,768`).
 ///
@@ -1054,6 +1059,420 @@ impl DyadicSeriesBf16Matrix {
             .saturating_add(self.m2_packed.len());
         (bytes as f64 * 8.0) / (total as f64)
     }
+
+    /// Export this matrix into a GPU-ready `(4, 2048)` warp-tiled layout matching
+    /// `kernels/gb10/common/dyadic_bf16_gemv.cu` bit-for-bit.
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError::InvalidDimensions`] if `rows == 0`, `cols < 32`,
+    /// `cols % 32 != 0`, or dimensions/tile counts overflow `usize`; or [`ProofCodecError::Tans`]
+    /// on exponent codebook/tile encoding failure.
+    pub fn to_gpu_tile_layout(&self) -> Result<DyadicSeriesGpuTileLayout, ProofCodecError> {
+        let total = validate_dyadic_gpu_dims(self.rows, self.cols)?;
+        let exps = self.exp_tans.decode_validated(total);
+
+        let mut exp_freqs = [0u64; 256];
+        for &e in &exps {
+            exp_freqs[usize::from(e)] += 1;
+        }
+        let codebook = TansCodebook::from_frequencies(&exp_freqs)?;
+        let tans_table = *codebook.decode_table();
+
+        let num_row_tiles = self.rows.div_ceil(TANS_BF16_TILE_ROWS);
+        let num_k_tiles = self.cols.div_ceil(TANS_BF16_TILE_K);
+        let total_tiles =
+            num_row_tiles
+                .checked_mul(num_k_tiles)
+                .ok_or(ProofCodecError::InvalidDimensions {
+                    rows: self.rows,
+                    cols: self.cols,
+                    reason: "GPU tile count overflows usize",
+                })?;
+
+        let mut tile_offsets = Vec::with_capacity(total_tiles + 1);
+        tile_offsets.push(0u64);
+
+        let est_blob = (total / 2)
+            .saturating_add(total_tiles.saturating_mul(TANS_TILE_HEADER_BYTES))
+            .saturating_add(TANS_TAIL_PAD_BYTES);
+        let mut exp_blob = Vec::with_capacity(est_blob);
+
+        let max_lane_syms = TANS_BF16_TILE_ROWS * (TANS_BF16_TILE_K / TANS_WARP_LANES);
+        let mut lane_bufs: Vec<Vec<u8>> = (0..TANS_WARP_LANES)
+            .map(|_| Vec::with_capacity(max_lane_syms))
+            .collect();
+
+        for rt in 0..num_row_tiles {
+            let r_start = rt * TANS_BF16_TILE_ROWS;
+            let r_len = (self.rows - r_start).min(TANS_BF16_TILE_ROWS);
+
+            for kt in 0..num_k_tiles {
+                let k_start = kt * TANS_BF16_TILE_K;
+                let k_len = (self.cols - k_start).min(TANS_BF16_TILE_K);
+                let full_iters = k_len / TANS_BF16_WARP_STEP;
+                let tail_steps = (k_len % TANS_BF16_WARP_STEP) / TANS_WARP_LANES;
+
+                for (lane, buf) in lane_bufs.iter_mut().enumerate() {
+                    buf.clear();
+                    for iter in 0..full_iters {
+                        let k_base = k_start + iter * TANS_BF16_WARP_STEP + lane * TANS_BF16_VEC;
+                        for r in 0..r_len {
+                            let row_off = (r_start + r) * self.cols + k_base;
+                            buf.extend_from_slice(&exps[row_off..row_off + TANS_BF16_VEC]);
+                        }
+                    }
+                    let tail_k_start = k_start + full_iters * TANS_BF16_WARP_STEP;
+                    for ts in 0..tail_steps {
+                        let k_idx = tail_k_start + ts * TANS_WARP_LANES + lane;
+                        for r in 0..r_len {
+                            buf.push(exps[(r_start + r) * self.cols + k_idx]);
+                        }
+                    }
+                }
+
+                let lane_slices: [&[u8]; TANS_WARP_LANES] =
+                    std::array::from_fn(|lane| lane_bufs[lane].as_slice());
+                let tile = codebook.encode_warp_tile(&lane_slices)?;
+                exp_blob.extend_from_slice(&tile);
+                tile_offsets.push(exp_blob.len() as u64);
+            }
+        }
+
+        exp_blob.extend_from_slice(&[0u8; TANS_TAIL_PAD_BYTES]);
+
+        // Because `cols % 32 == 0` implies `cols % 8 == 0` and `cols % 4 == 0`,
+        // flat row-major packed slabs align each row to exact byte boundaries with zero repacking.
+        Ok(DyadicSeriesGpuTileLayout {
+            rows: self.rows,
+            cols: self.cols,
+            tans_table,
+            exp_blob,
+            tile_offsets,
+            sm0_packed: self.s_m0_packed.clone(),
+            m1_packed: self.m1_packed.clone(),
+            m2_packed: self.m2_packed.clone(),
+        })
+    }
+
+    /// Reconstruct exact original row-major `BF16` bits from a [`DyadicSeriesGpuTileLayout`].
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError`] if the GPU tile layout fails structural or `tANS` validation.
+    pub fn reconstruct_exact_from_gpu_layout(
+        layout: &DyadicSeriesGpuTileLayout,
+    ) -> Result<Vec<u16>, ProofCodecError> {
+        layout.reconstruct_exact()
+    }
+}
+
+fn validate_dyadic_gpu_dims(rows: usize, cols: usize) -> Result<usize, ProofCodecError> {
+    if rows == 0 || cols == 0 || !cols.is_multiple_of(TANS_WARP_LANES) {
+        return Err(ProofCodecError::InvalidDimensions {
+            rows,
+            cols,
+            reason: "GPU tile layout requires rows >= 1, cols >= 32, and cols % 32 == 0",
+        });
+    }
+    rows.checked_mul(cols)
+        .ok_or(ProofCodecError::InvalidDimensions {
+            rows,
+            cols,
+            reason: "rows * cols overflows usize",
+        })
+}
+
+/// GPU-ready `(4, 2048)` warp-tiled layout for [`DyadicSeriesBf16Matrix`], matching
+/// `kernels/gb10/common/dyadic_bf16_gemv.cu` bit-for-bit.
+///
+/// Requires `rows >= 1`, `cols >= 32`, and `cols % 32 == 0`, guaranteeing byte-aligned row
+/// strides for `sm0_packed` (`(cols / 8) * 3` bytes), `m1_packed` (`cols / 4` bytes), and
+/// `m2_packed` (`(cols / 8) * 3` bytes) alongside `(4, 2048)` 32-lane `tANS` exponent warp tiles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DyadicSeriesGpuTileLayout {
+    /// Number of matrix rows (`N >= 1`).
+    pub rows: usize,
+    /// Number of matrix columns (`K >= 32`, `K % 32 == 0`).
+    pub cols: usize,
+    /// `8 KB` GPU SMEM decode LUT (`U32 [2048]`).
+    pub tans_table: [u32; TANS_TABLE_SIZE],
+    /// Concatenated `(4, 2048)` 32-lane `tANS` exponent warp tiles plus `8` zero tail-pad bytes.
+    pub exp_blob: Vec<u8>,
+    /// `u64` byte offsets into `exp_blob` (`len == num_row_tiles * num_k_tiles + 1`).
+    pub tile_offsets: Vec<u64>,
+    /// Row-major `[rows, cols]` 3-bit `(sign << 2) | m0` slab (`3.0 bpw`).
+    pub sm0_packed: Vec<u8>,
+    /// Row-major `[rows, cols]` 2-bit `m1` slab (`2.0 bpw`).
+    pub m1_packed: Vec<u8>,
+    /// Row-major `[rows, cols]` 3-bit `m2` slab (`3.0 bpw`).
+    pub m2_packed: Vec<u8>,
+}
+
+impl DyadicSeriesGpuTileLayout {
+    /// Validate and decode all `(4, 2048)` `tANS` warp tiles back into row-major `[rows, cols]`
+    /// exponent bytes.
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError`] on invalid dimensions, malformed decode table, non-monotonic
+    /// tile offsets, missing tail padding, or corrupted `tANS` streams.
+    pub fn decode_exps(&self) -> Result<Vec<u8>, ProofCodecError> {
+        let total = validate_dyadic_gpu_dims(self.rows, self.cols)?;
+        validate_tans_table(&self.tans_table).map_err(|_| {
+            ProofCodecError::CorruptData("GPU dyadic tANS decode table failed Kraft validation")
+        })?;
+        if self.exp_blob.len() < TANS_TAIL_PAD_BYTES {
+            return Err(ProofCodecError::CorruptData(
+                "exp_blob shorter than mandatory 8-byte tail pad",
+            ));
+        }
+        let payload_limit = self.exp_blob.len() - TANS_TAIL_PAD_BYTES;
+
+        let num_row_tiles = self.rows.div_ceil(TANS_BF16_TILE_ROWS);
+        let num_k_tiles = self.cols.div_ceil(TANS_BF16_TILE_K);
+        let total_tiles =
+            num_row_tiles
+                .checked_mul(num_k_tiles)
+                .ok_or(ProofCodecError::InvalidDimensions {
+                    rows: self.rows,
+                    cols: self.cols,
+                    reason: "GPU tile count overflows usize",
+                })?;
+        let expected_offsets = total_tiles
+            .checked_add(1)
+            .ok_or(ProofCodecError::CorruptData("tile_offsets length overflow"))?;
+        if self.tile_offsets.len() != expected_offsets {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "tile_offsets",
+                expected: expected_offsets,
+                actual: self.tile_offsets.len(),
+            });
+        }
+        if self.tile_offsets[0] != 0 {
+            return Err(ProofCodecError::CorruptData("tile_offsets[0] must be 0"));
+        }
+
+        let mut exps = vec![0u8; total];
+        for rt in 0..num_row_tiles {
+            let r_start = rt * TANS_BF16_TILE_ROWS;
+            let r_len = (self.rows - r_start).min(TANS_BF16_TILE_ROWS);
+
+            for kt in 0..num_k_tiles {
+                let tile_idx = rt * num_k_tiles + kt;
+                let start = usize::try_from(self.tile_offsets[tile_idx])
+                    .map_err(|_| ProofCodecError::CorruptData("tile start offset exceeds usize"))?;
+                let end = usize::try_from(self.tile_offsets[tile_idx + 1])
+                    .map_err(|_| ProofCodecError::CorruptData("tile end offset exceeds usize"))?;
+                if start > end || end > payload_limit {
+                    return Err(ProofCodecError::CorruptData(
+                        "tile byte offsets out of bounds or non-monotonic",
+                    ));
+                }
+
+                let k_start = kt * TANS_BF16_TILE_K;
+                let k_len = (self.cols - k_start).min(TANS_BF16_TILE_K);
+                let full_iters = k_len / TANS_BF16_WARP_STEP;
+                let tail_steps = (k_len % TANS_BF16_WARP_STEP) / TANS_WARP_LANES;
+                let lane_len = r_len * (k_len / TANS_WARP_LANES);
+
+                let dec_lanes = decode_warp_tile_with_table(
+                    &self.tans_table,
+                    &self.exp_blob[start..end],
+                    lane_len,
+                )?;
+                for (lane, lane_exps) in dec_lanes.iter().enumerate() {
+                    let mut cursor = 0usize;
+                    for iter in 0..full_iters {
+                        let k_base = k_start + iter * TANS_BF16_WARP_STEP + lane * TANS_BF16_VEC;
+                        for r in 0..r_len {
+                            let row_off = (r_start + r) * self.cols + k_base;
+                            exps[row_off..row_off + TANS_BF16_VEC]
+                                .copy_from_slice(&lane_exps[cursor..cursor + TANS_BF16_VEC]);
+                            cursor += TANS_BF16_VEC;
+                        }
+                    }
+                    let tail_k_start = k_start + full_iters * TANS_BF16_WARP_STEP;
+                    for ts in 0..tail_steps {
+                        let k_idx = tail_k_start + ts * TANS_WARP_LANES + lane;
+                        for r in 0..r_len {
+                            exps[(r_start + r) * self.cols + k_idx] = lane_exps[cursor];
+                            cursor += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(exps)
+    }
+
+    /// Reconstruct Stage 0 midpoint-centered `BF16` weights from the GPU tile layout.
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError`] on structural or `tANS` validation failure.
+    pub fn reconstruct_stage0(&self) -> Result<Vec<u16>, ProofCodecError> {
+        let total = validate_dyadic_gpu_dims(self.rows, self.cols)?;
+        let expected_3b = (total / 8) * 3;
+        if self.sm0_packed.len() != expected_3b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "sm0_packed",
+                expected: expected_3b,
+                actual: self.sm0_packed.len(),
+            });
+        }
+        let exps = self.decode_exps()?;
+        let s_m0 = unpack_3bit(&self.sm0_packed, total);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let exp = exps[i];
+            let sm0 = s_m0[i];
+            let sign = u16::from((sm0 >> 2) & 1);
+            let m0 = u16::from(sm0 & 3);
+            let base = (sign << 15) | (u16::from(exp) << 7) | (m0 << 5);
+            out.push(if exp != 0 && exp != 0xFF {
+                base | 0x0010
+            } else {
+                base
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct Stage 1 refined `BF16` weights from the GPU tile layout.
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError`] on structural or `tANS` validation failure.
+    pub fn reconstruct_stage1(&self) -> Result<Vec<u16>, ProofCodecError> {
+        let total = validate_dyadic_gpu_dims(self.rows, self.cols)?;
+        let expected_3b = (total / 8) * 3;
+        let expected_2b = total / 4;
+        if self.sm0_packed.len() != expected_3b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "sm0_packed",
+                expected: expected_3b,
+                actual: self.sm0_packed.len(),
+            });
+        }
+        if self.m1_packed.len() != expected_2b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "m1_packed",
+                expected: expected_2b,
+                actual: self.m1_packed.len(),
+            });
+        }
+        let exps = self.decode_exps()?;
+        let s_m0 = unpack_3bit(&self.sm0_packed, total);
+        let m1 = unpack_2bit(&self.m1_packed, total);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let exp = exps[i];
+            let sm0 = s_m0[i];
+            let sign = u16::from((sm0 >> 2) & 1);
+            let m0 = u16::from(sm0 & 3);
+            let base = (sign << 15) | (u16::from(exp) << 7) | (m0 << 5) | (u16::from(m1[i]) << 3);
+            out.push(if exp != 0 && exp != 0xFF {
+                base | 0x0004
+            } else {
+                base
+            });
+        }
+        Ok(out)
+    }
+
+    /// Reconstruct exact original row-major `[rows, cols]` `BF16` bits (`0` differing bits
+    /// across all `65,536` `BF16` bit patterns).
+    ///
+    /// # Errors
+    /// Returns [`ProofCodecError`] on structural or `tANS` validation failure.
+    pub fn reconstruct_exact(&self) -> Result<Vec<u16>, ProofCodecError> {
+        let total = validate_dyadic_gpu_dims(self.rows, self.cols)?;
+        let expected_3b = (total / 8) * 3;
+        let expected_2b = total / 4;
+        if self.sm0_packed.len() != expected_3b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "sm0_packed",
+                expected: expected_3b,
+                actual: self.sm0_packed.len(),
+            });
+        }
+        if self.m1_packed.len() != expected_2b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "m1_packed",
+                expected: expected_2b,
+                actual: self.m1_packed.len(),
+            });
+        }
+        if self.m2_packed.len() != expected_3b {
+            return Err(ProofCodecError::LengthMismatch {
+                field: "m2_packed",
+                expected: expected_3b,
+                actual: self.m2_packed.len(),
+            });
+        }
+
+        let exps = self.decode_exps()?;
+        let s_m0 = unpack_3bit(&self.sm0_packed, total);
+        let m1 = unpack_2bit(&self.m1_packed, total);
+        let m2 = unpack_3bit(&self.m2_packed, total);
+        let mut out = Vec::with_capacity(total);
+        for i in 0..total {
+            let sm0 = s_m0[i];
+            let sign = u16::from((sm0 >> 2) & 1);
+            let m0 = u16::from(sm0 & 3);
+            out.push(
+                (sign << 15)
+                    | (u16::from(exps[i]) << 7)
+                    | (m0 << 5)
+                    | (u16::from(m1[i]) << 3)
+                    | u16::from(m2[i]),
+            );
+        }
+        Ok(out)
+    }
+
+    fn exp_tans_bytes(&self) -> usize {
+        self.exp_blob
+            .len()
+            .saturating_add(self.tile_offsets.len().saturating_mul(size_of::<u64>()))
+            .saturating_add(TANS_TABLE_SIZE * size_of::<u32>())
+    }
+
+    /// Stage 0 (`exp_blob + tile_offsets + tans_table + sm0_packed`) storage rate in bpw.
+    #[must_use]
+    pub fn stage0_bpw(&self) -> f64 {
+        let total = self.rows.saturating_mul(self.cols);
+        if total == 0 {
+            return 0.0;
+        }
+        let bytes = self.exp_tans_bytes().saturating_add(self.sm0_packed.len());
+        (bytes as f64 * 8.0) / (total as f64)
+    }
+
+    /// Cumulative Stage 0 + Stage 1 storage rate in bpw (`stage0_bpw + 2.00`).
+    #[must_use]
+    pub fn stage1_cum_bpw(&self) -> f64 {
+        let total = self.rows.saturating_mul(self.cols);
+        if total == 0 {
+            return 0.0;
+        }
+        let bytes = self
+            .exp_tans_bytes()
+            .saturating_add(self.sm0_packed.len())
+            .saturating_add(self.m1_packed.len());
+        (bytes as f64 * 8.0) / (total as f64)
+    }
+
+    /// Total lossless Stage 0 + Stage 1 + Stage 2 GPU tile storage rate in bpw.
+    #[must_use]
+    pub fn total_bpw(&self) -> f64 {
+        let total = self.rows.saturating_mul(self.cols);
+        if total == 0 {
+            return 0.0;
+        }
+        let bytes = self
+            .exp_tans_bytes()
+            .saturating_add(self.sm0_packed.len())
+            .saturating_add(self.m1_packed.len())
+            .saturating_add(self.m2_packed.len());
+        (bytes as f64 * 8.0) / (total as f64)
+    }
 }
 
 // ============================================================================
@@ -1847,13 +2266,419 @@ impl PascalShell16 {
     }
 }
 
+// ============================================================================
+// Codec 5: PascalShell16_24Bit (1.50 bpw Payload / 1.5625 bpw Per-128, 5-Shell E2M1)
+// ============================================================================
+
+struct Shell24Spec {
+    counts: [usize; 3],
+    e2m1_mags: [u8; 3],
+    sorted_mags: [f32; 16],
+    sorted_classes: [u8; 16],
+    norm_sq: f64,
+    nz_count: u32,
+    m1: u32,
+    num_states: u32,
+}
+
+const fn build_shell24(
+    counts: [usize; 3],
+    e2m1_mags: [u8; 3],
+    level_vals: [f32; 3],
+) -> Shell24Spec {
+    let n1 = 16 - counts[0];
+    let m0 = PASCAL[16][counts[0]] as u32;
+    let m1 = PASCAL[n1][counts[1]] as u32;
+    let nz_count = n1 as u32;
+    let num_states = m0 * m1 * (1u32 << nz_count);
+
+    let mut sorted_mags = [0.0f32; 16];
+    let mut sorted_classes = [0u8; 16];
+    let mut norm_sq = 0.0f64;
+    let mut idx = 0usize;
+    let mut cls = 0usize;
+    while cls < 3 {
+        let mut j = 0usize;
+        while j < counts[cls] {
+            sorted_mags[idx] = level_vals[cls];
+            sorted_classes[idx] = cls as u8;
+            norm_sq += (level_vals[cls] as f64) * (level_vals[cls] as f64);
+            idx += 1;
+            j += 1;
+        }
+        cls += 1;
+    }
+
+    Shell24Spec {
+        counts,
+        e2m1_mags,
+        sorted_mags,
+        sorted_classes,
+        norm_sq,
+        nz_count,
+        m1,
+        num_states,
+    }
+}
+
+/// Five `E2M1`-exact spherical VQ shells whose disjoint union fits in 24 bits (`1.50 bpw`).
+const PASCAL_SHELLS_24: [Shell24Spec; 5] = [
+    // Shell 0: c=(10, 4, 2) on (0.0, 1.0, 2.0) -> 7,687,680 states.
+    build_shell24([10, 4, 2], [0, 2, 4], [0.0, 1.0, 2.0]),
+    // Shell 1: c=(7, 9, 0) on (0.0, 1.0) -> 5,857,280 states.
+    build_shell24([7, 9, 0], [0, 2, 0], [0.0, 1.0, 0.0]),
+    // Shell 2: c=(10, 5, 1) on (0.0, 1.0, 2.0) -> 3,075,072 states.
+    build_shell24([10, 5, 1], [0, 2, 4], [0.0, 1.0, 2.0]),
+    // Shell 3: c=(12, 3, 1) on (0.0, 1.5, 3.0) -> 116,480 states.
+    build_shell24([12, 3, 1], [0, 3, 5], [0.0, 1.5, 3.0]),
+    // Shell 4: c=(12, 4, 0) on (0.0, 0.5) -> 29,120 states.
+    build_shell24([12, 4, 0], [0, 1, 0], [0.0, 0.5, 0.0]),
+];
+
+const SHELL24_OFFSETS: [u32; 5] = [
+    0,
+    PASCAL_SHELLS_24[0].num_states,
+    PASCAL_SHELLS_24[0].num_states + PASCAL_SHELLS_24[1].num_states,
+    PASCAL_SHELLS_24[0].num_states
+        + PASCAL_SHELLS_24[1].num_states
+        + PASCAL_SHELLS_24[2].num_states,
+    PASCAL_SHELLS_24[0].num_states
+        + PASCAL_SHELLS_24[1].num_states
+        + PASCAL_SHELLS_24[2].num_states
+        + PASCAL_SHELLS_24[3].num_states,
+];
+
+/// Compile-time proof that all 5 shells match exact multinomial counts, offsets, and fit in `2^24`.
+const _: () = {
+    assert!(PASCAL_SHELLS_24[0].num_states == 7_687_680);
+    assert!(PASCAL_SHELLS_24[1].num_states == 5_857_280);
+    assert!(PASCAL_SHELLS_24[2].num_states == 3_075_072);
+    assert!(PASCAL_SHELLS_24[3].num_states == 116_480);
+    assert!(PASCAL_SHELLS_24[4].num_states == 29_120);
+    assert!(SHELL24_OFFSETS[0] == 0);
+    assert!(SHELL24_OFFSETS[1] == 7_687_680);
+    assert!(SHELL24_OFFSETS[2] == 13_544_960);
+    assert!(SHELL24_OFFSETS[3] == 16_620_032);
+    assert!(SHELL24_OFFSETS[4] == 16_736_512);
+    assert!(PascalShell16_24Bit::TOTAL_STATES == 16_765_632);
+    assert!(PascalShell16_24Bit::TOTAL_STATES < (1u32 << 24));
+};
+
+#[inline]
+fn encode_block16_in_shell24(clean: &[f32; 16], order: &[(f32, usize); 16], sh: usize) -> u32 {
+    let spec = &PASCAL_SHELLS_24[sh];
+    let mut cls = [0u8; 16];
+    for (&(_, idx), &c) in order.iter().zip(&spec.sorted_classes) {
+        cls[idx] = c;
+    }
+
+    let mut sign_bits = 0u32;
+    let mut nz_idx = 0u32;
+    for (&c, &v) in cls.iter().zip(clean) {
+        if c != 0 {
+            if v < 0.0 {
+                sign_bits |= 1u32 << nz_idx;
+            }
+            nz_idx += 1;
+        }
+    }
+
+    let all_slots: [usize; 16] = std::array::from_fn(|i| i);
+    let n1 = 16 - spec.counts[0];
+    let n2 = n1 - spec.counts[1];
+    let mut buf1 = [0usize; 16];
+    let mut buf2 = [0usize; 16];
+
+    let r0 = rank_subset(&all_slots, &cls, 0, spec.counts[0], &mut buf1[..n1]) as u32;
+    let r1 = rank_subset(&buf1[..n1], &cls, 1, spec.counts[1], &mut buf2[..n2]) as u32;
+
+    let perm_idx = r0 * spec.m1 + r1;
+    let local_idx = (perm_idx << spec.nz_count) | sign_bits;
+    SHELL24_OFFSETS[sh] + local_idx
+}
+
+/// `E2M1`-exact 24-bit (`1.50 bpw` payload / `1.5625 bpw` with per-128 scale) 5-shell spherical
+/// vector quantizer over 16-weight blocks (and 8-block / 128-weight shared-scale groups).
+///
+/// Packs any signed permutation from the 5-shell disjoint union (`16,765,632 < 2^24` codewords)
+/// into the low 24 bits of a `u32` (3 bytes = `1.50 bpw`), matching `pascal_shell16_24bit_gemv_bf16`
+/// bit-for-bit using the same Pascal combinadic ranking and low-`nz`-bit sign convention as
+/// [`PascalShell16`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PascalShell16_24Bit {
+    /// 24-bit combinadic codeword index in `0..16_765_632` (`< 2^24`).
+    pub code24: u32,
+    /// Optimal non-negative scale factor.
+    pub scale: f32,
+}
+
+impl PascalShell16_24Bit {
+    /// Exact signed codeword counts for Shells 0..=4.
+    pub const SHELL_STATES: [u32; 5] = [
+        PASCAL_SHELLS_24[0].num_states,
+        PASCAL_SHELLS_24[1].num_states,
+        PASCAL_SHELLS_24[2].num_states,
+        PASCAL_SHELLS_24[3].num_states,
+        PASCAL_SHELLS_24[4].num_states,
+    ];
+
+    /// Cumulative disjoint-union start offsets for Shells 0..=4.
+    pub const SHELL_OFFSETS: [u32; 5] = SHELL24_OFFSETS;
+
+    /// Total codewords in the 5-shell disjoint union (`16,765,632 < 2^24`).
+    pub const TOTAL_STATES: u32 = PASCAL_SHELLS_24[0].num_states
+        + PASCAL_SHELLS_24[1].num_states
+        + PASCAL_SHELLS_24[2].num_states
+        + PASCAL_SHELLS_24[3].num_states
+        + PASCAL_SHELLS_24[4].num_states;
+
+    /// Number of payload bits per 16-weight block (`24` bits = `3` bytes = `1.50 bpw`).
+    pub const CODE_BITS: u32 = 24;
+
+    /// Quantize a 16-weight block to its exact globally nearest 24-bit shell codeword and scale.
+    #[must_use]
+    pub fn encode(w: &[f32; 16]) -> Self {
+        let (code24, scale) = Self::quantize_block16_24bit(w);
+        Self { code24, scale }
+    }
+
+    /// Dequantize this block to 16 `f32` values (`e2m1(nibble) * scale`).
+    #[must_use]
+    pub fn dequantize(&self) -> [f32; 16] {
+        Self::dequantize_block16_24bit(self.code24, self.scale)
+    }
+
+    /// Unpack this block's 24-bit code directly to 16 exact hardware `E2M1` 4-bit nibbles.
+    #[must_use]
+    pub fn unpack_e2m1(&self) -> [u8; 16] {
+        Self::unpack_block16_e2m1_24bit(self.code24)
+    }
+
+    /// Serialize `code24` to its exact 3-byte little-endian payload (`1.50 bpw`).
+    #[must_use]
+    pub const fn to_code_bytes(&self) -> [u8; 3] {
+        let le = self.code24.to_le_bytes();
+        [le[0], le[1], le[2]]
+    }
+
+    /// Exact `O(16 log 16)` Rearrangement-Inequality nearest-shell encoder returning `(code24, scale)`.
+    ///
+    /// Globally minimizes `||w - scale * q||_2^2` over all `16,765,632` signed codewords across
+    /// the 5 `E2M1` shells and all `scale >= 0`. Non-finite entries are sanitized to `0.0`.
+    #[must_use]
+    pub fn quantize_block16_24bit(w: &[f32; 16]) -> (u32, f32) {
+        let mut clean = [0.0f32; 16];
+        let mut any_nonzero = false;
+        for i in 0..16 {
+            let v = w[i];
+            if v.is_finite() && v != 0.0 {
+                clean[i] = v;
+                any_nonzero = true;
+            }
+        }
+        if !any_nonzero {
+            return (0, 0.0);
+        }
+
+        let mut order: [(f32, usize); 16] = std::array::from_fn(|i| (clean[i].abs(), i));
+        order.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+        let mut best_sh = 0usize;
+        let mut best_score = -1.0f64;
+        let mut best_dot = 0.0f64;
+        for (sh, spec) in PASCAL_SHELLS_24.iter().enumerate() {
+            let mut dot = 0.0f64;
+            for (&(abs_v, _), &mag) in order.iter().zip(&spec.sorted_mags) {
+                dot += f64::from(abs_v) * f64::from(mag);
+            }
+            let score = (dot * dot) / spec.norm_sq;
+            if score > best_score {
+                best_score = score;
+                best_sh = sh;
+                best_dot = dot;
+            }
+        }
+
+        let scale = (best_dot / PASCAL_SHELLS_24[best_sh].norm_sq) as f32;
+        let code24 = encode_block16_in_shell24(&clean, &order, best_sh);
+        (code24, scale)
+    }
+
+    /// Exact Pascal combinadic unranker extracting 16 hardware-native `E2M1` 4-bit nibbles.
+    ///
+    /// Every returned nibble lies in `{0x0..=0x5, 0x9..=0xD}` (canonical `E2M1`, `-0.0` excluded).
+    /// Out-of-range codes `>= TOTAL_STATES` fail safely to `[0u8; 16]`.
+    #[must_use]
+    pub fn unpack_block16_e2m1_24bit(code24: u32) -> [u8; 16] {
+        if code24 >= Self::TOTAL_STATES {
+            return [0u8; 16];
+        }
+        let (sh, local_idx) = if code24 < SHELL24_OFFSETS[1] {
+            (0usize, code24)
+        } else if code24 < SHELL24_OFFSETS[2] {
+            (1usize, code24 - SHELL24_OFFSETS[1])
+        } else if code24 < SHELL24_OFFSETS[3] {
+            (2usize, code24 - SHELL24_OFFSETS[2])
+        } else if code24 < SHELL24_OFFSETS[4] {
+            (3usize, code24 - SHELL24_OFFSETS[3])
+        } else {
+            (4usize, code24 - SHELL24_OFFSETS[4])
+        };
+
+        let spec = &PASCAL_SHELLS_24[sh];
+        let sign_mask = (1u32 << spec.nz_count) - 1;
+        let sign_bits = local_idx & sign_mask;
+        let perm_idx = local_idx >> spec.nz_count;
+
+        let r1 = u64::from(perm_idx % spec.m1);
+        let r0 = u64::from(perm_idx / spec.m1);
+
+        let all_slots: [usize; 16] = std::array::from_fn(|i| i);
+        let n1 = 16 - spec.counts[0];
+        let n2 = n1 - spec.counts[1];
+        let mut buf1 = [0usize; 16];
+        let mut buf2 = [0usize; 16];
+        let mut cls = [0u8; 16];
+
+        unrank_subset(&all_slots, r0, 0, spec.counts[0], &mut cls, &mut buf1[..n1]);
+        unrank_subset(
+            &buf1[..n1],
+            r1,
+            1,
+            spec.counts[1],
+            &mut cls,
+            &mut buf2[..n2],
+        );
+        for &coord in &buf2[..n2] {
+            cls[coord] = 2;
+        }
+
+        let mut nibbles = [0u8; 16];
+        let mut nz_idx = 0u32;
+        for i in 0..16 {
+            let c = usize::from(cls[i]);
+            if c == 0 {
+                nibbles[i] = 0x00;
+            } else {
+                let mag_nib = spec.e2m1_mags[c];
+                let neg = ((sign_bits >> nz_idx) & 1) as u8;
+                nibbles[i] = mag_nib | (neg << 3);
+                nz_idx += 1;
+            }
+        }
+        nibbles
+    }
+
+    /// Exact Pascal combinadic unranker dequantizing `(code24, scale)` to `[f32; 16]`.
+    #[must_use]
+    pub fn dequantize_block16_24bit(code24: u32, scale: f32) -> [f32; 16] {
+        let nibbles = Self::unpack_block16_e2m1_24bit(code24);
+        std::array::from_fn(|i| {
+            let q = e2m1_to_f32(nibbles[i]);
+            if q == 0.0 { 0.0 } else { q * scale }
+        })
+    }
+
+    /// Quantize a 128-weight group (8 consecutive 16-weight sub-blocks) with a shared optimal
+    /// scale `alpha` (`1.5625 bpw` with 8-bit group scale) via 3-iteration alternating
+    /// shell/scale optimization.
+    ///
+    /// Because the 5 shells span distinct Euclidean radii (`||q||^2 in {1.0, 9.0, 12.0, 15.75}`),
+    /// each 16-weight sub-block adapts its effective local magnitude under the single shared
+    /// `alpha` without extra scale bits. Non-finite entries are sanitized to `0.0`.
+    #[must_use]
+    pub fn quantize_group128_24bit(w: &[f32; 128]) -> ([u32; 8], f32) {
+        let mut clean = [[0.0f32; 16]; 8];
+        let mut any_nonzero = false;
+        for (b, block) in clean.iter_mut().enumerate() {
+            let base = b * 16;
+            for (dst, &v) in block.iter_mut().zip(&w[base..base + 16]) {
+                if v.is_finite() && v != 0.0 {
+                    *dst = v;
+                    any_nonzero = true;
+                }
+            }
+        }
+        if !any_nonzero {
+            return ([0u32; 8], 0.0);
+        }
+
+        let mut orders = [[(0.0f32, 0usize); 16]; 8];
+        let mut dots = [[0.0f64; 5]; 8];
+        let mut shells = [0usize; 8];
+        let mut init_num = 0.0f64;
+        let mut init_den = 0.0f64;
+
+        for b in 0..8 {
+            orders[b] = std::array::from_fn(|i| (clean[b][i].abs(), i));
+            orders[b].sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+
+            let mut best_sh = 0usize;
+            let mut best_score = -1.0f64;
+            for (sh, spec) in PASCAL_SHELLS_24.iter().enumerate() {
+                let mut dot = 0.0f64;
+                for (&(abs_v, _), &mag) in orders[b].iter().zip(&spec.sorted_mags) {
+                    dot += f64::from(abs_v) * f64::from(mag);
+                }
+                dots[b][sh] = dot;
+                let score = (dot * dot) / spec.norm_sq;
+                if score > best_score {
+                    best_score = score;
+                    best_sh = sh;
+                }
+            }
+            shells[b] = best_sh;
+            init_num += dots[b][best_sh];
+            init_den += PASCAL_SHELLS_24[best_sh].norm_sq;
+        }
+
+        let mut alpha = init_num / init_den;
+        for _ in 0..3 {
+            let mut num = 0.0f64;
+            let mut den = 0.0f64;
+            for b in 0..8 {
+                let mut best_sh = 0usize;
+                let mut best_obj = f64::NEG_INFINITY;
+                for (sh, spec) in PASCAL_SHELLS_24.iter().enumerate() {
+                    let obj = 2.0 * dots[b][sh] - alpha * spec.norm_sq;
+                    if obj > best_obj {
+                        best_obj = obj;
+                        best_sh = sh;
+                    }
+                }
+                shells[b] = best_sh;
+                num += dots[b][best_sh];
+                den += PASCAL_SHELLS_24[best_sh].norm_sq;
+            }
+            alpha = num / den;
+        }
+
+        let codes: [u32; 8] =
+            std::array::from_fn(|b| encode_block16_in_shell24(&clean[b], &orders[b], shells[b]));
+        (codes, alpha as f32)
+    }
+
+    /// Dequantize a 128-weight group encoded by [`Self::quantize_group128_24bit`] back to `[f32; 128]`.
+    #[must_use]
+    pub fn dequantize_group128_24bit(codes: &[u32; 8], scale: f32) -> [f32; 128] {
+        let mut out = [0.0f32; 128];
+        for (b, &code24) in codes.iter().enumerate() {
+            let blk = Self::dequantize_block16_24bit(code24, scale);
+            out[b * 16..(b + 1) * 16].copy_from_slice(&blk);
+        }
+        out
+    }
+}
+
 const _: () = {
     const fn assert_send_sync<T: Send + Sync + 'static>() {}
     assert_send_sync::<ProofCodecError>();
     assert_send_sync::<VoronoiProgressiveBf16Matrix>();
     assert_send_sync::<DyadicSeriesBf16Matrix>();
+    assert_send_sync::<DyadicSeriesGpuTileLayout>();
     assert_send_sync::<ModularVariantDelta>();
     assert_send_sync::<PascalShell16>();
+    assert_send_sync::<PascalShell16_24Bit>();
 };
 
 #[cfg(test)]
@@ -2344,6 +3169,218 @@ mod tests {
         assert_eq!(
             blk.dequantize(),
             PascalShell16::dequantize_block16_40bit(blk.code40, blk.scale)
+        );
+    }
+
+    // ------------------------------------------------------------------------
+    // Tests for DyadicSeriesGpuTileLayout + Codec 5: PascalShell16_24Bit
+    // ------------------------------------------------------------------------
+
+    #[test]
+    fn reconstruct_exact_from_gpu_layout_all_65536_and_tail_shapes() {
+        // 1) Exhaustive all 65,536 BF16 bit patterns (256 x 256).
+        let all_bits: Vec<u16> = (0u32..=65_535).map(|v| v as u16).collect();
+        let mat = DyadicSeriesBf16Matrix::encode_bf16(&all_bits, 256, 256)
+            .expect("encode exhaustive 65536 dyadic matrix");
+        let gpu = mat
+            .to_gpu_tile_layout()
+            .expect("export 256x256 GPU tile layout");
+
+        let exact = DyadicSeriesBf16Matrix::reconstruct_exact_from_gpu_layout(&gpu)
+            .expect("reconstruct_exact from GPU tile layout");
+        assert_eq!(
+            exact, all_bits,
+            "GPU tile layout must recover all 65,536 BF16 bit patterns with 0 differing bits"
+        );
+        assert_eq!(
+            gpu.reconstruct_stage0().expect("stage0 from GPU layout"),
+            mat.reconstruct_stage0(),
+            "GPU layout Stage 0 must match DyadicSeriesBf16Matrix bit-for-bit"
+        );
+        assert_eq!(
+            gpu.reconstruct_stage1().expect("stage1 from GPU layout"),
+            mat.reconstruct_stage1(),
+            "GPU layout Stage 1 must match DyadicSeriesBf16Matrix bit-for-bit"
+        );
+
+        // 2) Exercise tail row-tile (r_len < 4), multi-K-tile (K > 2048), and tail_steps (K % 256 != 0).
+        let rows = 7;
+        let cols = 2112; // 2048 + 64 -> num_k_tiles=2, tail_steps=2, r_len=3 on final row-tile
+        let tail_bits = make_gaussian_bf16(0xD1AD_9F00_0007, rows * cols, 0.03);
+        let tail_mat = DyadicSeriesBf16Matrix::encode_bf16(&tail_bits, rows, cols)
+            .expect("encode 7x2112 dyadic matrix");
+        let tail_gpu = tail_mat
+            .to_gpu_tile_layout()
+            .expect("export 7x2112 GPU tile layout");
+        assert_eq!(
+            tail_gpu.reconstruct_exact().expect("reconstruct 7x2112"),
+            tail_bits
+        );
+        assert!((tail_gpu.stage1_cum_bpw() - tail_gpu.stage0_bpw() - 2.0).abs() < 1e-3);
+        assert!((tail_gpu.total_bpw() - tail_gpu.stage1_cum_bpw() - 3.0).abs() < 1e-3);
+
+        // 2b) Realistic 256x2048 Gaussian matrix (full K=2048 warp tiles) verifies Stage-0 < 6.0 bpw.
+        let g_bits = make_gaussian_bf16(0xD1AD_9F00_2048, 256 * 2048, 0.02);
+        let g_mat = DyadicSeriesBf16Matrix::encode_bf16(&g_bits, 256, 2048)
+            .expect("encode 256x2048 Gaussian dyadic matrix");
+        let g_gpu = g_mat
+            .to_gpu_tile_layout()
+            .expect("export 256x2048 GPU tile layout");
+        assert_eq!(
+            g_gpu.reconstruct_exact().expect("reconstruct 256x2048"),
+            g_bits
+        );
+        assert!(
+            g_gpu.stage0_bpw() < 6.0,
+            "expected 256x2048 GPU Stage-0 < 6.0 bpw, got {:.4}",
+            g_gpu.stage0_bpw()
+        );
+
+        // 3) Fail-closed on cols % 32 != 0 and corrupted buffers.
+        let bad_cols_mat = DyadicSeriesBf16Matrix::encode_bf16(&[0u16; 16], 1, 16)
+            .expect("encode 1x16 host dyadic matrix");
+        assert!(matches!(
+            bad_cols_mat.to_gpu_tile_layout(),
+            Err(ProofCodecError::InvalidDimensions { .. })
+        ));
+        let mut bad_gpu = gpu.clone();
+        bad_gpu.sm0_packed.pop();
+        assert!(matches!(
+            bad_gpu.reconstruct_exact(),
+            Err(ProofCodecError::LengthMismatch {
+                field: "sm0_packed",
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn pascal_shell16_24bit_exact_rank_unrank_all_5_shells_and_e2m1_levels() {
+        let mut rng = SplitMix64::new(0xFA5C_2416_0001);
+        for (sh, spec) in PASCAL_SHELLS_24.iter().enumerate() {
+            let off = PascalShell16_24Bit::SHELL_OFFSETS[sh];
+            let n = PascalShell16_24Bit::SHELL_STATES[sh];
+            let mut probe_codes = vec![off, off + 1, off + n / 2, off + n - 1];
+            for _ in 0..256 {
+                probe_codes.push(off + ((rng.next_u64() as u32) % n));
+            }
+            for &code in &probe_codes {
+                assert!(code < (1u32 << 24), "code {code} must fit in 24 bits");
+                let nibs = PascalShell16_24Bit::unpack_block16_e2m1_24bit(code);
+                let mut counts = [0usize; 3];
+                for &nib in &nibs {
+                    assert_ne!(nib, 0x08, "canonical E2M1 excludes -0.0 (0x8)");
+                    assert!(nib < 16, "nibble out of 4-bit range");
+                    let mag = nib & 0x07;
+                    let cls = (0..3)
+                        .find(|&c| spec.counts[c] > 0 && spec.e2m1_mags[c] == mag)
+                        .expect("unpacked nibble must belong to shell's E2M1 levels");
+                    counts[cls] += 1;
+                }
+                assert_eq!(counts, spec.counts, "shell {sh} count histogram mismatch");
+
+                let deq = PascalShell16_24Bit::dequantize_block16_24bit(code, 1.0);
+                let (re_code, re_scale) = PascalShell16_24Bit::quantize_block16_24bit(&deq);
+                assert_eq!(
+                    re_code, code,
+                    "rank/unrank roundtrip failed for 24-bit shell {sh} code {code}"
+                );
+                assert!(
+                    (re_scale - 1.0).abs() < 1e-6,
+                    "expected unit scale on exact 24-bit codeword, got {re_scale}"
+                );
+            }
+        }
+
+        // Edge cases: all-zero, non-finite, 3-byte packing, OOB safety.
+        assert_eq!(PascalShell16_24Bit::encode(&[0.0f32; 16]).scale, 0.0);
+        assert_eq!(
+            PascalShell16_24Bit::encode(&[f32::NAN; 16]).dequantize(),
+            [0.0f32; 16]
+        );
+        assert_eq!(
+            PascalShell16_24Bit::unpack_block16_e2m1_24bit(PascalShell16_24Bit::TOTAL_STATES),
+            [0u8; 16]
+        );
+        let sample: [f32; 16] = std::array::from_fn(|i| (i as f32 - 7.5) * 0.25);
+        let blk = PascalShell16_24Bit::encode(&sample);
+        let bytes3 = blk.to_code_bytes();
+        let rebuilt = u32::from_le_bytes([bytes3[0], bytes3[1], bytes3[2], 0]);
+        assert_eq!(rebuilt, blk.code24);
+        assert_eq!(
+            blk.unpack_e2m1(),
+            PascalShell16_24Bit::unpack_block16_e2m1_24bit(blk.code24)
+        );
+        assert_eq!(
+            blk.dequantize(),
+            PascalShell16_24Bit::dequantize_block16_24bit(blk.code24, blk.scale)
+        );
+    }
+
+    #[test]
+    fn pascal_shell16_24bit_gaussian_group128_sqnr_exceeds_7p45_db() {
+        let mut rng = SplitMix64::new(0xFA5C_2416_5002);
+        let num_groups = 2_048;
+        let mut signal_energy = 0.0_f64;
+        let mut noise_energy = 0.0_f64;
+        let mut shell_hits = [0usize; 5];
+
+        for _ in 0..num_groups {
+            let group: [f32; 128] = std::array::from_fn(|_| rng.next_normal_f64() as f32);
+            let (codes, scale) = PascalShell16_24Bit::quantize_group128_24bit(&group);
+            for &code24 in &codes {
+                assert!(code24 < PascalShell16_24Bit::TOTAL_STATES);
+                let sh = if code24 < SHELL24_OFFSETS[1] {
+                    0
+                } else if code24 < SHELL24_OFFSETS[2] {
+                    1
+                } else if code24 < SHELL24_OFFSETS[3] {
+                    2
+                } else if code24 < SHELL24_OFFSETS[4] {
+                    3
+                } else {
+                    4
+                };
+                shell_hits[sh] += 1;
+            }
+            let recon = PascalShell16_24Bit::dequantize_group128_24bit(&codes, scale);
+            for i in 0..128 {
+                let x = f64::from(group[i]);
+                let e = x - f64::from(recon[i]);
+                signal_energy += x * x;
+                noise_energy += e * e;
+            }
+        }
+
+        let sqnr_db = 10.0 * (signal_energy / noise_energy).log10();
+        assert!(
+            sqnr_db >= 7.45,
+            "expected PascalShell16_24Bit Gaussian group-128 SQNR >= 7.45 dB, got {sqnr_db:.3} dB (shell_hits={shell_hits:?})"
+        );
+        // Verify all 5 shells actively contribute on Gaussian group-128 weights.
+        for (sh, &hits) in shell_hits.iter().enumerate() {
+            assert!(
+                hits > 0,
+                "expected shell {sh} to contribute on Gaussian group-128 blocks (hits={shell_hits:?})"
+            );
+        }
+
+        // Verify all-zero and single-block-nonzero group-128 edge cases.
+        let (z_codes, z_scale) = PascalShell16_24Bit::quantize_group128_24bit(&[0.0f32; 128]);
+        assert_eq!(z_scale, 0.0);
+        assert_eq!(
+            PascalShell16_24Bit::dequantize_group128_24bit(&z_codes, z_scale),
+            [0.0f32; 128]
+        );
+        let mut sparse = [0.0f32; 128];
+        sparse[0] = 1.0;
+        sparse[1] = -2.0;
+        let (s_codes, s_scale) = PascalShell16_24Bit::quantize_group128_24bit(&sparse);
+        assert!(s_scale.is_finite() && s_scale > 0.0);
+        assert!(
+            s_codes
+                .iter()
+                .all(|&c| c < PascalShell16_24Bit::TOTAL_STATES)
         );
     }
 }

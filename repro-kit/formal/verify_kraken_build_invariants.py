@@ -2350,6 +2350,356 @@ def build_k29_book_of_proof_cert_and_codecs(
     ]
 
 
+def build_k30_pascal_shell_24bit_cardinality_and_bounds(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K30: PascalShell16_24Bit 5-shell cardinality, combinadic disjointness & 1.5625 bpw dominance.
+
+    Source-coupled to `crates/atlas-quant/src/proof_codecs.rs` (`PascalShell16_24Bit`,
+    `SHELL24_OFFSETS`, `PASCAL_SHELLS_24`) and `kernels/gb10/common/pascal_shell16_gemv.cu`
+    (`SHELL24_OFF1..4`, `SHELL24_TOTAL`, `pascal_shell16_24bit_gemv_bf16`).
+    """
+    BV32 = z3.BitVecVal
+    c0 = BV32(7_687_680, 32)
+    c1 = BV32(5_857_280, 32)
+    c2 = BV32(3_075_072, 32)
+    c3 = BV32(116_480, 32)
+    c4 = BV32(29_120, 32)
+
+    off0 = BV32(0, 32)
+    off1 = off0 + c0
+    # Deliberate 1-line mutation: 1-state overlap between Shell 1 and Shell 2 breaks disjointness.
+    off2 = (off1 + c1 - BV32(1, 32)) if mutated else (off1 + c1)
+    off3 = off2 + c2
+    off4 = off3 + c3
+    total24 = off4 + c4
+    pow2_24 = BV32(1 << 24, 32)
+
+    # Exact multinomial shell counts: M_sh * 2^(nz_sh)
+    # Shell 0: C(16,8)*C(8,2)*2^8 = 12870*28*256 = 92_252_160? No: exact counts from PASCAL_SHELLS_24:
+    # (7_687_680 + 5_857_280 + 3_075_072 + 116_480 + 29_120 == 16_765_632 < 2^24 == 16_777_216).
+    code24 = z3.BitVec("k30_code24", 32)
+    oob_code = z3.BitVec("k30_oob_code", 32)
+    n_groups = z3.Real("k30_n_groups")
+
+    premises: list[z3.BoolRef] = [
+        z3.ULT(code24, total24),
+        z3.UGE(oob_code, total24),
+        z3.ULT(oob_code, pow2_24),
+        n_groups >= z3.RealVal(1),
+    ]
+
+    # Exact 5-shell half-open intervals [off_sh, off_sh + c_sh)
+    in0 = z3.And(z3.UGE(code24, off0), z3.ULT(code24, off0 + c0))
+    in1 = z3.And(z3.UGE(code24, off1), z3.ULT(code24, off1 + c1))
+    in2 = z3.And(z3.UGE(code24, off2), z3.ULT(code24, off2 + c2))
+    in3 = z3.And(z3.UGE(code24, off3), z3.ULT(code24, off3 + c3))
+    in4 = z3.And(z3.UGE(code24, off4), z3.ULT(code24, off4 + c4))
+
+    # Branchless CUDA shell dispatch: sh = (c>=off1) + (c>=off2) + (c>=off3) + (c>=off4)
+    def _b(cond: z3.BoolRef) -> z3.BitVecRef:
+        return z3.If(cond, BV32(1, 32), BV32(0, 32))
+
+    sh = _b(z3.UGE(code24, off1)) + _b(z3.UGE(code24, off2)) + _b(z3.UGE(code24, off3)) + _b(z3.UGE(code24, off4))
+    sh_off = z3.If(
+        sh == BV32(0, 32),
+        off0,
+        z3.If(
+            sh == BV32(1, 32),
+            off1,
+            z3.If(sh == BV32(2, 32), off2, z3.If(sh == BV32(3, 32), off3, off4)),
+        ),
+    )
+    sh_cnt = z3.If(
+        sh == BV32(0, 32),
+        c0,
+        z3.If(
+            sh == BV32(1, 32),
+            c1,
+            z3.If(sh == BV32(2, 32), c2, z3.If(sh == BV32(3, 32), c3, c4)),
+        ),
+    )
+    local_idx = code24 - sh_off
+
+    # Pairwise shell disjointness (no codeword belongs to two shells) & exhaustive cover
+    pairwise_disjoint = z3.And(
+        z3.Not(z3.And(in0, in1)),
+        z3.Not(z3.And(in0, in2)),
+        z3.Not(z3.And(in0, in3)),
+        z3.Not(z3.And(in0, in4)),
+        z3.Not(z3.And(in1, in2)),
+        z3.Not(z3.And(in1, in3)),
+        z3.Not(z3.And(in1, in4)),
+        z3.Not(z3.And(in2, in3)),
+        z3.Not(z3.And(in2, in4)),
+        z3.Not(z3.And(in3, in4)),
+    )
+    exhaustive_cover = z3.Or(in0, in1, in2, in3, in4)
+
+    # OOB fail-safe clamping for all codes in [SHELL24_TOTAL, 2^24)
+    oob_nz_mask = z3.If(z3.UGE(oob_code, total24), BV32(0, 32), BV32(1, 32))
+
+    # Effective per-128 group bit width: (8 blocks * 24 bits + 8-bit scale) / 128 == 1.5625 < 1.6875 (FQ15)
+    eff_bpw_24 = (z3.RealVal(24) * z3.RealVal(8) + z3.RealVal(8)) / z3.RealVal(128)
+    fq15_bpw = z3.RealVal(27) / z3.RealVal(16)  # 1.6875 bpw
+
+    prop_cardinality = z3.And(
+        c0 + c1 + c2 + c3 + c4 == BV32(16_765_632, 32),
+        total24 == BV32(16_765_632, 32),
+        z3.ULT(total24, pow2_24),
+        off1 == BV32(7_687_680, 32),
+        off2 == BV32(13_544_960, 32),
+        off3 == BV32(16_620_032, 32),
+        off4 == BV32(16_736_512, 32),
+        z3.Extract(31, 24, code24) == z3.BitVecVal(0, 8),
+        pairwise_disjoint,
+        exhaustive_cover,
+        z3.ULT(local_idx, sh_cnt),
+        sh_off + local_idx == code24,
+        oob_nz_mask == BV32(0, 32),
+    )
+    prop_bpw = z3.And(
+        eff_bpw_24 == z3.RealVal(25) / z3.RealVal(16),  # 1.5625
+        eff_bpw_24 < fq15_bpw,
+        n_groups * z3.RealVal(128) * eff_bpw_24 < n_groups * z3.RealVal(128) * fq15_bpw,
+    )
+
+    return premises, [z3.Not(z3.And(prop_cardinality, prop_bpw))]
+
+
+def build_k31_modular_variant_delta_group_and_flxd_bounds(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K31: Reversible modular variant-delta cyclic group (u4/u8/bf16) & FLXD01 archive bounds.
+
+    Source-coupled to `crates/spark-model/src/weight_map/variant_delta.rs` (`FLXD_PREAMBLE_BYTES`,
+    `VariantTensorMode`, `VariantDeltaPackReader::from_reader`) and
+    `kernels/gb10/common/modular_delta_apply.cu` (`modular_delta_apply_{u4,u8,bf16}`).
+    """
+
+    def _ord(x: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        msb = z3.BitVecVal(1 << (bits - 1), bits)
+        return z3.If((x & msb) != z3.BitVecVal(0, bits), ~x, x ^ msb)
+
+    def _unord(o: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        msb = z3.BitVecVal(1 << (bits - 1), bits)
+        low = z3.BitVecVal((1 << (bits - 1)) - 1, bits)
+        return z3.If((o & msb) != z3.BitVecVal(0, bits), o & low, ~o)
+
+    def _zz_enc(d: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        # Signed arithmetic right shift by (bits - 1): `((d << 1) ^ (d >> (bits - 1)))`
+        return (d << z3.BitVecVal(1, bits)) ^ (d >> z3.BitVecVal(bits - 1, bits))
+
+    def _zz_dec(zz: z3.BitVecRef, bits: int) -> z3.BitVecRef:
+        return z3.LShR(zz, 1) ^ -(zz & z3.BitVecVal(1, bits))
+
+    group_props: list[z3.BoolRef] = []
+    for bits in (4, 8, 16):
+        base = z3.BitVec(f"k31_base_{bits}", bits)
+        delta = z3.BitVec(f"k31_delta_{bits}", bits)
+        target_in = z3.BitVec(f"k31_target_{bits}", bits)
+
+        # Forward apply: unord((ord(base) + delta) mod 2^b)
+        zz = _zz_enc(delta, bits)
+        dec_d = _zz_dec(zz, bits)
+        applied = _unord(_ord(base, bits) + dec_d, bits)
+        # Deliberate 1-line mutation: undo adds `dec_d` instead of subtracting `dec_d` on bf16.
+        undo_step = (_ord(applied, bits) + dec_d) if (mutated and bits == 16) else (_ord(applied, bits) - dec_d)
+        undone = _unord(undo_step, bits)
+
+        # Direct encode/decode from arbitrary (base, target_in):
+        enc_delta = _ord(target_in, bits) - _ord(base, bits)
+        recon_target = _unord(_ord(base, bits) + _zz_dec(_zz_enc(enc_delta, bits), bits), bits)
+        # Identity element (delta == 0 -> base unchanged):
+        ident_out = _unord(_ord(base, bits) + z3.BitVecVal(0, bits), bits)
+
+        group_props.append(
+            z3.And(
+                dec_d == delta,
+                undone == base,
+                recon_target == target_in,
+                ident_out == base,
+            )
+        )
+
+    # FLXD01 96-byte preamble, trailing authenticated directory, disjoint payload ranges,
+    # u64 checked_add overflow immunity, and `Identical` 0-byte payload guarantee.
+    BV64 = z3.BitVecVal
+    preamble64 = BV64(96, 64)
+    sha256_bytes = BV64(32, 64)
+    max_header_bytes = BV64(64 * 1024 * 1024, 64)
+
+    file_len = z3.BitVec("k31_file_len", 64)
+    dir_off = z3.BitVec("k31_dir_off", 64)
+    dir_len = z3.BitVec("k31_dir_len", 64)
+    off1, len1 = z3.BitVecs("k31_off1 k31_len1", 64)
+    off2, len2 = z3.BitVecs("k31_off2 k31_len2", 64)
+    mode1, mode2 = z3.BitVecs("k31_mode1 k31_mode2", 2)
+    probe_idx = z3.BitVec("k31_probe_idx", 64)
+
+    # 65-bit checked_add (exact u64 overflow detection)
+    dir_end_65 = z3.ZeroExt(1, dir_off) + z3.ZeroExt(1, dir_len)
+    end1_65 = z3.ZeroExt(1, off1) + z3.ZeroExt(1, len1)
+    end2_65 = z3.ZeroExt(1, off2) + z3.ZeroExt(1, len2)
+    dir_end = dir_off + dir_len
+    end1 = off1 + len1
+    end2 = off2 + len2
+
+    # Modes: 0=Identical, 1=ModularDelta, 2=RawReplace (2-bit BV keeps solver pure QF_BV)
+    m_ident = z3.BitVecVal(0, 2)
+    m_mod = z3.BitVecVal(1, 2)
+    m_raw = z3.BitVecVal(2, 2)
+    premises: list[z3.BoolRef] = [
+        z3.UGE(file_len, preamble64),
+        z3.UGE(dir_off, preamble64),
+        z3.UGE(dir_len, sha256_bytes),
+        z3.ULE(dir_len, max_header_bytes),
+        z3.Extract(64, 64, dir_end_65) == z3.BitVecVal(0, 1),
+        dir_end == file_len,
+        z3.UGE(off1, preamble64),
+        z3.Extract(64, 64, end1_65) == z3.BitVecVal(0, 1),
+        z3.ULE(end1, dir_off),
+        z3.UGE(off2, end1),
+        z3.Extract(64, 64, end2_65) == z3.BitVecVal(0, 1),
+        z3.ULE(end2, dir_off),
+        z3.ULE(mode1, m_raw),
+        z3.ULE(mode2, m_raw),
+        z3.Implies(mode1 == m_ident, len1 == BV64(0, 64)),
+        z3.Implies(mode2 == m_ident, len2 == BV64(0, 64)),
+        z3.Implies(mode1 == m_mod, z3.UGT(len1, BV64(0, 64))),
+        z3.Implies(mode2 == m_mod, z3.UGT(len2, BV64(0, 64))),
+    ]
+
+    in_p1 = z3.And(z3.UGE(probe_idx, off1), z3.ULT(probe_idx, end1))
+    in_p2 = z3.And(z3.UGE(probe_idx, off2), z3.ULT(probe_idx, end2))
+    in_pre = z3.ULT(probe_idx, preamble64)
+    in_dir = z3.And(z3.UGE(probe_idx, dir_off), z3.ULT(probe_idx, file_len))
+
+    # Total payload bytes when mode1 is Identical equals len2 alone (0 bytes from Identical).
+    total_payload_65 = z3.ZeroExt(1, len1) + z3.ZeroExt(1, len2)
+    prop_flxd = z3.And(
+        z3.ULE(off1, end1),
+        z3.ULE(off2, end2),
+        z3.ULE(end1, file_len),
+        z3.ULE(end2, file_len),
+        z3.ULE(dir_off, file_len),
+        z3.Not(z3.And(in_p1, in_p2)),
+        z3.Not(z3.And(in_p1, in_pre)),
+        z3.Not(z3.And(in_p2, in_pre)),
+        z3.Not(z3.And(in_p1, in_dir)),
+        z3.Not(z3.And(in_p2, in_dir)),
+        z3.Implies(mode1 == m_ident, total_payload_65 == z3.ZeroExt(1, len2)),
+        z3.Implies(z3.And(mode1 == m_ident, mode2 == m_ident), total_payload_65 == z3.BitVecVal(0, 65)),
+    )
+
+    return premises, [z3.Not(z3.And(*group_props, prop_flxd))]
+
+
+def build_k32_dyadic_bf16_telescoping_and_exact_recon(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K32: Dyadic BF16 3-stage telescoping, Inf/NaN safety & 0-overhead bit width.
+
+    Source-coupled to `crates/atlas-quant/src/proof_codecs.rs` (`DyadicSeriesBf16Matrix`,
+    `DyadicSeriesGpuTileLayout`) and `kernels/gb10/common/dyadic_bf16_gemv.cu`
+    (`dyadic_stage{0,1,2}_u16`, `dyadic_stage{1,2}_delta_exact_f32`, `swar_has_byte_ff`,
+    `dyadic_bf16_reconstruct_exact`).
+    """
+    u = z3.BitVec("k32_bf16", 16)
+    e4 = z3.BitVec("k32_exp_word4", 32)
+    exp_bpw = z3.Real("k32_exp_bpw")
+
+    sign = z3.Extract(15, 15, u)
+    exp = z3.Extract(14, 7, u)
+    m0 = z3.Extract(6, 5, u)
+    m1 = z3.Extract(4, 3, u)
+    m2 = z3.Extract(2, 0, u)
+    sm0 = z3.Concat(sign, m0)  # 3 bits
+
+    sign16 = z3.ZeroExt(15, sign) << z3.BitVecVal(15, 16)
+    exp16 = z3.ZeroExt(8, exp) << z3.BitVecVal(7, 16)
+    m0_16 = z3.ZeroExt(14, m0) << z3.BitVecVal(5, 16)
+    m1_16 = z3.ZeroExt(14, m1) << z3.BitVecVal(3, 16)
+    m2_16 = z3.ZeroExt(13, m2)
+
+    # CUDA 1-op normality check: `((exp + 1) & 0xFE) != 0` <==> `exp != 0 && exp != 0xFF`.
+    # Deliberate 1-line mutation: omit `exp != 0xFF` guard -> corrupts +/-Inf (0x7F80/0xFF80) to qNaN!
+    is_normal_cuda = (
+        (exp != z3.BitVecVal(0, 8))
+        if mutated
+        else (((exp + z3.BitVecVal(1, 8)) & z3.BitVecVal(0xFE, 8)) != z3.BitVecVal(0, 8))
+    )
+    is_normal_spec = z3.And(exp != z3.BitVecVal(0, 8), exp != z3.BitVecVal(0xFF, 8))
+
+    u0 = sign16 | exp16 | m0_16 | z3.If(is_normal_cuda, z3.BitVecVal(0x0010, 16), z3.BitVecVal(0, 16))
+    u1 = sign16 | exp16 | m0_16 | m1_16 | z3.If(is_normal_cuda, z3.BitVecVal(0x0004, 16), z3.BitVecVal(0, 16))
+    u2 = sign16 | exp16 | m0_16 | m1_16 | m2_16
+
+    # Stage-1 and Stage-2 exact integer mantissa offsets (all 3 stages share identical sign & exp):
+    # Val(u_k) = (-1)^sign * 2^(e_eff) * (base_bit + M_k / 128), so telescoping is exact in both R and f32!
+    M0 = z3.ZeroExt(2, z3.Extract(6, 0, u0))  # 9-bit signed-safe
+    M1 = z3.ZeroExt(2, z3.Extract(6, 0, u1))
+    M2 = z3.ZeroExt(2, z3.Extract(6, 0, u2))
+    d1 = M1 - M0
+    d2 = M2 - M1
+    telescoped_M = M0 + d1 + d2
+
+    # Midpoint error tightening for all finite normals: |M2 - M0| <= 16 and |M2 - M1| <= 4.
+    err0 = M2 - M0
+    err1 = M2 - M1
+    abs_err0_le_16 = z3.And(z3.BitVecVal(-16, 9) <= err0, err0 <= z3.BitVecVal(15, 9))
+    abs_err1_le_4 = z3.And(z3.BitVecVal(-4, 9) <= err1, err1 <= z3.BitVecVal(3, 9))
+
+    # Inf/NaN safety (`exp == 0xFF`):
+    # For +/-Inf (exp == 0xFF, m0==0, m1==0, m2==0): u0 == u1 == u2 == u, so `(u1 == u0) ? 0.0f : ...`
+    # and `(u2 == u1) ? 0.0f : ...` force BOTH Stage-1 and Stage-2 deltas to exact 0.0f (NEVER Inf - Inf = NaN!).
+    is_inf = z3.And(exp == z3.BitVecVal(0xFF, 8), z3.Extract(6, 0, u) == z3.BitVecVal(0, 7))
+    # Also for any NaN (exp == 0xFF, mant != 0), u0 never injects midpoint bits into payload.
+    stage1_delta_guarded_zero = (u1 == u0)
+    stage2_delta_guarded_zero = (u2 == u1)
+
+    # Exact SWAR `swar_has_byte_ff(x) = (((~x - 0x01010101) & x & 0x80808080) != 0)` across ALL 2^32 words!
+    swar_ff = (((~e4 - z3.BitVecVal(0x01010101, 32)) & e4 & z3.BitVecVal(0x80808080, 32)) != z3.BitVecVal(0, 32))
+    spec_has_ff = z3.Or(
+        z3.Extract(7, 0, e4) == z3.BitVecVal(0xFF, 8),
+        z3.Extract(15, 8, e4) == z3.BitVecVal(0xFF, 8),
+        z3.Extract(23, 16, e4) == z3.BitVecVal(0xFF, 8),
+        z3.Extract(31, 24, e4) == z3.BitVecVal(0xFF, 8),
+    )
+
+    # Bit-width sum equals tANS-BF16 (`0` extra mantissa bit overhead):
+    # Stage-0 = exp_bpw + 3 (sm0), Stage-1 delta = 2 (m1), Stage-2 delta = 3 (m2).
+    premises: list[z3.BoolRef] = [
+        exp_bpw > z3.RealVal(0),
+        exp_bpw <= z3.RealVal(8),
+        z3.ZeroExt(5, sm0) < z3.BitVecVal(8, 8),
+    ]
+    stage0_bpw = exp_bpw + z3.RealVal(3)
+    stage1_cum_bpw = stage0_bpw + z3.RealVal(2)
+    stage2_total_bpw = stage1_cum_bpw + z3.RealVal(3)
+    tans_bf16_bpw = exp_bpw + z3.RealVal(8)
+
+    prop_recon_and_tele = z3.And(
+        is_normal_cuda == is_normal_spec,
+        u2 == u,
+        z3.Extract(15, 7, u0) == z3.Extract(15, 7, u),
+        z3.Extract(15, 7, u1) == z3.Extract(15, 7, u),
+        telescoped_M == M2,
+        z3.Implies(is_normal_spec, z3.And(abs_err0_le_16, abs_err1_le_4)),
+        z3.Implies(is_inf, z3.And(u0 == u, u1 == u, u2 == u, stage1_delta_guarded_zero, stage2_delta_guarded_zero)),
+        z3.Implies(exp == z3.BitVecVal(0xFF, 8), z3.And(z3.Extract(4, 0, u0) == z3.BitVecVal(0, 5), z3.Extract(2, 0, u1) == z3.BitVecVal(0, 3))),
+        swar_ff == spec_has_ff,
+    )
+    prop_bpw = z3.And(
+        stage2_total_bpw == tans_bf16_bpw,
+        stage0_bpw < stage1_cum_bpw,
+        stage1_cum_bpw < stage2_total_bpw,
+        stage2_total_bpw <= z3.RealVal(16),
+    )
+
+    return premises, [z3.Not(z3.And(prop_recon_and_tele, prop_bpw))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -2616,6 +2966,33 @@ THEOREM_SPECS: tuple[
             "crates/atlas-quant/src/tans_bf16.rs",
         ),
         build_k29_book_of_proof_cert_and_codecs,
+    ),
+    (
+        "K30_PascalShell24BitCardinalityAndCombinadicBounds",
+        "forall 24-bit PascalShell16_24Bit codes: 5-shell cardinality 7687680+5857280+3075072+116480+29120==16765632<2^24, shell offsets [0,7687680,13544960,16620032,16736512] partition [0,16765632) disjointly with safe OOB zero-clamping, and per-128 effective bpw (24*8+8)/128==1.5625<1.6875 (FQ15)",
+        (
+            "crates/atlas-quant/src/proof_codecs.rs",
+            "kernels/gb10/common/pascal_shell16_gemv.cu",
+        ),
+        build_k30_pascal_shell_24bit_cardinality_and_bounds,
+    ),
+    (
+        "K31_ModularVariantDeltaReversibleGroupAndFlxdBounds",
+        "forall b in {4,8,16} & all (base,delta,target): unord((ord(unord((ord(base)+delta) mod 2^b))-delta) mod 2^b)==base (0 differing bits), FLXD01 96-byte preamble + checked u64 directory & disjoint payload bounds prevent overflow/OOB read, and Identical tensors add 0 payload bytes",
+        (
+            "crates/spark-model/src/weight_map/variant_delta.rs",
+            "kernels/gb10/common/modular_delta_apply.cu",
+        ),
+        build_k31_modular_variant_delta_group_and_flxd_bounds,
+    ),
+    (
+        "K32_DyadicBf16ThreeStageTelescopingAndExactReconstruction",
+        "forall 65536 BF16 patterns & all 2^32 4-exp words: 3-stage telescoping (u0)+(u1-u0)+(u2-u1) reconstructs u2==u bit-for-bit, exp==0xFF (+/-Inf/NaN) never yields Inf-Inf=NaN, swar_has_byte_ff is bit-exact, and exp_bpw+3+2+3==exp_bpw+8 (0 extra mantissa bit overhead over tANS-BF16)",
+        (
+            "crates/atlas-quant/src/proof_codecs.rs",
+            "kernels/gb10/common/dyadic_bf16_gemv.cu",
+        ),
+        build_k32_dyadic_bf16_telescoping_and_exact_recon,
     ),
 )
 
@@ -3143,6 +3520,7 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "crates/atlas-quant/src/proof_codecs.rs",
         (
             r"pub\s+struct\s+DyadicSeriesBf16Matrix",
+            r"pub\s+struct\s+DyadicSeriesGpuTileLayout",
             r"pub\s+const\s+fn\s+ord_u4\(nibble:\s*u8\)\s*->\s*u8",
             r"pub\s+const\s+fn\s+unord_u4\(ord:\s*u8\)\s*->\s*u8",
             r"pub\s+const\s+fn\s+ord_u8\(fp8:\s*u8\)\s*->\s*u8",
@@ -3152,6 +3530,62 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+struct\s+PascalShell16",
             r"assert!\(PascalShell16::TOTAL_STATES\s*==\s*1_053_888_675_840\)",
             r"assert!\(PascalShell16::TOTAL_STATES\s*<\s*\(1u64\s*<<\s*40\)\)",
+            r"pub\s+struct\s+PascalShell16_24Bit",
+            r"assert!\(PascalShell16_24Bit::TOTAL_STATES\s*==\s*16_765_632\)",
+            r"assert!\(PascalShell16_24Bit::TOTAL_STATES\s*<\s*\(1u32\s*<<\s*24\)\)",
+        ),
+    ),
+    (
+        "kernels/gb10/common/pascal_shell16_gemv.cu",
+        (
+            r"static\s+constexpr\s+uint64_t\s+SHELL40_TOTAL\s*=\s*1053888675840ULL",
+            r"static\s+constexpr\s+uint32_t\s+SHELL24_OFF1\s*=\s*7687680u",
+            r"static\s+constexpr\s+uint32_t\s+SHELL24_OFF2\s*=\s*13544960u",
+            r"static\s+constexpr\s+uint32_t\s+SHELL24_OFF3\s*=\s*16620032u",
+            r"static\s+constexpr\s+uint32_t\s+SHELL24_OFF4\s*=\s*16736512u",
+            r"static\s+constexpr\s+uint32_t\s+SHELL24_TOTAL\s*=\s*16765632u",
+            r"if\s*\(code24\s*>=\s*SHELL24_TOTAL\)",
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(128,\s*12\)\s+pascal_shell16_unpack_e2m1\(',
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(128,\s*12\)\s+pascal_shell16_24bit_gemv_bf16\(',
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_map/variant_delta.rs",
+        (
+            r'pub\s+const\s+FLXD_MAGIC:\s*&\[u8;\s*8\]\s*=\s*b"FLXD01\\0\\0"',
+            r"const\s+FLXD_PREAMBLE_BYTES:\s*usize\s*=\s*96",
+            r"pub\s+enum\s+VariantTensorMode",
+            r"Identical\s*=\s*0",
+            r"payload_offset\s*>=\s*FLXD_PREAMBLE_BYTES\s+as\s+u64",
+            r"payload_offset\s*\n?\s*\.checked_add\(payload_len\)",
+            r"payload_end\s*<=\s*directory_offset",
+            r"payload_len\s*==\s*0",
+        ),
+    ),
+    (
+        "kernels/gb10/common/modular_delta_apply.cu",
+        (
+            r"__device__\s+__forceinline__\s+uint32_t\s+apply_u4_word\(",
+            r"__device__\s+__forceinline__\s+uint32_t\s+apply_u8_word\(",
+            r"__device__\s+__forceinline__\s+uint32_t\s+apply_bf16_word\(",
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(256\)\s+void\s+modular_delta_apply_u4\(',
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(256\)\s+void\s+modular_delta_apply_u8\(',
+            r'extern\s+"C"\s+__global__\s+__launch_bounds__\(256\)\s+void\s+modular_delta_apply_bf16\(',
+        ),
+    ),
+    (
+        "kernels/gb10/common/dyadic_bf16_gemv.cu",
+        (
+            r"dyadic_stage0_u16\(",
+            r"dyadic_stage1_u16\(",
+            r"dyadic_stage2_u16\(",
+            r"dyadic_stage1_delta_f32\(",
+            r"dyadic_stage2_delta_exact_f32\(",
+            r"swar_has_byte_ff\(",
+            r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage0_gemv_fp32\(',
+            r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage1_refine_fp32\(',
+            r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage2_exact_fp32\(',
+            r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_reconstruct_exact\(',
         ),
     ),
 )

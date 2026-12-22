@@ -656,6 +656,39 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "tans_fp8_gemv_fp32out",
         ),
     ),
+    # Wave 3A Book-of-Proof zero-spill kernels:
+    # - 40-bit (2.50 bpw) & 24-bit (1.5625 bpw) E2M1-exact PascalShell16 unpack + fused GEMV
+    KernelContract(
+        rel_path="kernels/gb10/common/pascal_shell16_gemv.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "pascal_shell16_unpack_e2m1",
+            "pascal_shell16_gemv_bf16",
+            "pascal_shell16_gemv_fp32out",
+            "pascal_shell16_24bit_gemv_bf16",
+        ),
+    ),
+    # - Reversible SWAR modular variant-delta hot-swap kernels (`u4`/`u8`/`bf16`)
+    KernelContract(
+        rel_path="kernels/gb10/common/modular_delta_apply.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "modular_delta_apply_u4",
+            "modular_delta_apply_u8",
+            "modular_delta_apply_bf16",
+        ),
+    ),
+    # - 3-stage Anytime-BF16 Dyadic Series GEMV + exact bit-lossless reconstruction
+    KernelContract(
+        rel_path="kernels/gb10/common/dyadic_bf16_gemv.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "dyadic_bf16_stage0_gemv_fp32",
+            "dyadic_bf16_stage1_refine_fp32",
+            "dyadic_bf16_stage2_exact_fp32",
+            "dyadic_bf16_reconstruct_exact",
+        ),
+    ),
 )
 
 PLAIN_FP8_MMA_RE = re.compile(
