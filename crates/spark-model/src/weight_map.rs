@@ -55,6 +55,8 @@ mod ssm_qwen35;
 mod ssm_qwen35_more;
 #[path = "weight_map/tans_lossless.rs"]
 pub mod tans_lossless;
+#[path = "weight_map/tans_prefill_bridge.rs"]
+pub mod tans_prefill_bridge;
 #[path = "weight_map/variant_delta.rs"]
 pub mod variant_delta;
 #[path = "weight_map/w3_sidecar.rs"]
@@ -84,6 +86,11 @@ pub use tans_lossless::{
     TANS_FP8_KERNEL_MODULE, TANS_FP8_WEIGHTS_ENV, TansBf16GpuWeight, TansFp8GpuWeight,
     TansLosslessPackReader, TansLosslessPackWriter, TensorCodecTag, tans_bf16_dense_enabled,
     tans_bf16_pack_path, tans_fp8_weights_enabled,
+};
+pub use tans_prefill_bridge::{
+    DYADIC_BF16_KERNEL_MODULE, DYADIC_BF16_RECONSTRUCT_KERNEL, LOSSLESS_TC_PREFILL_MIN_M,
+    LosslessPrefillScratch, PASCAL_SHELL16_KERNEL_MODULE, PASCAL_SHELL16_UNPACK_E2M1_KERNEL,
+    PrefillDequantRoute, select_lossless_route,
 };
 pub use variant_delta::{
     DecodedTensorDelta, DeltaDirection, FLXD_MAGIC, FLXD_MAX_HEADER_BYTES, FLXD_MAX_NAME_BYTES,

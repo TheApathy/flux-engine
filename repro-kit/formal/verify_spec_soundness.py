@@ -10,7 +10,7 @@ Scale, and Kraken" (Dec 2026):
   2. Insensitive/rubber-stamp specifications: mutating each modeled invariant to
      reintroduce the real production bug MUST yield a concrete `SAT` counterexample.
   3. Uncoupled shadow models: 100% of `bound_sources` across ALL Kraken theorems
-     (`K1`–`K32`) plus TLA+ scheduler models MUST be coupled via live regex/AST
+     (`K1`–`K34`) plus TLA+ scheduler models MUST be coupled via live regex/AST
      guards to production Rust/CUDA/YAML files, and fixed NextGen theorems (`T2, T6,
      T8, T11, T15, T16, T18`) MUST pass Anti-Vacuity + Mutation Sensitivity.
 """
@@ -160,7 +160,7 @@ def _audit_builder(
 def verify_spec_soundness() -> dict[str, object]:
     checks: list[SoundnessCheck] = []
 
-    # 1. Audit ALL Kraken theorems (K1-K5, K7-K32 -> 31 theorems).
+    # 1. Audit ALL Kraken theorems (K1-K5, K7-K34 -> 33 theorems).
     for name, _stmt, _sources, builder in kraken.THEOREM_SPECS:
         checks.append(_audit_builder(name, "kraken", builder))
 
@@ -170,9 +170,9 @@ def verify_spec_soundness() -> dict[str, object]:
 
     kraken_audited = sum(1 for c in checks if c.suite == "kraken")
     nextgen_audited = sum(1 for c in checks if c.suite == "nextgen")
-    if kraken_audited < 31 or nextgen_audited < 7 or len(checks) < 38:
+    if kraken_audited < 33 or nextgen_audited < 7 or len(checks) < 40:
         raise AssertionError(
-            f"SPEC SOUNDNESS COVERAGE REGRESSION: expected >=38 theorems (31 Kraken + 7 NextGen), "
+            f"SPEC SOUNDNESS COVERAGE REGRESSION: expected >=40 theorems (33 Kraken + 7 NextGen), "
             f"got {len(checks)} ({kraken_audited} Kraken + {nextgen_audited} NextGen)"
         )
 

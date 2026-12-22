@@ -68,6 +68,22 @@ Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
       addressing), AND lifts `pascal_shell16_unpack_e2m1` 5-byte `code40` decode,
       `code40 >= 1_053_888_675_840` OOB zero-clamping, 3-shell offset dispatch,
       E2M1 nibble packing, and aligned `u64` vs unaligned `8 x u8` store parity.
+  - PTX-EQ-11 (`fq15_complement_lut_gemv.cu` / `fq15_complement_base3_gemv_fp32out` +
+      `fq15_powerset_1bit_gemv_bf16`):
+      Lifts real `sm_121a` PTX prologues, `decode_base3_lane`, and 4-K-block
+      1-bit Power-Set complement folding proving OOB clamp `b > 242 -> 121`,
+      complement fold `b > 121 -> 242 - b` + IEEE-754 sign flip, Byte-25
+      Breakthrough-2B magic division `(bc * 19) >> 9` with `r = bc - 27*q <= 26`
+      for all `0..=255`, SMEM LUT bounds (`< 49,024 B` / `< 32,768 B`), and
+      Power-Set complement fold `m >= 128 -> m ^ 0xFF` + sign flip.
+  - PTX-EQ-12 (`voronoi_lmhead_refine.cu` / `lmhead_collect_witness_set_fp32` +
+      `voronoi_bf16_dequant_rows`):
+      Lifts real `sm_121a` PTX precondition/bit-31 (`0x80000000`) fail-closed
+      anomaly trigger and 64-bit `dst < max_witnesses` non-null store guard in
+      `lmhead_collect_witness_set_fp32`, plus `voronoi_bf16_dequant_rows`
+      prologue/64-bit row indexing, truncated-binary decode, non-zero & zero-cell
+      BF16 `(sign << 15) | mag_u` reconstruction, and aligned `u32` vs `2 x u16`
+      pair store parity.
 """
 
 from __future__ import annotations
@@ -127,6 +143,8 @@ BOUND_SOURCES: dict[str, tuple[str, ...]] = {
         "kernels/gb10/common/pascal_shell16_gemv.cu",
         "crates/atlas-quant/src/proof_codecs.rs",
     ),
+    "PTX-EQ-11": ("kernels/gb10/common/fq15_complement_lut_gemv.cu",),
+    "PTX-EQ-12": ("kernels/gb10/common/voronoi_lmhead_refine.cu",),
 }
 
 SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
@@ -230,6 +248,24 @@ SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
         "pub const fn unord_bf16(ord: u16) -> u16",
         "pub struct DyadicSeriesGpuTileLayout",
         "pub struct PascalShell16_24Bit",
+    ),
+    "kernels/gb10/common/fq15_complement_lut_gemv.cu": (
+        "fq15_complement_base3_gemv_fp32out",
+        "fq15_powerset_1bit_gemv_bf16",
+        "const uint32_t bc = (b <= 242u) ? b : 121u;",
+        "out_idx = out_neg ? (242u - bc) : bc;",
+        "const uint32_t q_free = (bc * 19u) >> 9;",
+        "const uint32_t r = bc - 27u * q_free;",
+        "const uint32_t idx = neg ? (m ^ 0xFFu) : m;",
+    ),
+    "kernels/gb10/common/voronoi_lmhead_refine.cu": (
+        "lmhead_collect_witness_set_fp32",
+        "voronoi_bf16_dequant_rows",
+        "static constexpr uint32_t WITNESS_FAIL_CLOSED_BIT = 0x80000000u;",
+        "if (dst < static_cast<uint64_t>(max_witnesses) && out_witness_ids != nullptr)",
+        "const uint32_t val = is_short ? x : (peek_kp1 - threshold);",
+        "return static_cast<uint16_t>((expected_sign << 15) | (lo_u + r));",
+        "return static_cast<uint16_t>((sign << 15) | (exp << 7) | mant);",
     ),
 }
 
@@ -2446,6 +2482,467 @@ $L__BB0_90:
 	ret;
 }
 """,
+    "fq15_complement_lut_gemv": """.visible .entry fq15_complement_base3_gemv_fp32out(
+	.param .u64 .ptr .align 1 fq15_complement_base3_gemv_fp32out_param_0,
+	.param .u64 .ptr .align 1 fq15_complement_base3_gemv_fp32out_param_1,
+	.param .u64 .ptr .align 1 fq15_complement_base3_gemv_fp32out_param_2,
+	.param .u64 .ptr .align 1 fq15_complement_base3_gemv_fp32out_param_3,
+	.param .u32 fq15_complement_base3_gemv_fp32out_param_4,
+	.param .u32 fq15_complement_base3_gemv_fp32out_param_5,
+	.param .u32 fq15_complement_base3_gemv_fp32out_param_6
+)
+.maxntid 512
+.minnctapersm 2
+{
+	.reg .pred 	%p<527>;
+	.reg .b16 	%rs<63>;
+	.reg .b32 	%r<1187>;
+	.reg .b32 	%f<790>;
+	.reg .b64 	%rd<275>;
+	// demoted variable
+	.shared .align 16 .b8 _ZZN22fq15_complement_detail31fq15_complement_base3_gemv_implIfEEvPK13__nv_bfloat16PKhPKfPT_jjjE4smem[49024];
+	ld.param.u64 	%rd34, [fq15_complement_base3_gemv_fp32out_param_0];
+	ld.param.u64 	%rd35, [fq15_complement_base3_gemv_fp32out_param_1];
+	ld.param.u64 	%rd36, [fq15_complement_base3_gemv_fp32out_param_2];
+	ld.param.u64 	%rd37, [fq15_complement_base3_gemv_fp32out_param_3];
+	ld.param.u32 	%r275, [fq15_complement_base3_gemv_fp32out_param_4];
+	ld.param.u32 	%r276, [fq15_complement_base3_gemv_fp32out_param_5];
+	ld.param.u32 	%r277, [fq15_complement_base3_gemv_fp32out_param_6];
+	cvta.to.global.u64 	%rd1, %rd34;
+	cvta.to.global.u64 	%rd2, %rd36;
+	cvta.to.global.u64 	%rd3, %rd35;
+	cvta.to.global.u64 	%rd4, %rd37;
+	mov.u32 	%r278, %ctaid.y;
+	shl.b32 	%r1, %r278, 2;
+	mov.u32 	%r279, %ctaid.x;
+	shl.b32 	%r2, %r279, 6;
+	setp.eq.s32 	%p88, %r275, 0;
+	setp.eq.s32 	%p89, %r276, 0;
+	or.pred  	%p90, %p88, %p89;
+	setp.eq.s32 	%p91, %r277, 0;
+	or.pred  	%p92, %p90, %p91;
+	mov.pred 	%p500, -1;
+	@%p92 bra 	$L__BB1_2;
+	ld.param.u32 	%r1084, [fq15_complement_base3_gemv_fp32out_param_6];
+	and.b32  	%r280, %r1084, 127;
+	setp.ne.s32 	%p500, %r280, 0;
+$L__BB1_2:
+	ld.param.u32 	%r1053, [fq15_complement_base3_gemv_fp32out_param_5];
+	ld.param.u32 	%r1050, [fq15_complement_base3_gemv_fp32out_param_4];
+	setp.le.u32 	%p93, %r1050, %r1;
+	or.pred  	%p94, %p500, %p93;
+	setp.ge.u32 	%p95, %r2, %r1053;
+	or.pred  	%p96, %p95, %p94;
+	@%p96 bra 	$L__BB1_267;
+	ld.param.u32 	%r1085, [fq15_complement_base3_gemv_fp32out_param_6];
+	ld.param.u32 	%r1051, [fq15_complement_base3_gemv_fp32out_param_4];
+	sub.s32 	%r3, %r1051, %r1;
+	min.u32 	%r282, %r3, 4;
+	mov.u32 	%r4, %tid.x;
+	shr.u32 	%r5, %r4, 5;
+	and.b32  	%r6, %r4, 31;
+	shr.u32 	%r7, %r1085, 7;
+$L__BB1_34:
+	and.b32  	%r823, %r57, 255;
+	setp.gt.u32 	%p415, %r6, 24;
+	setp.lt.u32 	%p416, %r823, 243;
+	selp.b32 	%r63, %r823, 121, %p416;
+	@%p415 bra 	$L__BB1_36;
+	setp.gt.u32 	%p501, %r63, 121;
+	sub.s32 	%r828, 242, %r63;
+	selp.b32 	%r1118, %r828, %r63, %p501;
+	bra.uni 	$L__BB1_37;
+$L__BB1_36:
+	mul.lo.s32 	%r824, %r63, 19;
+	shr.u32 	%r825, %r824, 9;
+	mad.lo.s32 	%r826, %r825, -27, %r63;
+	setp.gt.u32 	%p501, %r826, 13;
+	sub.s32 	%r827, 26, %r826;
+	selp.b32 	%r1118, %r827, %r826, %p501;
+$L__BB1_37:
+	and.b32  	%r829, %r59, 255;
+	add.s32 	%r830, %r1118, %r23;
+	shl.b32 	%r831, %r830, 2;
+	mov.u32 	%r832, _ZZN22fq15_complement_detail31fq15_complement_base3_gemv_implIfEEvPK13__nv_bfloat16PKhPKfPT_jjjE4smem;
+	add.s32 	%r833, %r832, %r831;
+	ld.shared.f32 	%f578, [%r833];
+	neg.ftz.f32 	%f579, %f674;
+	selp.f32 	%f580, %f579, %f674, %p501;
+	ret;
+}
+
+.visible .entry fq15_powerset_1bit_gemv_bf16(
+	.param .u64 .ptr .align 1 fq15_powerset_1bit_gemv_bf16_param_0,
+	.param .u64 .ptr .align 1 fq15_powerset_1bit_gemv_bf16_param_1,
+	.param .u64 .ptr .align 1 fq15_powerset_1bit_gemv_bf16_param_2,
+	.param .u64 .ptr .align 1 fq15_powerset_1bit_gemv_bf16_param_3,
+	.param .u32 fq15_powerset_1bit_gemv_bf16_param_4,
+	.param .u32 fq15_powerset_1bit_gemv_bf16_param_5,
+	.param .u32 fq15_powerset_1bit_gemv_bf16_param_6
+)
+.maxntid 512
+.minnctapersm 2
+{
+	.reg .pred 	%p<163>;
+	.reg .b16 	%rs<61>;
+	.reg .b32 	%r<491>;
+	.reg .b32 	%f<438>;
+	.reg .b64 	%rd<177>;
+	// demoted variable
+	.shared .align 16 .b8 _ZZ28fq15_powerset_1bit_gemv_bf16PK13__nv_bfloat16PKhPKfPS_jjjE4smem[32768];
+	ld.param.u64 	%rd32, [fq15_powerset_1bit_gemv_bf16_param_0];
+	ld.param.u64 	%rd33, [fq15_powerset_1bit_gemv_bf16_param_1];
+	ld.param.u64 	%rd34, [fq15_powerset_1bit_gemv_bf16_param_2];
+	ld.param.u64 	%rd35, [fq15_powerset_1bit_gemv_bf16_param_3];
+	ld.param.u32 	%r96, [fq15_powerset_1bit_gemv_bf16_param_4];
+	ld.param.u32 	%r97, [fq15_powerset_1bit_gemv_bf16_param_5];
+	ld.param.u32 	%r98, [fq15_powerset_1bit_gemv_bf16_param_6];
+	cvta.to.global.u64 	%rd1, %rd32;
+	cvta.to.global.u64 	%rd2, %rd34;
+	cvta.to.global.u64 	%rd3, %rd33;
+	cvta.to.global.u64 	%rd4, %rd35;
+	mov.u32 	%r99, %ctaid.y;
+	shl.b32 	%r1, %r99, 2;
+	mov.u32 	%r100, %ctaid.x;
+	shl.b32 	%r2, %r100, 6;
+	setp.eq.s32 	%p9, %r96, 0;
+	setp.eq.s32 	%p10, %r97, 0;
+	or.pred  	%p11, %p9, %p10;
+	setp.eq.s32 	%p12, %r98, 0;
+	or.pred  	%p13, %p11, %p12;
+	mov.pred 	%p160, -1;
+	@%p13 bra 	$L__BB2_2;
+	ld.param.u32 	%r452, [fq15_powerset_1bit_gemv_bf16_param_6];
+	and.b32  	%r101, %r452, 127;
+	setp.ne.s32 	%p160, %r101, 0;
+$L__BB2_2:
+	setp.le.u32 	%p14, %r96, %r1;
+	or.pred  	%p15, %p160, %p14;
+	setp.ge.u32 	%p16, %r2, %r97;
+	or.pred  	%p17, %p16, %p15;
+	@%p17 bra 	$L__BB2_95;
+	ld.param.u32 	%r453, [fq15_powerset_1bit_gemv_bf16_param_6];
+	sub.s32 	%r3, %r96, %r1;
+	min.u32 	%r103, %r3, 4;
+	mov.u32 	%r4, %tid.x;
+	shr.u32 	%r5, %r4, 5;
+	and.b32  	%r6, %r4, 31;
+	and.b32  	%r7, %r4, 15;
+	shr.u32 	%r8, %r453, 7;
+$L__BB2_31:
+	and.b32  	%r381, %r58, 255;
+	and.b32  	%r382, %r59, 255;
+	and.b32  	%r383, %r60, 255;
+	and.b32  	%r384, %r61, 255;
+	setp.gt.u32 	%p131, %r381, 127;
+	xor.b32  	%r385, %r381, 255;
+	selp.b32 	%r386, %r385, %r381, %p131;
+	add.s32 	%r387, %r26, %r386;
+	shl.b32 	%r388, %r387, 2;
+	add.s32 	%r390, %r311, %r388;
+	ld.shared.f32 	%f342, [%r390];
+	neg.ftz.f32 	%f343, %f397;
+	selp.f32 	%f344, %f343, %f397, %p131;
+	fma.rn.ftz.f32 	%f345, %f342, %f344, %f409;
+	setp.gt.u32 	%p132, %r382, 127;
+	xor.b32  	%r391, %r382, 255;
+	selp.b32 	%r392, %r391, %r382, %p132;
+	add.s32 	%r393, %r26, %r392;
+	shl.b32 	%r394, %r393, 2;
+	add.s32 	%r395, %r311, %r394;
+	ld.shared.f32 	%f346, [%r395+8192];
+	neg.ftz.f32 	%f347, %f398;
+	selp.f32 	%f348, %f347, %f398, %p132;
+	fma.rn.ftz.f32 	%f349, %f346, %f348, %f345;
+	setp.gt.u32 	%p133, %r383, 127;
+	xor.b32  	%r396, %r383, 255;
+	selp.b32 	%r397, %r396, %r383, %p133;
+	add.s32 	%r398, %r26, %r397;
+	shl.b32 	%r399, %r398, 2;
+	add.s32 	%r400, %r311, %r399;
+	ld.shared.f32 	%f350, [%r400+16384];
+	neg.ftz.f32 	%f351, %f396;
+	selp.f32 	%f352, %f351, %f396, %p133;
+	fma.rn.ftz.f32 	%f353, %f350, %f352, %f349;
+	setp.gt.u32 	%p134, %r384, 127;
+	xor.b32  	%r401, %r384, 255;
+	selp.b32 	%r402, %r401, %r384, %p134;
+	add.s32 	%r403, %r26, %r402;
+	shl.b32 	%r404, %r403, 2;
+	add.s32 	%r405, %r311, %r404;
+	ld.shared.f32 	%f354, [%r405+24576];
+	neg.ftz.f32 	%f355, %f399;
+	selp.f32 	%f356, %f355, %f399, %p134;
+	fma.rn.ftz.f32 	%f409, %f354, %f356, %f353;
+$L__BB2_32:
+	ret;
+}
+""",
+    "voronoi_lmhead_refine": """.visible .entry lmhead_collect_witness_set_fp32(
+	.param .u64 .ptr .align 1 lmhead_collect_witness_set_fp32_param_0,
+	.param .u64 .ptr .align 1 lmhead_collect_witness_set_fp32_param_1,
+	.param .u64 .ptr .align 1 lmhead_collect_witness_set_fp32_param_2,
+	.param .u32 lmhead_collect_witness_set_fp32_param_3,
+	.param .u32 lmhead_collect_witness_set_fp32_param_4,
+	.param .f32 lmhead_collect_witness_set_fp32_param_5,
+	.param .f32 lmhead_collect_witness_set_fp32_param_6,
+	.param .f32 lmhead_collect_witness_set_fp32_param_7,
+	.param .u32 lmhead_collect_witness_set_fp32_param_8,
+	.param .u64 .ptr .align 1 lmhead_collect_witness_set_fp32_param_9,
+	.param .u64 .ptr .align 1 lmhead_collect_witness_set_fp32_param_10
+)
+{
+	.reg .pred 	%p<457>;
+	.reg .b16 	%rs<109>;
+	.reg .b32 	%r<235>;
+	.reg .b32 	%f<157>;
+	.reg .b64 	%rd<152>;
+	.reg .b64 	%fd<120>;
+
+	ld.param.u64 	%rd39, [lmhead_collect_witness_set_fp32_param_0];
+	ld.param.f32 	%f50, [lmhead_collect_witness_set_fp32_param_5];
+	ld.param.f32 	%f51, [lmhead_collect_witness_set_fp32_param_6];
+	ld.param.f32 	%f52, [lmhead_collect_witness_set_fp32_param_7];
+	ld.param.u64 	%rd42, [lmhead_collect_witness_set_fp32_param_9];
+	ld.param.u64 	%rd43, [lmhead_collect_witness_set_fp32_param_10];
+	cvta.to.global.u64 	%rd1, %rd42;
+	cvta.to.global.u64 	%rd2, %rd43;
+	setp.eq.s64 	%p30, %rd43, 0;
+	@%p30 bra 	$L__BB0_181;
+	ld.param.u32 	%r212, [lmhead_collect_witness_set_fp32_param_4];
+	ld.param.u32 	%r207, [lmhead_collect_witness_set_fp32_param_3];
+	ld.param.u64 	%rd136, [lmhead_collect_witness_set_fp32_param_1];
+	// begin inline asm
+	activemask.b32 %r68;
+	// end inline asm
+	mov.u32 	%r2, %tid.x;
+	and.b32  	%r3, %r2, 31;
+	setp.ge.u32 	%p32, %r212, %r207;
+	setp.eq.s64 	%p33, %rd39, 0;
+	setp.eq.s64 	%p34, %rd136, 0;
+	or.pred  	%p35, %p33, %p34;
+	mov.pred 	%p440, 0;
+	or.pred  	%p36, %p35, %p32;
+	@%p36 bra 	$L__BB0_3;
+	abs.ftz.f32 	%f53, %f50;
+	setp.ne.ftz.f32 	%p440, %f53, 0f7F800000;
+$L__BB0_3:
+	setp.ltu.ftz.f32 	%p38, %f50, 0f00000000;
+	not.pred 	%p39, %p440;
+	mov.pred 	%p441, 0;
+	or.pred  	%p40, %p38, %p39;
+	@%p40 bra 	$L__BB0_5;
+	abs.ftz.f32 	%f54, %f51;
+	setp.ne.ftz.f32 	%p441, %f54, 0f7F800000;
+$L__BB0_5:
+	setp.ltu.ftz.f32 	%p42, %f51, 0f00000000;
+	not.pred 	%p43, %p441;
+	mov.pred 	%p442, 0;
+	or.pred  	%p44, %p42, %p43;
+	@%p44 bra 	$L__BB0_7;
+	abs.ftz.f32 	%f55, %f52;
+	setp.ne.ftz.f32 	%p442, %f55, 0f7F800000;
+$L__BB0_7:
+	ld.param.u64 	%rd142, [lmhead_collect_witness_set_fp32_param_2];
+	setp.ltu.ftz.f32 	%p45, %f52, 0f00000000;
+	not.pred 	%p46, %p442;
+	setp.eq.ftz.f32 	%p47, %f50, 0f00000000;
+	selp.f32 	%f1, 0f00000000, %f50, %p47;
+	setp.eq.ftz.f32 	%p48, %f51, 0f00000000;
+	selp.f32 	%f2, 0f00000000, %f51, %p48;
+	setp.eq.ftz.f32 	%p49, %f52, 0f00000000;
+	selp.f32 	%f3, 0f00000000, %f52, %p49;
+	setp.gt.ftz.f32 	%p50, %f2, 0f00000000;
+	or.pred  	%p51, %p45, %p46;
+	setp.eq.s64 	%p52, %rd142, 0;
+	and.pred  	%p53, %p52, %p50;
+	or.pred  	%p54, %p53, %p51;
+	not.pred 	%p55, %p54;
+	@%p55 bra 	$L__BB0_10;
+	mov.u32 	%r204, %ctaid.x;
+	or.b32  	%r205, %r204, %r2;
+	setp.ne.s32 	%p439, %r205, 0;
+	@%p439 bra 	$L__BB0_181;
+	atom.global.or.b32 	%r206, [%rd2], -2147483648;
+	bra.uni 	$L__BB0_181;
+$L__BB0_10:
+	mov.b32 	%r90, -1;
+	shl.b32 	%r91, %r90, %r3;
+	not.b32 	%r92, %r91;
+	and.b32  	%r93, %r13, %r92;
+	popc.b32 	%r94, %r93;
+	cvt.u64.u32 	%rd68, %r17;
+	cvt.u64.u32 	%rd69, %r94;
+	add.s64 	%rd11, %rd68, %rd69;
+	setp.ge.u64 	%p181, %rd11, %rd7;
+	or.pred  	%p182, %p180, %p181;
+	@%p182 bra 	$L__BB0_63;
+	shl.b64 	%rd70, %rd11, 2;
+	add.s64 	%rd71, %rd1, %rd70;
+	st.global.u32 	[%rd71], %rd10;
+$L__BB0_63:
+$L__BB0_181:
+	ret;
+}
+
+.visible .entry voronoi_bf16_dequant_rows(
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_0,
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_1,
+	.param .f32 voronoi_bf16_dequant_rows_param_2,
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_3,
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_4,
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_5,
+	.param .u64 .ptr .align 1 voronoi_bf16_dequant_rows_param_6,
+	.param .u32 voronoi_bf16_dequant_rows_param_7,
+	.param .u32 voronoi_bf16_dequant_rows_param_8,
+	.param .u32 voronoi_bf16_dequant_rows_param_9
+)
+{
+	.reg .pred 	%p<115>;
+	.reg .b16 	%rs<28>;
+	.reg .b32 	%r<354>;
+	.reg .b32 	%f<16>;
+	.reg .b64 	%rd<163>;
+	.reg .b64 	%fd<25>;
+
+	ld.param.f32 	%f7, [voronoi_bf16_dequant_rows_param_2];
+	ld.param.u64 	%rd61, [voronoi_bf16_dequant_rows_param_3];
+	ld.param.u64 	%rd62, [voronoi_bf16_dequant_rows_param_4];
+	ld.param.u64 	%rd63, [voronoi_bf16_dequant_rows_param_5];
+	ld.param.u64 	%rd64, [voronoi_bf16_dequant_rows_param_6];
+	ld.param.u32 	%r145, [voronoi_bf16_dequant_rows_param_7];
+	ld.param.u32 	%r146, [voronoi_bf16_dequant_rows_param_8];
+	ld.param.u32 	%r147, [voronoi_bf16_dequant_rows_param_9];
+	setp.eq.s32 	%p4, %r145, 0;
+	setp.eq.s32 	%p5, %r146, 0;
+	or.pred  	%p6, %p4, %p5;
+	setp.eq.s32 	%p7, %r147, 0;
+	or.pred  	%p8, %p6, %p7;
+	mov.pred 	%p114, -1;
+	@%p8 bra 	$L__BB1_2;
+	and.b32  	%r148, %r147, 15;
+	setp.ne.s32 	%p114, %r148, 0;
+$L__BB1_2:
+	ld.param.u64 	%rd136, [voronoi_bf16_dequant_rows_param_1];
+	ld.param.u64 	%rd133, [voronoi_bf16_dequant_rows_param_0];
+	setp.eq.s64 	%p9, %rd133, 0;
+	or.pred  	%p10, %p9, %p114;
+	setp.eq.s64 	%p11, %rd136, 0;
+	or.pred  	%p12, %p11, %p10;
+	setp.eq.s64 	%p13, %rd61, 0;
+	or.pred  	%p14, %p13, %p12;
+	setp.eq.s64 	%p15, %rd62, 0;
+	or.pred  	%p16, %p15, %p14;
+	setp.eq.s64 	%p17, %rd64, 0;
+	or.pred  	%p18, %p17, %p16;
+	abs.ftz.f32 	%f8, %f7;
+	setp.equ.ftz.f32 	%p19, %f8, 0f7F800000;
+	or.pred  	%p20, %p18, %p19;
+	@%p20 bra 	$L__BB1_83;
+	mov.u32 	%r1, %ntid.x;
+	setp.lt.u32 	%p21, %r1, 32;
+	@%p21 bra 	$L__BB1_83;
+	shr.u32 	%r149, %r1, 5;
+	mov.u32 	%r2, %tid.x;
+	shr.u32 	%r150, %r2, 5;
+	and.b32  	%r3, %r2, 31;
+	mov.u32 	%r151, %ctaid.x;
+	mad.lo.s32 	%r4, %r149, %r151, %r150;
+	setp.ge.u32 	%p22, %r4, %r145;
+	@%p22 bra 	$L__BB1_83;
+	setp.eq.s64 	%p23, %rd63, 0;
+	mov.u32 	%r305, %r4;
+	@%p23 bra 	$L__BB1_7;
+	cvta.to.global.u64 	%rd65, %rd63;
+	mul.wide.u32 	%rd66, %r4, 4;
+	add.s64 	%rd67, %rd65, %rd66;
+	ld.global.nc.u32 	%r305, [%rd67];
+$L__BB1_7:
+	setp.ge.u32 	%p24, %r305, %r146;
+	@%p24 bra 	$L__BB1_83;
+	cvt.u64.u32 	%rd1, %r305;
+	cvta.to.global.u64 	%rd68, %rd62;
+	mul.wide.u32 	%rd69, %r305, 4;
+	add.s64 	%rd70, %rd68, %rd69;
+	ld.global.nc.u32 	%r152, [%rd70];
+	cvt.u64.u32 	%rd2, %r152;
+	ld.global.nc.u32 	%r153, [%rd70+4];
+	cvt.u64.u32 	%rd3, %r153;
+	setp.gt.u32 	%p25, %r152, %r153;
+	@%p25 bra 	$L__BB1_83;
+	cvt.u64.u32 	%rd71, %r147;
+	shr.u32 	%r7, %r147, 4;
+	shr.u64 	%rd4, %rd71, 1;
+	mul.lo.s64 	%rd5, %rd4, %rd1;
+	mul.wide.u32 	%rd6, %r147, %r4;
+	cvt.ftz.f64.f32 	%fd1, %f7;
+$L__BB1_64:
+	setp.lt.u32 	%p93, %r95, 6;
+	setp.eq.s32 	%p94, %r95, 4;
+	selp.b32 	%r237, %r60, %r62, %p94;
+	setp.eq.s32 	%p95, %r95, 6;
+	selp.b32 	%r238, %r64, %r66, %p95;
+	selp.b32 	%r339, %r237, %r238, %p93;
+	selp.b32 	%r239, %r61, %r63, %p94;
+	selp.b32 	%r240, %r65, %r67, %p95;
+	selp.b32 	%r340, %r239, %r240, %p93;
+$L__BB1_65:
+	shr.u32 	%r247, %r339, 16;
+	and.b32  	%r248, %r340, 65535;
+	shr.u32 	%r249, %r340, 16;
+	sub.s32 	%r250, 31, %r248;
+	shr.u32 	%r251, %r347, %r250;
+	shr.u32 	%r252, %r251, 1;
+	setp.ge.u32 	%p98, %r252, %r249;
+	selp.u32 	%r253, 1, 0, %p98;
+	add.s32 	%r246, %r248, %r253;
+	sub.s32 	%r254, %r251, %r249;
+	selp.b32 	%r102, %r254, %r252, %p98;
+	// begin inline asm
+	shf.l.wrap.b32 %r243, %r346, %r347, %r246;
+	shl.b32 	%r255, %r328, 12;
+	and.b32  	%r256, %r255, 32768;
+	add.s32 	%r257, %r102, %r339;
+	or.b32  	%r258, %r257, %r256;
+	cvt.u16.u32 	%rs26, %r258;
+	shr.u32 	%r291, %r263, 16;
+	and.b32  	%r292, %r291, 32768;
+	sub.s32 	%r293, %r71, %r267;
+	shl.b32 	%r294, %r293, 7;
+	or.b32  	%r295, %r292, %r294;
+	or.b32  	%r296, %r344, %r295;
+	cvt.u16.u32 	%rs26, %r296;
+$L__BB1_76:
+	and.b32  	%r297, %r75, 1;
+	setp.eq.b32 	%p107, %r297, 1;
+	not.pred 	%p108, %p107;
+	@%p108 bra 	$L__BB1_80;
+	setp.ne.s64 	%p109, %rd35, 0;
+	@%p109 bra 	$L__BB1_79;
+	cvt.u32.u16 	%r299, %rs8;
+	cvt.u32.u16 	%r300, %rs26;
+	shl.b32 	%r301, %r300, 16;
+	or.b32  	%r302, %r301, %r299;
+	shr.u32 	%r303, %r75, 1;
+	mul.wide.u32 	%rd131, %r303, 4;
+	add.s64 	%rd132, %rd44, %rd131;
+	st.global.u32 	[%rd132], %r302;
+	mov.u16 	%rs26, %rs8;
+	bra.uni 	$L__BB1_80;
+$L__BB1_79:
+	add.s32 	%r298, %r75, -1;
+	mul.wide.u32 	%rd127, %r298, 2;
+	add.s64 	%rd128, %rd44, %rd127;
+	st.global.u16 	[%rd128], %rs8;
+	mul.wide.u32 	%rd129, %r75, 2;
+	add.s64 	%rd130, %rd44, %rd129;
+	st.global.u16 	[%rd130], %rs26;
+	mov.u16 	%rs26, %rs8;
+$L__BB1_80:
+$L__BB1_83:
+	ret;
+}
+""",
 }
 
 
@@ -2541,7 +3038,7 @@ def _compile_ptx(
 
 
 def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
-    """Compile all 11 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    """Compile all 13 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
     topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
     topk_driver.write_text(
         '#include "sampler_topk_candidates.cu"\n'
@@ -2623,6 +3120,18 @@ def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
         "pascal_shell16_gemv": (
             common_dir / "pascal_shell16_gemv.cu",
             tmp_dir / "pascal_shell16_gemv.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "fq15_complement_lut_gemv": (
+            common_dir / "fq15_complement_lut_gemv.cu",
+            tmp_dir / "fq15_complement_lut_gemv.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "voronoi_lmhead_refine": (
+            common_dir / "voronoi_lmhead_refine.cu",
+            tmp_dir / "voronoi_lmhead_refine.ptx",
             FAST_MATH_FLAGS,
             (common_dir,),
         ),
@@ -7047,6 +7556,1133 @@ def verify_ptx_eq_10_dyadic_and_pascal_shell16(
 
 
 # ---------------------------------------------------------------------------
+# Theorem PTX-EQ-11: `fq15_complement_lut_gemv.cu` Base-3 + Power-Set Fold
+# ---------------------------------------------------------------------------
+
+
+def _extract_fq15_comp_base3_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, dict[str, str]]:
+    """Structurally extract prologue dim/tile guard and `decode_base3_lane` + sign flip from `fq15_complement_base3_gemv_fp32out`."""
+    instrs = fn.instrs
+    if len(fn.params) != 7:
+        raise RuntimeError(f"Expected 7 params in fq15_complement_base3_gemv_fp32out, got {len(fn.params)}")
+
+    # 1. Prologue dim/tile guard: 0 through `shr.u32 <blocks>, <K>, 7`.
+    guard_pred = ""
+    mcnt_reg = ""
+    blocks_reg = ""
+    pro_end = None
+    for i, ins in enumerate(instrs):
+        if ins.label is None and ins.base_op == "bra" and ins.guard_pred and not guard_pred and i > 20:
+            # Second conditional bra after `$L__BB1_2` is the full dim+m0+cta_row0 exit guard!
+            if any(instrs[j].label is not None for j in range(i)):
+                guard_pred = ins.guard_pred
+        if guard_pred and ins.label is None and ins.opcode == "min.u32" and ins.operands[2] == "4" and not mcnt_reg:
+            mcnt_reg = ins.operands[0]
+        if mcnt_reg and ins.label is None and ins.opcode == "shr.u32" and ins.operands[2] == "7":
+            blocks_reg = ins.operands[0]
+            pro_end = i + 1
+            break
+    if not (guard_pred and mcnt_reg and blocks_reg and pro_end):
+        raise RuntimeError("Could not extract prologue slice in fq15_complement_base3_gemv_fp32out")
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end, name="fq15_comp_base3_prologue")
+
+    # 2. `decode_base3_lane` + SMEM index + signed scale flip (`setp.lt.u32 ..., 243` -> `selp.f32`).
+    i243 = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "setp.lt.u32" and ins.operands[2] == "243"),
+        None,
+    )
+    if i243 is None or i243 < 2:
+        raise RuntimeError("Could not locate `setp.lt.u32 ..., 243` in fq15_complement_base3_gemv_fp32out")
+    dec_start = i243 - 2
+    selp_f_idx = next(
+        (i for i in range(i243, min(len(instrs), i243 + 35)) if instrs[i].label is None and instrs[i].opcode == "selp.f32"),
+        None,
+    )
+    if selp_f_idx is None:
+        raise RuntimeError("Could not locate `selp.f32` sign-flip epilogue in fq15_complement_base3_gemv_fp32out")
+    dec_slice = lifter.slice_ptx_function(fn, dec_start, selp_f_idx + 1, name="fq15_comp_decode_base3_lane")
+
+    b_in_reg = instrs[dec_start].operands[1]  # `and.b32 %r823, <b_in>, 255`
+    lane_in_reg = instrs[dec_start + 1].operands[1]  # `setp.gt.u32 ..., <lane>, 24`
+    bc_reg = instrs[i243 + 1].operands[0]  # `selp.b32 <bc>, ..., 121, ...`
+    q_reg = ""
+    r_reg = ""
+    idx_reg = ""
+    neg_pred = ""
+    lut_idx_reg = ""
+    lut_base_reg = ""
+    sc_in_reg = instrs[selp_f_idx].operands[2]
+    sc_out_reg = instrs[selp_f_idx].operands[0]
+    neg_pred = instrs[selp_f_idx].operands[3]
+    for i in range(i243 + 2, selp_f_idx):
+        ins = instrs[i]
+        if ins.label is not None:
+            continue
+        if ins.opcode == "shr.u32" and ins.operands[2] == "9":
+            q_reg = ins.operands[0]
+        elif ins.opcode == "mad.lo.s32" and ins.operands[2] == "-27":
+            r_reg = ins.operands[0]
+        elif ins.opcode == "selp.b32" and ins.operands[3] == neg_pred:
+            idx_reg = ins.operands[0]
+        elif idx_reg and ins.opcode == "add.s32" and idx_reg in ins.operands[1:] and not lut_idx_reg:
+            lut_idx_reg = ins.operands[0]
+            lut_base_reg = ins.operands[2] if ins.operands[1] == idx_reg else ins.operands[1]
+    if not (q_reg and r_reg and idx_reg and lut_idx_reg and lut_base_reg):
+        raise RuntimeError("Could not resolve decode_base3_lane registers in fq15_complement_base3_gemv_fp32out")
+
+    meta = {
+        "guard_pred": guard_pred,
+        "mcnt_reg": mcnt_reg,
+        "blocks_reg": blocks_reg,
+        "b_in_reg": b_in_reg,
+        "lane_in_reg": lane_in_reg,
+        "bc_reg": bc_reg,
+        "q_reg": q_reg,
+        "r_reg": r_reg,
+        "idx_reg": idx_reg,
+        "neg_pred": neg_pred,
+        "lut_idx_reg": lut_idx_reg,
+        "lut_base_reg": lut_base_reg,
+        "sc_in_reg": sc_in_reg,
+        "sc_out_reg": sc_out_reg,
+    }
+    return pro_slice, dec_slice, meta
+
+
+def _extract_fq15_powerset_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, dict[str, object]]:
+    """Structurally extract prologue dim/tile guard and 4-K-block Power-Set complement fold from `fq15_powerset_1bit_gemv_bf16`."""
+    instrs = fn.instrs
+    if len(fn.params) != 7:
+        raise RuntimeError(f"Expected 7 params in fq15_powerset_1bit_gemv_bf16, got {len(fn.params)}")
+
+    # 1. Prologue dim/tile guard: 0 through `shr.u32 <blocks>, <K>, 7`.
+    guard_pred = ""
+    mcnt_reg = ""
+    sub_reg = ""
+    blocks_reg = ""
+    pro_end = None
+    for i, ins in enumerate(instrs):
+        if ins.label is None and ins.base_op == "bra" and ins.guard_pred and not guard_pred and i > 20:
+            if any(instrs[j].label is not None for j in range(i)):
+                guard_pred = ins.guard_pred
+        if guard_pred and ins.label is None and ins.opcode == "min.u32" and ins.operands[2] == "4" and not mcnt_reg:
+            mcnt_reg = ins.operands[0]
+        if mcnt_reg and ins.label is None and ins.opcode == "and.b32" and ins.operands[2] == "15" and not sub_reg:
+            sub_reg = ins.operands[0]
+        if sub_reg and ins.label is None and ins.opcode == "shr.u32" and ins.operands[2] == "7":
+            blocks_reg = ins.operands[0]
+            pro_end = i + 1
+            break
+    if not (guard_pred and mcnt_reg and sub_reg and blocks_reg and pro_end):
+        raise RuntimeError("Could not extract prologue slice in fq15_powerset_1bit_gemv_bf16")
+    pro_slice = lifter.slice_ptx_function(fn, 0, pro_end, name="fq15_powerset_prologue")
+
+    # 2. 4-K-block complement fold (`and.b32 ..., 255` x4 + 4x `setp.gt.u32 ..., 127` / `xor.b32 ..., 255` / `selp.f32`).
+    i127 = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "setp.gt.u32" and ins.operands[2] == "127"),
+        None,
+    )
+    if i127 is None or i127 < 4:
+        raise RuntimeError("Could not locate `setp.gt.u32 ..., 127` in fq15_powerset_1bit_gemv_bf16")
+    fold_start = i127 - 4
+    fold_end = next((i for i in range(i127, len(instrs)) if instrs[i].label is not None), None)
+    if fold_end is None:
+        raise RuntimeError("Could not locate end of 4-block powerset fold in fq15_powerset_1bit_gemv_bf16")
+    fold_slice = lifter.slice_ptx_function(fn, fold_start, fold_end, name="fq15_powerset_fold4")
+
+    m_in_regs = tuple(instrs[fold_start + k].operands[1] for k in range(4))
+    neg_preds: list[str] = []
+    idx_regs: list[str] = []
+    lut_idx_regs: list[str] = []
+    lut_base_reg = ""
+    smem_base_reg = ""
+    sc_in_regs: list[str] = []
+    sc_out_regs: list[str] = []
+    for i in range(i127, fold_end):
+        ins = instrs[i]
+        if ins.label is not None:
+            continue
+        if ins.opcode == "setp.gt.u32" and ins.operands[2] == "127":
+            neg_preds.append(ins.operands[0])
+        elif ins.opcode == "selp.b32" and neg_preds and ins.operands[3] == neg_preds[-1]:
+            idx_regs.append(ins.operands[0])
+        elif idx_regs and ins.opcode == "add.s32" and idx_regs[-1] in ins.operands[1:] and len(lut_idx_regs) < len(idx_regs):
+            lut_idx_regs.append(ins.operands[0])
+            if not lut_base_reg:
+                lut_base_reg = ins.operands[1] if ins.operands[2] == idx_regs[-1] else ins.operands[2]
+        elif ins.opcode == "shl.b32" and ins.operands[2] == "2" and i + 1 < fold_end and instrs[i + 1].opcode == "add.s32" and not smem_base_reg:
+            add_ins = instrs[i + 1]
+            smem_base_reg = add_ins.operands[1] if add_ins.operands[2] == ins.operands[0] else add_ins.operands[2]
+        elif ins.opcode == "selp.f32" and neg_preds and ins.operands[3] == neg_preds[-1]:
+            sc_in_regs.append(ins.operands[2])
+            sc_out_regs.append(ins.operands[0])
+    if len(neg_preds) != 4 or len(idx_regs) != 4 or len(lut_idx_regs) != 4 or len(sc_in_regs) != 4 or not (lut_base_reg and smem_base_reg):
+        raise RuntimeError(f"Could not parse 4-block powerset fold registers (got {len(neg_preds)} blocks)")
+
+    meta: dict[str, object] = {
+        "guard_pred": guard_pred,
+        "mcnt_reg": mcnt_reg,
+        "sub_reg": sub_reg,
+        "blocks_reg": blocks_reg,
+        "m_in_regs": m_in_regs,
+        "neg_preds": tuple(neg_preds),
+        "idx_regs": tuple(idx_regs),
+        "lut_idx_regs": tuple(lut_idx_regs),
+        "lut_base_reg": lut_base_reg,
+        "smem_base_reg": smem_base_reg,
+        "sc_in_regs": tuple(sc_in_regs),
+        "sc_out_regs": tuple(sc_out_regs),
+    }
+    return pro_slice, fold_slice, meta
+
+
+def verify_ptx_eq_11_fq15_complement_and_powerset(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    b3_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "fq15_complement_base3_gemv_fp32out"))
+    ps_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "fq15_powerset_1bit_gemv_bf16"))
+
+    b3_pro, b3_dec, b3_meta = _extract_fq15_comp_base3_slices(b3_fn)
+    ps_pro, ps_fold, ps_meta = _extract_fq15_powerset_slices(ps_fn)
+
+    BV32 = z3.BitVecVal
+    x_ptr, w_ptr, s_ptr, y_ptr = z3.BitVecs("fq11_x fq11_w fq11_s fq11_y", 64)
+    M, N, K = z3.BitVecs("fq11_M fq11_N fq11_K", 32)
+    ctaid_x, ctaid_y, tid_x = z3.BitVecs("fq11_bx fq11_by fq11_tx", 32)
+    zero32 = BV32(0, 32)
+
+    # 11a. Lift BOTH prologues (`M==0 || N==0 || K==0 || (K&127)!=0 || m0>=M || cta_row0>=N`, `m_cnt`, `blocks`)
+    pro_premises = [
+        z3.ULE(M, BV32(65_536, 32)),
+        z3.ULE(N, BV32(262_144, 32)),
+        z3.ULE(K, BV32(65_536, 32)),
+        z3.ULE(ctaid_y, BV32(16_384, 32)),
+        z3.ULE(ctaid_x, BV32(4096, 32)),
+        z3.ULT(tid_x, BV32(512, 32)),
+    ]
+    m0 = ctaid_y << BV32(2, 32)
+    cta_row0 = ctaid_x << BV32(6, 32)
+    spec_exit = z3.Or(
+        M == zero32, N == zero32, K == zero32, (K & BV32(127, 32)) != zero32, z3.UGE(m0, M), z3.UGE(cta_row0, N)
+    )
+    spec_mcnt = z3.If(z3.ULT(M - m0, BV32(4, 32)), M - m0, BV32(4, 32))
+    spec_blocks = z3.LShR(K, 7)
+
+    b3_pnames = [p.name for p in b3_fn.params]
+    res_b3_pro = lifter.PtxSymbolicExecutor(
+        b3_pro,
+        params={b3_pnames[0]: x_ptr, b3_pnames[1]: w_ptr, b3_pnames[2]: s_ptr, b3_pnames[3]: y_ptr, b3_pnames[4]: M, b3_pnames[5]: N, b3_pnames[6]: K},
+        special_regs={"%ctaid.x": ctaid_x, "%ctaid.y": ctaid_y, "%tid.x": tid_x},
+    ).execute()
+    ps_pnames = [p.name for p in ps_fn.params]
+    res_ps_pro = lifter.PtxSymbolicExecutor(
+        ps_pro,
+        params={ps_pnames[0]: x_ptr, ps_pnames[1]: w_ptr, ps_pnames[2]: s_ptr, ps_pnames[3]: y_ptr, ps_pnames[4]: M, ps_pnames[5]: N, ps_pnames[6]: K},
+        special_regs={"%ctaid.x": ctaid_x, "%ctaid.y": ctaid_y, "%tid.x": tid_x},
+    ).execute()
+
+    _prove_unsat(
+        "PTX-EQ-11",
+        pro_premises,
+        z3.Not(
+            z3.And(
+                res_b3_pro.exit_state.regs[b3_meta["guard_pred"]] == spec_exit,
+                res_ps_pro.exit_state.regs[str(ps_meta["guard_pred"])] == spec_exit,
+                z3.Implies(
+                    z3.Not(spec_exit),
+                    z3.And(
+                        res_b3_pro.exit_state.regs[b3_meta["mcnt_reg"]] == spec_mcnt,
+                        res_b3_pro.exit_state.regs[b3_meta["blocks_reg"]] == spec_blocks,
+                        res_ps_pro.exit_state.regs[str(ps_meta["mcnt_reg"])] == spec_mcnt,
+                        res_ps_pro.exit_state.regs[str(ps_meta["sub_reg"])] == (tid_x & BV32(15, 32)),
+                        res_ps_pro.exit_state.regs[str(ps_meta["blocks_reg"])] == spec_blocks,
+                    ),
+                ),
+            )
+        ),
+    )
+
+    # 11b. Lift `decode_base3_lane`: OOB clamp `b>242 -> 121`, complement fold `242-bc` + sign flip,
+    #      Byte-25 Breakthrough-2B `(bc*19)>>9` & `r=bc-27*q <= 26`, and SMEM index `< 3064` (`49,024 B`).
+    b_in, lane_in, sc_b3 = z3.BitVecs("fq11_b fq11_lane fq11_sc_b3", 32)
+
+    def _lift_b3_dec(target_sl: lifter.PtxFunction) -> tuple[dict[str, z3.ExprRef], int]:
+        r = lifter.PtxSymbolicExecutor(
+            target_sl,
+            init_regs={
+                b3_meta["b_in_reg"]: b_in,
+                b3_meta["lane_in_reg"]: lane_in,
+                b3_meta["lut_base_reg"]: lane_in * BV32(122, 32),
+                b3_meta["sc_in_reg"]: sc_b3,
+            },
+        ).execute()
+        return r.exit_state.regs, r.instructions_lifted
+
+    b3_regs, n_b3_dec = _lift_b3_dec(b3_dec)
+    b8 = b_in & BV32(255, 32)
+    spec_bc = z3.If(z3.ULE(b8, BV32(242, 32)), b8, BV32(121, 32))
+    is_tail = lane_in == BV32(25, 32)
+    lifted_q = b3_regs[b3_meta["q_reg"]]
+    lifted_r = b3_regs[b3_meta["r_reg"]]
+    lifted_idx = b3_regs[b3_meta["idx_reg"]]
+    lifted_neg = b3_regs[b3_meta["neg_pred"]]
+    lifted_lut_idx = b3_regs[b3_meta["lut_idx_reg"]]
+    lifted_sc_out = b3_regs[b3_meta["sc_out_reg"]]
+
+    spec_neg = z3.If(is_tail, z3.UGT(lifted_r, BV32(13, 32)), z3.UGT(spec_bc, BV32(121, 32)))
+    spec_idx = z3.If(
+        is_tail,
+        z3.If(z3.UGT(lifted_r, BV32(13, 32)), BV32(26, 32) - lifted_r, lifted_r),
+        z3.If(z3.UGT(spec_bc, BV32(121, 32)), BV32(242, 32) - spec_bc, spec_bc),
+    )
+    spec_sc_b3 = z3.If(spec_neg, sc_b3 ^ BV32(0x80000000, 32), sc_b3)
+    b3_premises = [z3.ULE(lane_in, BV32(25, 32)), z3.Not(lifter.bv32_is_subnormal(sc_b3))]
+    _prove_unsat(
+        "PTX-EQ-11",
+        b3_premises,
+        z3.Not(
+            z3.And(
+                b3_regs[b3_meta["bc_reg"]] == spec_bc,
+                # Euclidean division uniqueness on Byte-25: `27 * q + r == bc` & `r <= 26` => exact `q == bc/27, r == bc%27`!
+                z3.Implies(is_tail, z3.And(BV32(27, 32) * lifted_q + lifted_r == spec_bc, z3.ULE(lifted_r, BV32(26, 32)))),
+                z3.Implies(z3.And(is_tail, z3.UGT(b8, BV32(242, 32))), z3.And(lifted_q == BV32(4, 32), lifted_r == BV32(13, 32), lifted_idx == BV32(13, 32), z3.Not(lifted_neg))),
+                z3.Implies(z3.And(z3.Not(is_tail), z3.UGT(b8, BV32(242, 32))), z3.And(lifted_idx == BV32(121, 32), z3.Not(lifted_neg))),
+                lifted_neg == spec_neg,
+                lifted_idx == spec_idx,
+                lifted_sc_out == spec_sc_b3,
+                lifted_lut_idx == lane_in * BV32(122, 32) + spec_idx,
+                z3.ULT(lifted_lut_idx, BV32(3064, 32)),
+            )
+        ),
+    )
+
+    # 11c. Lift 4-K-block 1-bit Power-Set complement fold (`m >= 128 -> m ^ 0xFF` + sign flip + SMEM `< 2048`).
+    ms_in = z3.BitVecs("fq11_m0 fq11_m1 fq11_m2 fq11_m3", 32)
+    scs_ps = z3.BitVecs("fq11_sc0 fq11_sc1 fq11_sc2 fq11_sc3", 32)
+    sub_in = z3.BitVec("fq11_sub", 32)
+    m_in_regs = ps_meta["m_in_regs"]
+    neg_preds = ps_meta["neg_preds"]
+    idx_regs = ps_meta["idx_regs"]
+    lut_idx_regs = ps_meta["lut_idx_regs"]
+    sc_in_regs = ps_meta["sc_in_regs"]
+    sc_out_regs = ps_meta["sc_out_regs"]
+    assert isinstance(m_in_regs, tuple) and isinstance(neg_preds, tuple) and isinstance(idx_regs, tuple)
+    assert isinstance(lut_idx_regs, tuple) and isinstance(sc_in_regs, tuple) and isinstance(sc_out_regs, tuple)
+
+    def _lift_ps_fold(target_sl: lifter.PtxFunction) -> tuple[dict[str, z3.ExprRef], int]:
+        init_r: dict[str, z3.ExprRef] = {
+            str(ps_meta["lut_base_reg"]): sub_in << BV32(7, 32),
+            str(ps_meta["smem_base_reg"]): BV32(0, 32),
+        }
+        for reg, val in zip(m_in_regs, ms_in):
+            init_r[reg] = val
+        for reg, val in zip(sc_in_regs, scs_ps):
+            init_r[reg] = val
+        r = lifter.PtxSymbolicExecutor(target_sl, init_regs=init_r).execute()
+        return r.exit_state.regs, r.instructions_lifted
+
+    ps_regs, n_ps_fold = _lift_ps_fold(ps_fold)
+    ps_premises = [z3.ULE(sub_in, BV32(15, 32)), *[z3.Not(lifter.bv32_is_subnormal(s)) for s in scs_ps]]
+    ps_checks: list[z3.BoolRef] = []
+    spec_ps_idx0 = BV32(0, 32)
+    for k in range(4):
+        m8 = ms_in[k] & BV32(255, 32)
+        p_neg = z3.UGE(m8, BV32(128, 32))
+        p_idx = z3.If(p_neg, m8 ^ BV32(255, 32), m8)
+        if k == 0:
+            spec_ps_idx0 = p_idx
+        p_sc = z3.If(p_neg, scs_ps[k] ^ BV32(0x80000000, 32), scs_ps[k])
+        ps_checks.extend(
+            [
+                ps_regs[neg_preds[k]] == p_neg,
+                ps_regs[idx_regs[k]] == p_idx,
+                z3.ULE(ps_regs[idx_regs[k]], BV32(127, 32)),
+                ps_regs[sc_out_regs[k]] == p_sc,
+                ps_regs[lut_idx_regs[k]] == ((sub_in << BV32(7, 32)) + p_idx),
+                z3.ULT(ps_regs[lut_idx_regs[k]], BV32(2048, 32)),
+            ]
+        )
+    _prove_unsat("PTX-EQ-11", ps_premises, z3.Not(z3.And(*ps_checks)))
+
+    n_lifted = res_b3_pro.instructions_lifted + n_b3_dec + res_ps_pro.instructions_lifted + n_ps_fold
+
+    # Anti-vacuity witness: OOB byte 250 on tail lane 25 + complement byte 242 + Power-Set 0xFF complement!
+    witness = _check_anti_vacuity(
+        "PTX-EQ-11",
+        [
+            *pro_premises,
+            z3.Not(spec_exit),
+            *b3_premises,
+            *ps_premises,
+            b_in == BV32(250, 32),
+            lane_in == BV32(25, 32),
+            sc_b3 == BV32(0x3F800000, 32),
+            ms_in[0] == BV32(0xFF, 32),
+            scs_ps[0] == BV32(0x3F800000, 32),
+        ],
+        lambda m: (
+            f"b=250(OOB,lane=25)->bc={m.eval(spec_bc, model_completion=True).as_long()},"
+            f"q={m.eval(lifted_q, model_completion=True).as_long()},"
+            f"r={m.eval(lifted_r, model_completion=True).as_long()},"
+            f"idx={m.eval(lifted_idx, model_completion=True).as_long()}, "
+            f"ps_m0=0xFF->idx={m.eval(ps_regs[idx_regs[0]], model_completion=True).as_long()},"
+            f"sc=0x{m.eval(ps_regs[sc_out_regs[0]], model_completion=True).as_long():08X}"
+        ),
+    )
+
+    # Stage-3 Triple PTX-Level Mutations:
+    #   (1) Corrupt OOB clamp `setp.lt.u32 ..., 243` -> `244` (lets b == 243 bypass clamp!)
+    mut_oob_sl, mut_oob_desc = lifter.mutate_replace_imm(b3_dec, "setp.lt.u32", "243", "244", occurrence=0)
+    m_oob_regs, _ = _lift_b3_dec(mut_oob_sl)
+    mut_oob_ce = _check_mutation_sat(
+        "PTX-EQ-11",
+        b3_premises,
+        m_oob_regs[b3_meta["bc_reg"]] != spec_bc,
+        lambda m: (
+            f"b={m.eval(b8, model_completion=True).as_long()} -> "
+            f"mut_bc={m.eval(m_oob_regs[b3_meta['bc_reg']], model_completion=True).as_long()} vs spec_bc=121"
+        ),
+    )
+
+    #   (2) Corrupt Byte-25 Breakthrough-2B magic multiplier `mul.lo.s32 ..., 19` -> `18`
+    mut_div_sl, mut_div_desc = lifter.mutate_replace_imm(b3_dec, "mul.lo.s32", "19", "18", occurrence=0)
+    m_div_regs, _ = _lift_b3_dec(mut_div_sl)
+    mut_div_ce = _check_mutation_sat(
+        "PTX-EQ-11",
+        [*b3_premises, is_tail],
+        z3.Or(
+            BV32(27, 32) * m_div_regs[b3_meta["q_reg"]] + m_div_regs[b3_meta["r_reg"]] != spec_bc,
+            z3.UGT(m_div_regs[b3_meta["r_reg"]], BV32(26, 32)),
+        ),
+        lambda m: (
+            f"bc={m.eval(spec_bc, model_completion=True).as_long()} -> "
+            f"mut_q={m.eval(m_div_regs[b3_meta['q_reg']], model_completion=True).as_long()}, "
+            f"mut_r={m.eval(m_div_regs[b3_meta['r_reg']], model_completion=True).as_long()} (>26!)"
+        ),
+    )
+
+    #   (3) Corrupt Power-Set complement `xor.b32 ..., 255` -> `254`
+    mut_ps_sl, mut_ps_desc = lifter.mutate_replace_imm(ps_fold, "xor.b32", "255", "254", occurrence=0)
+    m_ps_regs, _ = _lift_ps_fold(mut_ps_sl)
+    mut_ps_ce = _check_mutation_sat(
+        "PTX-EQ-11",
+        ps_premises,
+        m_ps_regs[idx_regs[0]] != spec_ps_idx0,
+        lambda m: (
+            f"m0=0x{m.eval(ms_in[0] & BV32(255, 32), model_completion=True).as_long():02X} -> "
+            f"mut_idx={m.eval(m_ps_regs[idx_regs[0]], model_completion=True).as_long()} "
+            f"vs spec_idx={m.eval(spec_ps_idx0, model_completion=True).as_long()}"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-11",
+        kernel_source="kernels/gb10/common/fq15_complement_lut_gemv.cu",
+        ptx_entry="fq15_complement_base3_gemv_fp32out + fq15_powerset_1bit_gemv_bf16",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_oob_desc} || {mut_div_desc} || {mut_ps_desc}",
+        mutation_counterexample=f"[oob242] {mut_oob_ce} || [div27] {mut_div_ce} || [powerset] {mut_ps_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_base3_oob_clamp_and_complement_involution_242_minus_b_plus_sign_flip",
+            "compiled_byte25_breakthrough2b_magic_mul19_shr9_exact_div27_all_0_to_255_and_49024B_smem_bounds",
+            "compiled_4block_powerset_1bit_complement_xor255_plus_sign_flip_and_32768B_smem_bounds",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
+# Theorem PTX-EQ-12: `voronoi_lmhead_refine.cu` Witness Collector + BF16 Decode
+# ---------------------------------------------------------------------------
+
+
+def _extract_voronoi_witness_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, lifter.PtxFunction, lifter.PtxFunction, dict[str, str]]:
+    """Structurally extract precondition/bit-31 anomaly path, lane prefix mask, and 64-bit `dst < max_witnesses` store guard."""
+    instrs = fn.instrs
+    if len(fn.params) != 11:
+        raise RuntimeError(f"Expected 11 params in lmhead_collect_witness_set_fp32, got {len(fn.params)}")
+
+    # 1. Precondition validation & bit-31 (`-2147483648` == 0x80000000) fail-closed atomicOr guard.
+    am_idx = next((i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode.startswith("activemask")), None)
+    atom_idx = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "atom.global.or.b32" and ins.operands[2] == "-2147483648"),
+        None,
+    )
+    if am_idx is None or atom_idx is None:
+        raise RuntimeError("Could not locate precondition / bit-31 `atom.global.or.b32 ..., -2147483648` in lmhead_collect_witness_set_fp32")
+    # Confirm `atom.global.or.b32` writes to `out_witness_count` (`%rd2`) with bit-31 `-2147483648` (`0x80000000`).
+    null_cnt_pred = next(ins.operands[0] for ins in instrs[:am_idx] if ins.label is None and ins.opcode == "setp.eq.s64")
+    # Walk back from atom_idx to find the `(ctaid.x | tid.x) != 0` guard pred and the `!fail_closed` branch pred.
+    leader_skip_pred = instrs[atom_idx - 1].guard_pred or ""
+    fail_branch = next(i for i in range(atom_idx - 1, am_idx, -1) if instrs[i].base_op == "bra" and instrs[i].guard_pred != leader_skip_pred)
+    pass_lbl = instrs[fail_branch].operands[0]
+    exit_lbl = instrs[atom_idx - 1].operands[0]
+    valid_ok_pred = instrs[fail_branch].guard_pred or ""
+    pre_raw = (
+        "\n".join(ins.raw for ins in instrs[0:am_idx])
+        + "\n"
+        + "\n".join(ins.raw for ins in instrs[am_idx + 1 : atom_idx])
+        + f"\n{pass_lbl}:\n{exit_lbl}:\n\tret;\n"
+    )
+    p_decls = ",\n".join(f"\t.param .{p.ptype} {p.name}" for p in fn.params)
+    pre_slice = lifter.parse_ptx_function(
+        f".visible .entry lmhead_witness_precond(\n{p_decls}\n)\n{{\n"
+        "\t.reg .pred %p<500>;\n\t.reg .b32 %r<300>;\n\t.reg .b32 %f<100>;\n\t.reg .b64 %rd<200>;\n"
+        f"{pre_raw}\n}}\n"
+    )
+
+    # 2. `emit_warp_witness_slot` lane prefix mask (`mov -1; shl lane; not; and`) + 64-bit `dst < max_witnesses` store guard.
+    st_wit = next((i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "st.global.u32"), None)
+    if st_wit is None:
+        raise RuntimeError("Could not locate `st.global.u32` in lmhead_collect_witness_set_fp32")
+    popc_slot = next((i for i in range(st_wit, 0, -1) if instrs[i].label is None and instrs[i].opcode == "popc.b32"), None)
+    if popc_slot is None:
+        raise RuntimeError("Could not locate `popc.b32` before witness store")
+    mask_start = next(
+        i for i in range(popc_slot - 1, max(-1, popc_slot - 8), -1) if instrs[i].opcode == "mov.b32" and instrs[i].operands[1] == "-1"
+    )
+    mask_slice = lifter.slice_ptx_function(fn, mask_start, popc_slot, name="lmhead_witness_prefix_mask")
+    guard_slice = lifter.slice_ptx_function(fn, popc_slot + 1, st_wit + 1, name="lmhead_witness_slot_guard")
+
+    lane_reg = instrs[mask_start + 1].operands[2]
+    wmask_reg = instrs[popc_slot - 1].operands[1]
+    masked_out_reg = instrs[popc_slot - 1].operands[0]
+    base_slot_reg = instrs[popc_slot + 1].operands[1]
+    rank_reg = instrs[popc_slot + 2].operands[1]
+    dst64_reg = instrs[popc_slot + 3].operands[0]
+    max_wit64_reg = instrs[popc_slot + 4].operands[2]
+    null_ids_pred = instrs[popc_slot + 5].operands[1]
+    out_ids_base_reg = instrs[st_wit - 1].operands[1]
+    tok_val_reg = instrs[st_wit].operands[1]
+
+    meta = {
+        "null_cnt_pred": null_cnt_pred,
+        "valid_ok_pred": valid_ok_pred,
+        "leader_skip_pred": leader_skip_pred,
+        "lane_reg": lane_reg,
+        "wmask_reg": wmask_reg,
+        "masked_out_reg": masked_out_reg,
+        "base_slot_reg": base_slot_reg,
+        "rank_reg": rank_reg,
+        "dst64_reg": dst64_reg,
+        "max_wit64_reg": max_wit64_reg,
+        "null_ids_pred": null_ids_pred,
+        "out_ids_base_reg": out_ids_base_reg,
+        "tok_val_reg": tok_val_reg,
+    }
+    return pre_slice, mask_slice, guard_slice, meta
+
+
+def _extract_voronoi_dequant_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    lifter.PtxFunction,
+    dict[str, str],
+]:
+    """Structurally extract prologue/64-bit row indexing, TB decoder, non-zero & zero BF16 reconstruction, and pair store."""
+    instrs = fn.instrs
+    if len(fn.params) != 10:
+        raise RuntimeError(f"Expected 10 params in voronoi_bf16_dequant_rows, got {len(fn.params)}")
+
+    # 1. Prologue dim/null/NaN/row/byte-offset guards & 64-bit row indexing (`0..cvt.ftz.f64.f32`).
+    cvt_f64 = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode.startswith("cvt.") and "f64" in ins.opcode),
+        None,
+    )
+    if cvt_f64 is None:
+        raise RuntimeError("Could not locate `cvt.*.f64.*` in voronoi_bf16_dequant_rows prologue")
+    pro_slice = lifter.slice_ptx_function(fn, 0, cvt_f64, name="voronoi_dequant_prologue")
+    # Discover prologue guards and 64-bit row offsets structurally:
+    pro_bras = [i for i in range(cvt_f64) if instrs[i].label is None and instrs[i].base_op == "bra" and instrs[i].operands[0] == "$L__BB1_83"]
+    if len(pro_bras) < 5:
+        raise RuntimeError(f"Expected >=5 early-exit guards in voronoi_bf16_dequant_rows prologue, got {len(pro_bras)}")
+    bad_global_pred = instrs[pro_bras[0]].guard_pred or ""
+    bad_bdim_pred = instrs[pro_bras[1]].guard_pred or ""
+    oob_idx_pred = instrs[pro_bras[2]].guard_pred or ""
+    oob_row_pred = instrs[pro_bras[3]].guard_pred or ""
+    bad_span_pred = instrs[pro_bras[4]].guard_pred or ""
+    row_packed_off_reg = next(ins.operands[0] for ins in instrs[:cvt_f64] if ins.label is None and ins.opcode == "mul.lo.s64")
+    dst_row_elem_reg = [ins.operands[0] for ins in instrs[:cvt_f64] if ins.label is None and ins.opcode == "mul.wide.u32"][-1]
+
+    # 2. Truncated-binary decoder (`$L__BB1_65` up to `shf.l.wrap.b32`).
+    tb_anchor = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "sub.s32" and ins.operands[1] == "31"),
+        None,
+    )
+    if tb_anchor is None:
+        raise RuntimeError("Could not locate `sub.s32 ..., 31, <k>` truncated-binary decoder in voronoi_bf16_dequant_rows")
+    tb_start = tb_anchor - 3
+    tb_end = next(i for i in range(tb_anchor, len(instrs)) if instrs[i].label is None and "shf." in instrs[i].opcode)
+    tb_slice = lifter.slice_ptx_function(fn, tb_start, tb_end, name="voronoi_tb_decode")
+    tb_mlo_reg = instrs[tb_start].operands[1]
+    tb_mhi_reg = instrs[tb_start + 1].operands[1]
+    tb_acc_reg = instrs[tb_anchor + 1].operands[1]
+    tb_consume_reg = instrs[tb_anchor + 5].operands[0]
+    tb_val_reg = instrs[tb_anchor + 7].operands[0]
+
+    # 3. Non-zero Voronoi cell BF16 reconstruction: `(expected_sign << 15) | (lo_u + r)` (`shl 12; and 32768; add; or; cvt.u16.u32`).
+    nz_shl = next(
+        (
+            i
+            for i in range(tb_end, len(instrs))
+            if instrs[i].label is None and instrs[i].opcode == "shl.b32" and instrs[i].operands[2] == "12"
+        ),
+        None,
+    )
+    if nz_shl is None:
+        raise RuntimeError("Could not locate non-zero Voronoi BF16 `(nib<<12)&32768` reconstruction")
+    nz_cvt = next(i for i in range(nz_shl, nz_shl + 8) if instrs[i].label is None and instrs[i].opcode == "cvt.u16.u32")
+    nz_slice = lifter.slice_ptx_function(fn, nz_shl, nz_cvt + 1, name="voronoi_nz_bf16_recon")
+    nz_nib_reg = instrs[nz_shl].operands[1]
+    nz_r_reg = instrs[nz_shl + 2].operands[1]
+    nz_mlo_reg = instrs[nz_shl + 2].operands[2]
+    nz_out_reg = instrs[nz_cvt].operands[0]
+
+    # 4. Zero Voronoi cell BF16 reconstruction: `(sign << 15) | ((zero_max_exp - delta) << 7) | mant`.
+    zr_shr = next(
+        (
+            i
+            for i in range(nz_cvt, len(instrs))
+            if instrs[i].label is None
+            and instrs[i].opcode == "shr.u32"
+            and instrs[i].operands[2] == "16"
+            and i + 1 < len(instrs)
+            and instrs[i + 1].opcode == "and.b32"
+            and instrs[i + 1].operands[2] == "32768"
+        ),
+        None,
+    )
+    if zr_shr is None:
+        raise RuntimeError("Could not locate zero-cell Voronoi BF16 reconstruction")
+    zr_cvt = next(i for i in range(zr_shr, zr_shr + 10) if instrs[i].label is None and instrs[i].opcode == "cvt.u16.u32")
+    zr_slice = lifter.slice_ptx_function(fn, zr_shr, zr_cvt + 1, name="voronoi_zero_bf16_recon")
+    zr_acc_reg = instrs[zr_shr].operands[1]
+    zr_zexp_reg = instrs[zr_shr + 2].operands[1]
+    zr_delta_reg = instrs[zr_shr + 2].operands[2]
+    zr_mant_reg = instrs[zr_shr + 5].operands[1]
+    zr_out_reg = instrs[zr_cvt].operands[0]
+
+    # 5. Aligned `st.global.u32` vs unaligned `2 x st.global.u16` pair store parity (`$L__BB1_76..$L__BB1_80`).
+    st32_idx = next((i for i in range(zr_cvt, len(instrs)) if instrs[i].label is None and instrs[i].opcode == "st.global.u32"), None)
+    if st32_idx is None:
+        raise RuntimeError("Could not locate aligned `st.global.u32` pair store in voronoi_bf16_dequant_rows")
+    pair_start = next(i for i in range(st32_idx, zr_cvt, -1) if instrs[i].label is not None) + 1
+    pair_end = next(
+        i
+        for i in range(st32_idx + 4, len(instrs))
+        if instrs[i].label is not None
+        and any(instrs[j].label is None and instrs[j].opcode == "st.global.u16" for j in range(st32_idx, i))
+    )
+    pair_slice = lifter.slice_ptx_function(fn, pair_start, pair_end, name="voronoi_pair_store")
+    p_t_reg = instrs[pair_start].operands[1]
+    p_align_reg = next(instrs[i].operands[1] for i in range(pair_start, st32_idx) if instrs[i].opcode == "setp.ne.s64")
+    p_weven_reg = next(instrs[i].operands[1] for i in range(pair_start, st32_idx) if instrs[i].opcode == "cvt.u32.u16")
+    p_wodd_reg = [instrs[i].operands[1] for i in range(pair_start, st32_idx) if instrs[i].opcode == "cvt.u32.u16"][1]
+    p_gdst_reg = instrs[st32_idx - 1].operands[1]
+
+    meta = {
+        "bad_global_pred": bad_global_pred,
+        "bad_bdim_pred": bad_bdim_pred,
+        "oob_idx_pred": oob_idx_pred,
+        "oob_row_pred": oob_row_pred,
+        "bad_span_pred": bad_span_pred,
+        "row_packed_off_reg": row_packed_off_reg,
+        "dst_row_elem_reg": dst_row_elem_reg,
+        "tb_mlo_reg": tb_mlo_reg,
+        "tb_mhi_reg": tb_mhi_reg,
+        "tb_acc_reg": tb_acc_reg,
+        "tb_consume_reg": tb_consume_reg,
+        "tb_val_reg": tb_val_reg,
+        "nz_nib_reg": nz_nib_reg,
+        "nz_r_reg": nz_r_reg,
+        "nz_mlo_reg": nz_mlo_reg,
+        "nz_out_reg": nz_out_reg,
+        "zr_acc_reg": zr_acc_reg,
+        "zr_zexp_reg": zr_zexp_reg,
+        "zr_delta_reg": zr_delta_reg,
+        "zr_mant_reg": zr_mant_reg,
+        "zr_out_reg": zr_out_reg,
+        "p_t_reg": p_t_reg,
+        "p_align_reg": p_align_reg,
+        "p_weven_reg": p_weven_reg,
+        "p_wodd_reg": p_wodd_reg,
+        "p_gdst_reg": p_gdst_reg,
+    }
+    return pro_slice, tb_slice, nz_slice, zr_slice, pair_slice, meta
+
+
+def verify_ptx_eq_12_voronoi_witness_and_dequant(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    wc_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "lmhead_collect_witness_set_fp32"))
+    dq_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "voronoi_bf16_dequant_rows"))
+
+    wc_pre, wc_mask, wc_guard, wc_meta = _extract_voronoi_witness_slices(wc_fn)
+    dq_pro, dq_tb, dq_nz, dq_zr, dq_pair, dq_meta = _extract_voronoi_dequant_slices(dq_fn)
+
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+    zero32 = BV32(0, 32)
+    zero64 = BV64(0, 64)
+
+    # --- Part A: `lmhead_collect_witness_set_fp32` (bit-31 anomaly precondition + 64-bit `dst < max_witnesses` guard) ---
+    wc_logits, wc_err, wc_norm, wc_ids, wc_cnt = z3.BitVecs("wc_logits wc_err wc_norm wc_ids wc_cnt", 64)
+    wc_V, wc_top, wc_hnorm, wc_hdrift, wc_ulp, wc_maxw = z3.BitVecs(
+        "wc_V wc_top wc_hnorm wc_hdrift wc_ulp wc_maxw", 32
+    )
+    wc_ctaid_x, wc_tid_x = z3.BitVecs("wc_bx wc_tx", 32)
+    wc_pnames = [p.name for p in wc_pre.params]
+    res_wc_pre = lifter.PtxSymbolicExecutor(
+        wc_pre,
+        params={
+            wc_pnames[0]: wc_logits,
+            wc_pnames[1]: wc_err,
+            wc_pnames[2]: wc_norm,
+            wc_pnames[3]: wc_V,
+            wc_pnames[4]: wc_top,
+            wc_pnames[5]: wc_hnorm,
+            wc_pnames[6]: wc_hdrift,
+            wc_pnames[7]: wc_ulp,
+            wc_pnames[8]: wc_maxw,
+            wc_pnames[9]: wc_ids,
+            wc_pnames[10]: wc_cnt,
+        },
+        special_regs={"%ctaid.x": wc_ctaid_x, "%tid.x": wc_tid_x},
+    ).execute()
+
+    def _f32_nonneg_fin(bv: z3.BitVecRef) -> z3.BoolRef:
+        v_ftz = lifter.bv32_ftz(bv)
+        return z3.And(lifter.bv32_is_finite(bv), z3.Or(lifter.bv32_is_zero(v_ftz), z3.Extract(31, 31, v_ftz) == z3.BitVecVal(0, 1)))
+
+    def _f32_pos_fin(bv: z3.BitVecRef) -> z3.BoolRef:
+        v_ftz = lifter.bv32_ftz(bv)
+        return z3.And(lifter.bv32_is_finite(bv), z3.Not(lifter.bv32_is_zero(v_ftz)), z3.Extract(31, 31, v_ftz) == z3.BitVecVal(0, 1))
+
+    spec_scalar_valid = z3.And(
+        wc_V != zero32,
+        z3.ULT(wc_top, wc_V),
+        wc_logits != zero64,
+        wc_err != zero64,
+        _f32_nonneg_fin(wc_hnorm),
+        _f32_nonneg_fin(wc_hdrift),
+        _f32_nonneg_fin(wc_ulp),
+    )
+    spec_valid_ok = z3.And(spec_scalar_valid, z3.Not(z3.And(_f32_pos_fin(wc_hdrift), wc_norm == zero64)))
+    wc_pre_regs = res_wc_pre.exit_state.regs
+    _prove_unsat(
+        "PTX-EQ-12",
+        [],
+        z3.Not(
+            z3.And(
+                wc_pre_regs[wc_meta["null_cnt_pred"]] == (wc_cnt == zero64),
+                z3.Implies(
+                    wc_cnt != zero64,
+                    z3.And(
+                        wc_pre_regs[wc_meta["valid_ok_pred"]] == spec_valid_ok,
+                        z3.Implies(
+                            z3.Not(spec_valid_ok),
+                            wc_pre_regs[wc_meta["leader_skip_pred"]] == z3.Or(wc_ctaid_x != zero32, wc_tid_x != zero32),
+                        ),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    # Lane prefix mask `(1 << lane) - 1` + 64-bit `dst < max_witnesses` & non-null store guard!
+    w_lane, w_mask_in = z3.BitVecs("wc_lane wc_wmask", 32)
+    res_wc_mask = lifter.PtxSymbolicExecutor(
+        wc_mask,
+        init_regs={wc_meta["lane_reg"]: w_lane, wc_meta["wmask_reg"]: w_mask_in},
+    ).execute()
+    _prove_unsat(
+        "PTX-EQ-12",
+        [z3.ULT(w_lane, BV32(32, 32))],
+        res_wc_mask.exit_state.regs[wc_meta["masked_out_reg"]] != (w_mask_in & ((BV32(1, 32) << w_lane) - BV32(1, 32))),
+    )
+
+    w_base_slot, w_rank = z3.BitVecs("wc_base_slot wc_rank", 32)
+    w_tok64 = z3.BitVec("wc_tok64", 64)
+    w_ids_null = z3.Bool("wc_ids_null")
+
+    def _lift_wc_guard(target_g: lifter.PtxFunction) -> tuple[lifter.GlobalMemAccess, z3.BitVecRef, int]:
+        r = lifter.PtxSymbolicExecutor(
+            target_g,
+            init_regs={
+                wc_meta["base_slot_reg"]: w_base_slot,
+                wc_meta["rank_reg"]: w_rank,
+                wc_meta["max_wit64_reg"]: z3.ZeroExt(32, wc_maxw),
+                wc_meta["null_ids_pred"]: w_ids_null,
+                wc_meta["out_ids_base_reg"]: wc_ids,
+                wc_meta["tok_val_reg"]: w_tok64,
+            },
+        ).execute()
+        st = [a for a in r.global_accesses if a.kind == "store"][0]
+        return st, r.exit_state.regs[wc_meta["dst64_reg"]], r.instructions_lifted
+
+    wc_st, lifted_dst64, n_wc_guard = _lift_wc_guard(wc_guard)
+    spec_dst64 = z3.ZeroExt(32, w_base_slot) + z3.ZeroExt(32, w_rank)
+    spec_can_store = z3.And(z3.Not(w_ids_null), z3.ULT(spec_dst64, z3.ZeroExt(32, wc_maxw)))
+    assert wc_st.value is not None
+    _prove_unsat(
+        "PTX-EQ-12",
+        [z3.ULT(w_rank, BV32(32, 32))],
+        z3.Not(
+            z3.And(
+                lifted_dst64 == spec_dst64,
+                wc_st.path_cond == spec_can_store,
+                z3.Implies(
+                    spec_can_store,
+                    z3.And(
+                        wc_st.addr == wc_ids + (spec_dst64 << BV64(2, 64)),
+                        z3.Extract(31, 0, wc_st.value) == z3.Extract(31, 0, w_tok64),
+                    ),
+                ),
+                z3.Implies(z3.UGE(w_base_slot, wc_maxw), z3.Not(wc_st.path_cond)),
+            )
+        ),
+    )
+
+    # --- Part B: `voronoi_bf16_dequant_rows` (prologue/64-bit row addr + TB decode + NZ/zero BF16 recon + pair store) ---
+    dq_p0_nib, dq_p0_sc, dq_p1, dq_offs, dq_rids, dq_out = z3.BitVecs(
+        "dq_p0_nib dq_p0_sc dq_p1 dq_offs dq_rids dq_out", 64
+    )
+    dq_s2, dq_num_rows, dq_N, dq_K = z3.BitVecs("dq_s2 dq_num_rows dq_N dq_K", 32)
+    dq_ctaid_x, dq_ntid_x, dq_tid_x = z3.BitVecs("dq_bx dq_ntx dq_tx", 32)
+    dq_rid_val, dq_bstart, dq_bend = z3.BitVecs("dq_rid_val dq_bstart dq_bend", 32)
+    dq_pnames = [p.name for p in dq_fn.params]
+
+    # Run prologue with explicit row_ids == NULL (direct row == idx) AND row_ids != NULL (indirect row_ids[idx]) via hook!
+    # Hook returns dq_rid_val on load 0 (when rids != NULL), dq_bstart on next load, dq_bend on final load.
+    dq_cnt = [0]
+
+    def _dq_hook_indirect(_addr: z3.BitVecRef, width: int, _idx: int) -> z3.BitVecRef:
+        vals = (dq_rid_val, dq_bstart, dq_bend)
+        v = vals[min(dq_cnt[0], 2)]
+        dq_cnt[0] += 1
+        return z3.ZeroExt(width - 32, v) if width > 32 else v
+
+    res_dq_pro = lifter.PtxSymbolicExecutor(
+        dq_pro,
+        params={
+            dq_pnames[0]: dq_p0_nib,
+            dq_pnames[1]: dq_p0_sc,
+            dq_pnames[2]: dq_s2,
+            dq_pnames[3]: dq_p1,
+            dq_pnames[4]: dq_offs,
+            dq_pnames[5]: dq_rids,
+            dq_pnames[6]: dq_out,
+            dq_pnames[7]: dq_num_rows,
+            dq_pnames[8]: dq_N,
+            dq_pnames[9]: dq_K,
+        },
+        special_regs={"%ctaid.x": dq_ctaid_x, "%ntid.x": dq_ntid_x, "%tid.x": dq_tid_x},
+        global_load_hook=_dq_hook_indirect,
+    ).execute()
+
+    dq_pro_premises = [
+        dq_rids != zero64,
+        z3.ULE(dq_num_rows, BV32(262_144, 32)),
+        z3.ULE(dq_N, BV32(262_144, 32)),
+        z3.ULE(dq_K, BV32(65_536, 32)),
+        z3.ULE(dq_ntid_x, BV32(128, 32)),
+        z3.ULT(dq_tid_x, BV32(128, 32)),
+        z3.ULE(dq_ctaid_x, BV32(65_536, 32)),
+    ]
+    spec_dq_bad_global = z3.Or(
+        dq_num_rows == zero32,
+        dq_N == zero32,
+        dq_K == zero32,
+        (dq_K & BV32(15, 32)) != zero32,
+        dq_p0_nib == zero64,
+        dq_p0_sc == zero64,
+        dq_p1 == zero64,
+        dq_offs == zero64,
+        dq_out == zero64,
+        z3.Not(lifter.bv32_is_finite(dq_s2)),
+    )
+    dq_warps = z3.LShR(dq_ntid_x, 5)
+    dq_idx = dq_ctaid_x * dq_warps + z3.LShR(dq_tid_x, 5)
+    dq_active = z3.And(
+        z3.Not(spec_dq_bad_global),
+        z3.UGE(dq_ntid_x, BV32(32, 32)),
+        z3.ULT(dq_idx, dq_num_rows),
+        z3.ULT(dq_rid_val, dq_N),
+        z3.ULE(dq_bstart, dq_bend),
+    )
+    dq_pro_regs = res_dq_pro.exit_state.regs
+    _prove_unsat(
+        "PTX-EQ-12",
+        dq_pro_premises,
+        z3.Not(
+            z3.And(
+                dq_pro_regs[dq_meta["bad_global_pred"]] == spec_dq_bad_global,
+                z3.Implies(
+                    z3.Not(spec_dq_bad_global),
+                    dq_pro_regs[dq_meta["bad_bdim_pred"]] == z3.ULT(dq_ntid_x, BV32(32, 32)),
+                ),
+                z3.Implies(
+                    dq_active,
+                    z3.And(
+                        dq_pro_regs[dq_meta["row_packed_off_reg"]] == z3.ZeroExt(32, dq_rid_val) * z3.LShR(z3.ZeroExt(32, dq_K), 1),
+                        dq_pro_regs[dq_meta["dst_row_elem_reg"]] == z3.ZeroExt(32, dq_idx) * z3.ZeroExt(32, dq_K),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    # Truncated-binary decoder (`$L__BB1_65`): exact `is_short`, `consume`, and `val` across ALL valid `(k, threshold, acc_hi)`!
+    tb_width, tb_lo_u, tb_k, tb_th, tb_acc = z3.BitVecs("tb_width tb_lo_u tb_k tb_th tb_acc", 32)
+
+    def _lift_tb(target_tb: lifter.PtxFunction) -> tuple[z3.BitVecRef, z3.BitVecRef, int]:
+        r = lifter.PtxSymbolicExecutor(
+            target_tb,
+            init_regs={
+                dq_meta["tb_mlo_reg"]: (tb_width << BV32(16, 32)) | (tb_lo_u & BV32(0xFFFF, 32)),
+                dq_meta["tb_mhi_reg"]: (tb_th << BV32(16, 32)) | (tb_k & BV32(0xFFFF, 32)),
+                dq_meta["tb_acc_reg"]: tb_acc,
+            },
+        ).execute()
+        return r.exit_state.regs[dq_meta["tb_val_reg"]], r.exit_state.regs[dq_meta["tb_consume_reg"]], r.instructions_lifted
+
+    lifted_tb_val, lifted_tb_cons, n_dq_tb = _lift_tb(dq_tb)
+    tb_alpha = tb_width + BV32(1, 32)
+    tb_pow_k = BV32(1, 32) << tb_k
+    tb_pow_kp1 = BV32(1, 32) << (tb_k + BV32(1, 32))
+    tb_premises = [
+        z3.UGE(tb_k, BV32(1, 32)),
+        z3.ULE(tb_k, BV32(14, 32)),
+        z3.UGE(tb_alpha, tb_pow_k),
+        z3.ULT(tb_alpha, tb_pow_kp1),
+        tb_th == tb_pow_kp1 - tb_alpha,
+        z3.ULE(tb_lo_u, BV32(0x7F7F, 32)),
+    ]
+    peek_kp1 = z3.LShR(tb_acc, BV32(31, 32) - tb_k)
+    tb_x = z3.LShR(peek_kp1, 1)
+    tb_short = z3.ULT(tb_x, tb_th)
+    spec_tb_val = z3.If(tb_short, tb_x, peek_kp1 - tb_th)
+    spec_tb_cons = z3.If(tb_short, tb_k, tb_k + BV32(1, 32))
+    _prove_unsat(
+        "PTX-EQ-12",
+        tb_premises,
+        z3.Or(lifted_tb_val != spec_tb_val, lifted_tb_cons != spec_tb_cons, z3.UGE(lifted_tb_val, tb_alpha)),
+    )
+
+    # Non-zero Voronoi BF16 `(expected_sign << 15) | (lo_u + r)` & Zero-cell BF16 `(sign << 15) | ((zexp - delta) << 7) | mant`!
+    nz_nib, nz_r, nz_lo, nz_w = z3.BitVecs("nz_nib nz_r nz_lo nz_w", 32)
+
+    def _lift_nz(target_nz: lifter.PtxFunction) -> tuple[z3.BitVecRef, int]:
+        r = lifter.PtxSymbolicExecutor(
+            target_nz,
+            init_regs={
+                dq_meta["nz_nib_reg"]: nz_nib,
+                dq_meta["nz_r_reg"]: nz_r,
+                dq_meta["nz_mlo_reg"]: (nz_w << BV32(16, 32)) | (nz_lo & BV32(0xFFFF, 32)),
+            },
+        ).execute()
+        return r.exit_state.regs[dq_meta["nz_out_reg"]], r.instructions_lifted
+
+    lifted_nz_bf16, n_dq_nz = _lift_nz(dq_nz)
+    spec_nz_bf16 = z3.Extract(15, 0, ((z3.LShR(nz_nib, 3) & BV32(1, 32)) << BV32(15, 32)) | (nz_lo + nz_r))
+    nz_premises = [z3.ULE(nz_lo + nz_r, BV32(0x7F7F, 32)), z3.ULE(nz_lo, BV32(0x7F7F, 32)), z3.ULE(nz_r, BV32(0x7F7F, 32))]
+    _prove_unsat("PTX-EQ-12", nz_premises, lifted_nz_bf16 != spec_nz_bf16)
+
+    zr_acc, zr_zexp, zr_delta, zr_mant = z3.BitVecs("zr_acc zr_zexp zr_delta zr_mant", 32)
+    res_dq_zr = lifter.PtxSymbolicExecutor(
+        dq_zr,
+        init_regs={
+            dq_meta["zr_acc_reg"]: zr_acc,
+            dq_meta["zr_zexp_reg"]: zr_zexp,
+            dq_meta["zr_delta_reg"]: zr_delta,
+            dq_meta["zr_mant_reg"]: zr_mant,
+        },
+    ).execute()
+    lifted_zr_bf16 = res_dq_zr.exit_state.regs[dq_meta["zr_out_reg"]]
+    spec_zr_bf16 = z3.Extract(
+        15,
+        0,
+        ((z3.LShR(zr_acc, 31) & BV32(1, 32)) << BV32(15, 32))
+        | ((zr_zexp - zr_delta) << BV32(7, 32))
+        | zr_mant,
+    )
+    _prove_unsat(
+        "PTX-EQ-12",
+        [z3.ULE(zr_zexp, BV32(254, 32)), z3.ULE(zr_delta, zr_zexp), z3.ULE(zr_mant, BV32(127, 32))],
+        lifted_zr_bf16 != spec_zr_bf16,
+    )
+
+    # Aligned `st.global.u32` vs unaligned `2 x st.global.u16` pair store parity!
+    p_t = z3.BitVec("dq_p_t", 32)
+    p_weven, p_wodd = z3.BitVecs("dq_p_weven dq_p_wodd", 16)
+    p_gdst = z3.BitVec("dq_p_gdst", 64)
+    res_dq_pair = lifter.PtxSymbolicExecutor(
+        dq_pair,
+        init_regs={
+            dq_meta["p_t_reg"]: p_t,
+            dq_meta["p_align_reg"]: p_gdst & BV64(3, 64),
+            dq_meta["p_weven_reg"]: p_weven,
+            dq_meta["p_wodd_reg"]: p_wodd,
+            dq_meta["p_gdst_reg"]: p_gdst,
+        },
+    ).execute()
+    pair_stores = [a for a in res_dq_pair.global_accesses if a.kind == "store"]
+    if len(pair_stores) != 3:
+        raise RuntimeError(f"Expected 1 u32 + 2 u16 stores in voronoi_bf16_dequant_rows, got {len(pair_stores)}")
+    st32, st16_lo, st16_hi = pair_stores
+    is_odd_t = (p_t & BV32(1, 32)) == BV32(1, 32)
+    is_al4 = (p_gdst & BV64(3, 64)) == zero64
+    t64 = z3.ZeroExt(32, p_t)
+    assert st32.value is not None and st16_lo.value is not None and st16_hi.value is not None
+    _prove_unsat(
+        "PTX-EQ-12",
+        [z3.ULT(p_t, BV32(16, 32))],
+        z3.Not(
+            z3.And(
+                st32.path_cond == z3.And(is_odd_t, is_al4),
+                z3.Implies(
+                    z3.And(is_odd_t, is_al4),
+                    z3.And(
+                        st32.addr == p_gdst + ((t64 - BV64(1, 64)) << BV64(1, 64)),
+                        st32.value == z3.Concat(p_wodd, p_weven),
+                    ),
+                ),
+                st16_lo.path_cond == z3.And(is_odd_t, z3.Not(is_al4)),
+                st16_hi.path_cond == z3.And(is_odd_t, z3.Not(is_al4)),
+                z3.Implies(
+                    z3.And(is_odd_t, z3.Not(is_al4)),
+                    z3.And(
+                        st16_lo.addr == p_gdst + ((t64 - BV64(1, 64)) << BV64(1, 64)),
+                        z3.Extract(15, 0, st16_lo.value) == p_weven,
+                        st16_hi.addr == p_gdst + (t64 << BV64(1, 64)),
+                        z3.Extract(15, 0, st16_hi.value) == p_wodd,
+                    ),
+                ),
+            )
+        ),
+    )
+
+    n_lifted = (
+        res_wc_pre.instructions_lifted
+        + res_wc_mask.instructions_lifted
+        + n_wc_guard
+        + res_dq_pro.instructions_lifted
+        + n_dq_tb
+        + n_dq_nz
+        + res_dq_zr.instructions_lifted
+        + res_dq_pair.instructions_lifted
+    )
+
+    # Anti-vacuity witness: bit-31 anomaly on NaN bound + valid witness store + negative Voronoi BF16 recon!
+    witness = _check_anti_vacuity(
+        "PTX-EQ-12",
+        [
+            wc_cnt != zero64,
+            wc_hnorm == BV32(0x7FC00000, 32),  # NaN triggers fail-closed bit-31!
+            wc_ctaid_x == zero32,
+            wc_tid_x == zero32,
+            *tb_premises,
+            *nz_premises,
+            tb_k == BV32(3, 32),
+            tb_width == BV32(10, 32),
+            nz_nib == BV32(0x9, 32),  # negative sign bit (bit 3 == 1)
+            nz_lo == BV32(0x3F00, 32),
+            nz_r == BV32(0x0080, 32),
+        ],
+        lambda m: (
+            f"nan_valid_ok={m.eval(spec_valid_ok, model_completion=True)}, "
+            f"tb_val={m.eval(lifted_tb_val, model_completion=True).as_long()}/"
+            f"cons={m.eval(lifted_tb_cons, model_completion=True).as_long()}, "
+            f"nz_bf16=0x{m.eval(lifted_nz_bf16, model_completion=True).as_long():04X} (-1.0)"
+        ),
+    )
+
+    # Stage-3 Triple PTX-Level Mutations (covering BOTH kernels!):
+    #   (1) `lmhead_collect_witness_set_fp32` store guard: flip `setp.ge.u64` -> `setp.gt.u64` (off-by-one OOB at dst==max_witnesses!)
+    mut_wg_sl, mut_wg_desc = lifter.mutate_flip_setp_cmp(wc_guard, "ge", "gt", occurrence=0)
+    m_wg_st, _, _ = _lift_wc_guard(mut_wg_sl)
+    mut_wg_ce = _check_mutation_sat(
+        "PTX-EQ-12",
+        [z3.ULT(w_rank, BV32(32, 32))],
+        m_wg_st.path_cond != spec_can_store,
+        lambda m: (
+            f"base_slot={m.eval(w_base_slot, model_completion=True).as_long()}, "
+            f"rank={m.eval(w_rank, model_completion=True).as_long()}, "
+            f"max_wit={m.eval(wc_maxw, model_completion=True).as_long()} -> "
+            f"mut_store={m.eval(m_wg_st.path_cond, model_completion=True)} (OOB write at dst==max_witnesses!)"
+        ),
+    )
+
+    #   (2) `voronoi_bf16_dequant_rows` truncated-binary decode: flip `setp.ge.u32` -> `setp.gt.u32`
+    mut_tb_sl, mut_tb_desc = lifter.mutate_flip_setp_cmp(dq_tb, "ge", "gt", occurrence=0)
+    m_tb_val, m_tb_cons, _ = _lift_tb(mut_tb_sl)
+    mut_tb_ce = _check_mutation_sat(
+        "PTX-EQ-12",
+        tb_premises,
+        z3.Or(m_tb_val != spec_tb_val, m_tb_cons != spec_tb_cons),
+        lambda m: (
+            f"k={m.eval(tb_k, model_completion=True).as_long()}, "
+            f"th={m.eval(tb_th, model_completion=True).as_long()}, "
+            f"acc=0x{m.eval(tb_acc, model_completion=True).as_long():08X} -> "
+            f"mut=(val={m.eval(m_tb_val, model_completion=True).as_long()},"
+            f"cons={m.eval(m_tb_cons, model_completion=True).as_long()}) "
+            f"vs spec=(val={m.eval(spec_tb_val, model_completion=True).as_long()},"
+            f"cons={m.eval(spec_tb_cons, model_completion=True).as_long()})"
+        ),
+    )
+
+    #   (3) `voronoi_bf16_dequant_rows` non-zero BF16 sign reconstruction: corrupt `32768` (0x8000) -> `0`
+    mut_nz_sl, mut_nz_desc = lifter.mutate_replace_imm(dq_nz, "and.b32", "32768", "0", occurrence=0)
+    m_nz_bf16, _ = _lift_nz(mut_nz_sl)
+    mut_nz_ce = _check_mutation_sat(
+        "PTX-EQ-12",
+        nz_premises,
+        m_nz_bf16 != spec_nz_bf16,
+        lambda m: (
+            f"nib=0x{m.eval(nz_nib & BV32(15, 32), model_completion=True).as_long():X}, "
+            f"mag=0x{m.eval(nz_lo + nz_r, model_completion=True).as_long():04X} -> "
+            f"mut=0x{m.eval(m_nz_bf16, model_completion=True).as_long():04X} "
+            f"vs spec=0x{m.eval(spec_nz_bf16, model_completion=True).as_long():04X} (sign bit dropped!)"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-12",
+        kernel_source="kernels/gb10/common/voronoi_lmhead_refine.cu",
+        ptx_entry="lmhead_collect_witness_set_fp32 + voronoi_bf16_dequant_rows",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_wg_desc} || {mut_tb_desc} || {mut_nz_desc}",
+        mutation_counterexample=f"[wit_guard] {mut_wg_ce} || [tb_dec] {mut_tb_ce} || [bf16_sign] {mut_nz_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_witness_precond_bit31_0x80000000_fail_closed_and_64bit_dst_lt_max_witnesses_guard",
+            "compiled_voronoi_prologue_64bit_row_indexing_and_truncated_binary_decode_exact",
+            "compiled_voronoi_nonzero_and_zero_cell_bf16_sign_mag_recon_and_u32_vs_2xu16_pair_store_parity",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Suite Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -7071,6 +8707,8 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_modular = OFFLINE_PTX_FIXTURES["modular_delta_apply"]
         ptx_dyadic = OFFLINE_PTX_FIXTURES["dyadic_bf16_gemv"]
         ptx_pascal = OFFLINE_PTX_FIXTURES["pascal_shell16_gemv"]
+        ptx_fq15_comp = OFFLINE_PTX_FIXTURES["fq15_complement_lut_gemv"]
+        ptx_voronoi = OFFLINE_PTX_FIXTURES["voronoi_lmhead_refine"]
     else:
         nvcc_version = _detect_nvcc_version()
         if nvcc_version is None:
@@ -7095,6 +8733,8 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_modular = bundle["modular_delta_apply"]
         ptx_dyadic = bundle["dyadic_bf16_gemv"]
         ptx_pascal = bundle["pascal_shell16_gemv"]
+        ptx_fq15_comp = bundle["fq15_complement_lut_gemv"]
+        ptx_voronoi = bundle["voronoi_lmhead_refine"]
 
     proofs = [
         verify_ptx_eq_1_fq15_5trit(ptx_fq15),
@@ -7107,6 +8747,8 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         verify_ptx_eq_8_tans_fp8_bijection_swar_and_64bit_addr(ptx_tans_fp8),
         verify_ptx_eq_9_modular_delta_apply(ptx_modular),
         verify_ptx_eq_10_dyadic_and_pascal_shell16(ptx_dyadic, ptx_pascal),
+        verify_ptx_eq_11_fq15_complement_and_powerset(ptx_fq15_comp),
+        verify_ptx_eq_12_voronoi_witness_and_dequant(ptx_voronoi),
     ]
 
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)

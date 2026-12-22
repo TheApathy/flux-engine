@@ -689,6 +689,27 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "dyadic_bf16_reconstruct_exact",
         ),
     ),
+    # Wave 4A Book-of-Proof zero-spill kernels:
+    # - FQ15 Complement-Quotient Subset-Tree LUT + Inclusion-Exclusion Power-Set LUT GEMV (49,024 B smem)
+    KernelContract(
+        rel_path="kernels/gb10/common/fq15_complement_lut_gemv.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "fq15_complement_base3_gemv_bf16",
+            "fq15_complement_base3_gemv_fp32out",
+            "fq15_powerset_1bit_gemv_bf16",
+        ),
+    ),
+    # - 0-SMEM Voronoi LM-Head witness collector + selective-row exact BF16 decode & fused GEMV
+    KernelContract(
+        rel_path="kernels/gb10/common/voronoi_lmhead_refine.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "lmhead_collect_witness_set_fp32",
+            "voronoi_bf16_dequant_rows",
+            "voronoi_bf16_decode_rows_gemv_fp32",
+        ),
+    ),
 )
 
 PLAIN_FP8_MMA_RE = re.compile(

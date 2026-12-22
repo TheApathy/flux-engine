@@ -27,6 +27,8 @@ EXPECTED_THEOREMS = (
     "PTX-EQ-8",
     "PTX-EQ-9",
     "PTX-EQ-10",
+    "PTX-EQ-11",
+    "PTX-EQ-12",
 )
 EXPECTED_SOURCES = (
     "kernels/gb10/deepseek-v4.1/cb3/fq15_ternary_moe.cu",
@@ -43,6 +45,8 @@ EXPECTED_SOURCES = (
     "kernels/gb10/common/dyadic_bf16_gemv.cu",
     "kernels/gb10/common/pascal_shell16_gemv.cu",
     "crates/atlas-quant/src/proof_codecs.rs",
+    "kernels/gb10/common/fq15_complement_lut_gemv.cu",
+    "kernels/gb10/common/voronoi_lmhead_refine.cu",
 )
 
 
@@ -51,12 +55,12 @@ class PtxFunctionalEquivTests(unittest.TestCase):
         self.assertEqual(payload["suite"], "sm121a-ptx-z3-functional-equivalence")
         self.assertEqual(payload["mode"], expected_mode)
         self.assertEqual(payload["arch"], "sm_121a")
-        self.assertEqual(payload["theorems_proved"], 10)
-        self.assertEqual(payload["theorems_total"], 10)
+        self.assertEqual(payload["theorems_proved"], 12)
+        self.assertEqual(payload["theorems_total"], 12)
         self.assertTrue(payload["all_non_vacuous"])
         self.assertTrue(payload["all_proved"])
         self.assertTrue(payload["all_mutations_caught"])
-        self.assertGreaterEqual(int(payload["total_ptx_instructions_lifted"]), 1500)
+        self.assertGreaterEqual(int(payload["total_ptx_instructions_lifted"]), 1900)
 
         proofs = payload["proofs"]
         assert isinstance(proofs, list)
@@ -180,7 +184,7 @@ print("OK")
         )
         self.assertEqual(proc.stdout.strip(), "OK")
 
-    def test_offline_selftest_proves_all_ten_theorems_and_json_attestation(self) -> None:
+    def test_offline_selftest_proves_all_twelve_theorems_and_json_attestation(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(VERIFIER_SCRIPT), "--offline-selftest", "--json"],
             capture_output=True,
@@ -197,7 +201,7 @@ print("OK")
         self._assert_attestation_valid(payload, expected_mode="offline-selftest")
 
     @unittest.skipUnless(NVCC_BIN.is_file(), "CUDA nvcc not available on host")
-    def test_live_nvcc_sm121a_proves_all_ten_theorems(self) -> None:
+    def test_live_nvcc_sm121a_proves_all_twelve_theorems(self) -> None:
         proc = subprocess.run(
             [sys.executable, "-B", str(VERIFIER_SCRIPT), "--json"],
             capture_output=True,

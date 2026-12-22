@@ -18,6 +18,7 @@ use super::policy::{
 };
 use crate::layer::ForwardContext;
 use crate::layers::ops;
+use crate::weight_map::tans_prefill_bridge::{PrefillDequantRoute, select_lossless_route};
 
 impl DenseFfnLayer {
     /// N-token prefill: GEMM for all projections.
@@ -86,6 +87,129 @@ impl DenseFfnLayer {
                 inter,
                 stream,
             )?;
+            self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
+            return Ok(());
+        }
+
+        // Zero-duplicate-VRAM lossless `tANS-BF16` prefill dispatch: active only when raw
+        // `bf16_weights` were released (`None`) and both `tans_bf16_weights` and the shared
+        // `tans_prefill_scratch` slab are installed. Default OFF (`tans_bf16_weights == None`)
+        // leaves all existing prefill paths 100% untouched.
+        if self.bf16_weights.is_none()
+            && let (Some(tans_w), Some(scratch)) =
+                (&self.tans_bf16_weights, &self.tans_prefill_scratch)
+        {
+            let h_usize = ctx.config.hidden_size;
+            let inter_usize = ctx.config.intermediate_size;
+            ensure!(
+                num_tokens > 0,
+                "DenseFfnLayer tANS-BF16 prefill num_tokens must be > 0"
+            );
+            ensure!(
+                tans_w.gate_proj.n == inter_usize
+                    && tans_w.gate_proj.k == h_usize
+                    && tans_w.up_proj.n == inter_usize
+                    && tans_w.up_proj.k == h_usize
+                    && tans_w.down_proj.n == h_usize
+                    && tans_w.down_proj.k == inter_usize,
+                "DenseFfnLayer tANS-BF16 weight shape mismatch for hidden={h_usize}, inter={inter_usize}"
+            );
+
+            let output = ctx.buffers.moe_output();
+            if select_lossless_route(num_tokens) == PrefillDequantRoute::DirectDecodeGemv
+                && self.tans_bf16_gemv_k.0 != 0
+            {
+                tans_w.gate_proj.gemv_bf16_batched(
+                    ctx.gpu,
+                    self.tans_bf16_gemv_k,
+                    input,
+                    gate_out,
+                    num_tokens,
+                    stream,
+                )?;
+                tans_w.up_proj.gemv_bf16_batched(
+                    ctx.gpu,
+                    self.tans_bf16_gemv_k,
+                    input,
+                    up_out,
+                    num_tokens,
+                    stream,
+                )?;
+                ops::silu_mul(
+                    ctx.gpu,
+                    self.act_mul,
+                    gate_out,
+                    up_out,
+                    gate_out,
+                    act_elems,
+                    stream,
+                )?;
+                tans_w.down_proj.gemv_bf16_batched(
+                    ctx.gpu,
+                    self.tans_bf16_gemv_k,
+                    gate_out,
+                    output,
+                    num_tokens,
+                    stream,
+                )?;
+                self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
+                return Ok(());
+            }
+
+            if !ops::cublas_gemm_enabled() {
+                ensure!(
+                    self.dense_gemm_bf16_k.0 != 0,
+                    "DenseFfnLayer tANS-BF16 prefill requires dense_gemm_bf16 kernel (or ATLAS_CUBLAS_GEMM=1)"
+                );
+            }
+            scratch.prefill_tans_bf16_with(ctx.gpu, &tans_w.gate_proj, stream, |staged_gate| {
+                ops::dense_gemm_routed(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    input,
+                    &staged_gate,
+                    gate_out,
+                    m,
+                    inter,
+                    h,
+                    stream,
+                )
+            })?;
+            scratch.prefill_tans_bf16_with(ctx.gpu, &tans_w.up_proj, stream, |staged_up| {
+                ops::dense_gemm_routed(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    input,
+                    &staged_up,
+                    up_out,
+                    m,
+                    inter,
+                    h,
+                    stream,
+                )
+            })?;
+            ops::silu_mul(
+                ctx.gpu,
+                self.act_mul,
+                gate_out,
+                up_out,
+                gate_out,
+                act_elems,
+                stream,
+            )?;
+            scratch.prefill_tans_bf16_with(ctx.gpu, &tans_w.down_proj, stream, |staged_down| {
+                ops::dense_gemm_routed(
+                    ctx.gpu,
+                    self.dense_gemm_bf16_k,
+                    gate_out,
+                    &staged_down,
+                    output,
+                    m,
+                    h,
+                    inter,
+                    stream,
+                )
+            })?;
             self.apply_down_proj_eym(ctx.gpu, gate_out, output, num_tokens, stream)?;
             return Ok(());
         }

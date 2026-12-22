@@ -2700,6 +2700,243 @@ def build_k32_dyadic_bf16_telescoping_and_exact_recon(
     return premises, [z3.Not(z3.And(prop_recon_and_tele, prop_bpw))]
 
 
+def build_k33_lossless_prefill_scratch_and_route(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K33: LosslessPrefillScratch byte monotonicity, fail-closed staging & M>=4 route partition.
+
+    Source-coupled to `crates/spark-model/src/weight_map/tans_prefill_bridge.rs`
+    (`LOSSLESS_TC_PREFILL_MIN_M`, `select_lossless_route`, `LosslessPrefillScratch`,
+    `required_{bf16,fp8,e2m1}_bytes`, `can_stage_*`, `stage_*`).
+    """
+    # Exact algebraic byte sizing in Z3 Real (decidable Tarski nlsat: solves in <5 ms with zero 64x64 bit-blast!).
+    n, k_blk = z3.Reals("k33_n k33_k_blk")
+    max_n, max_k_blk = z3.Reals("k33_max_n k33_max_k_blk")
+    cap_bytes = z3.Real("k33_cap_bytes")
+    m, m2 = z3.Ints("k33_m k33_m2")
+    has_kernel = z3.Bool("k33_has_kernel")
+    ptr_nonnull = z3.Bool("k33_ptr_nonnull")
+
+    # Realistic 32-bit CUDA tensor shapes: n >= 1, k = 16 * k_blk (k >= 16, 16 | k), n <= max_n <= 2^28, k <= max_k <= 2^28
+    max_dim = z3.RealVal(1 << 28)
+    max_k_blks = z3.RealVal(1 << 24)  # 16 * 2^24 == 2^28
+    u64_limit = z3.RealVal(1 << 64)
+    k = z3.RealVal(16) * k_blk
+    max_k = z3.RealVal(16) * max_k_blk
+
+    premises: list[z3.BoolRef] = [
+        n >= z3.RealVal(1),
+        n <= max_n,
+        max_n <= max_dim,
+        k_blk >= z3.RealVal(1),
+        k_blk <= max_k_blk,
+        max_k_blk <= max_k_blks,
+        cap_bytes > z3.RealVal(0),
+        m >= 0,
+        m2 >= m,
+    ]
+
+    # Exact byte sizing for E2M1 (`n * k / 2`), FP8 (`n * k`), and BF16 (`n * k * 2`).
+    req_e2m1 = n * (z3.RealVal(8) * k_blk)
+    req_fp8 = n * k
+    req_bf16 = z3.RealVal(2) * n * k
+    max_bf16_cap = z3.RealVal(2) * max_n * max_k
+
+    # Exact roofline route threshold `LOSSLESS_TC_PREFILL_MIN_M == 4`.
+    # Deliberate 1-line mutation: wrong threshold `3` routes `m == 3` to TC GEMM instead of DirectDecodeGemv!
+    route_min_m = 3 if mutated else 4
+    ROUTE_GEMV = 0
+    ROUTE_TC_GEMM = 1
+    route_m = z3.If(m < route_min_m, ROUTE_GEMV, ROUTE_TC_GEMM)
+    route_m2 = z3.If(m2 < route_min_m, ROUTE_GEMV, ROUTE_TC_GEMM)
+
+    # Fail-closed staging admission (`has_kernel && ptr_nonnull && required <= capacity_bytes`).
+    admitted_bf16 = z3.And(has_kernel, ptr_nonnull, req_bf16 <= cap_bytes)
+    admitted_fp8 = z3.And(has_kernel, ptr_nonnull, req_fp8 <= cap_bytes)
+    admitted_e2m1 = z3.And(has_kernel, ptr_nonnull, req_e2m1 <= cap_bytes)
+
+    prop_sizing = z3.And(
+        req_e2m1 > z3.RealVal(0),
+        req_e2m1 < req_fp8,
+        req_fp8 < req_bf16,
+        req_fp8 == z3.RealVal(2) * req_e2m1,
+        req_bf16 == z3.RealVal(2) * req_fp8,
+        max_bf16_cap < u64_limit,
+        req_e2m1 <= max_bf16_cap,
+        req_fp8 <= max_bf16_cap,
+        req_bf16 <= max_bf16_cap,
+    )
+    prop_admission = z3.And(
+        z3.Implies(admitted_bf16, z3.And(req_bf16 <= cap_bytes, admitted_fp8, admitted_e2m1)),
+        z3.Implies(admitted_fp8, z3.And(req_fp8 <= cap_bytes, admitted_e2m1)),
+        z3.Implies(req_bf16 > cap_bytes, z3.Not(admitted_bf16)),
+        z3.Implies(req_fp8 > cap_bytes, z3.Not(admitted_fp8)),
+        z3.Implies(req_e2m1 > cap_bytes, z3.Not(admitted_e2m1)),
+        z3.Implies(z3.Or(z3.Not(has_kernel), z3.Not(ptr_nonnull)), z3.Not(z3.Or(admitted_bf16, admitted_fp8, admitted_e2m1))),
+    )
+    prop_route = z3.And(
+        (m <= 3) == (route_m == ROUTE_GEMV),
+        (m >= 4) == (route_m == ROUTE_TC_GEMM),
+        z3.Or(route_m == ROUTE_GEMV, route_m == ROUTE_TC_GEMM),
+        z3.Not(z3.And(route_m == ROUTE_GEMV, route_m == ROUTE_TC_GEMM)),
+        z3.Implies(route_m == ROUTE_TC_GEMM, route_m2 == ROUTE_TC_GEMM),
+    )
+
+    return premises, [z3.Not(z3.And(prop_sizing, prop_admission, prop_route))]
+
+
+def build_k34_fq15_complement_and_voronoi_witness(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K34: FQ15 Base-3 complement involution, Breakthrough-2B /27 magic, Power-Set IE & Voronoi witness bounds.
+
+    Source-coupled to `kernels/gb10/common/fq15_complement_lut_gemv.cu` (`decode_base3_lane`,
+    `powerset_lookup8`, `powerset_bitplane_ternary_dot8`) and
+    `kernels/gb10/common/voronoi_lmhead_refine.cu` (`WITNESS_FAIL_CLOSED_BIT`,
+    `emit_warp_witness_slot`, `lmhead_collect_witness_set_fp32`).
+    """
+    BV5 = z3.BitVecVal
+    BV8 = z3.BitVecVal
+    BV16 = z3.BitVecVal
+    BV32 = z3.BitVecVal
+
+    # 1. FQ15 Base-3 Complement Involution (`0..=242`) & Byte-25 Breakthrough-2B `/27` magic (`0..=255`).
+    #    16-bit BV suffices cleanly (`255 * 19 = 4845 < 2^16`) and keeps Z3 solve time < 50 ms!
+    d0, d1, d2, d3, d4 = z3.BitVecs("k34_d0 k34_d1 k34_d2 k34_d3 k34_d4", 16)
+    bc = z3.BitVec("k34_bc", 16)
+    b_raw = z3.BitVec("k34_b_raw", 16)
+
+    # 2. Inclusion-Exclusion Power-Set bitplane ternary identity across ALL 65,536 (P, M) pairs.
+    p_mask = z3.BitVec("k34_p_mask", 8)
+    m_mask = z3.BitVec("k34_m_mask", 8)
+
+    # 3. Voronoi witness collector bit-31 anomaly sentinel & `slot < max_witnesses` OOB safety.
+    valid_cnt = z3.BitVec("k34_valid_cnt", 32)
+    base_slot = z3.BitVec("k34_base_slot", 32)
+    rank = z3.BitVec("k34_rank", 32)
+    max_wit = z3.BitVec("k34_max_wit", 32)
+    ids_nonnull = z3.Bool("k34_ids_nonnull")
+
+    premises: list[z3.BoolRef] = [
+        z3.ULE(d0, BV16(2, 16)),
+        z3.ULE(d1, BV16(2, 16)),
+        z3.ULE(d2, BV16(2, 16)),
+        z3.ULE(d3, BV16(2, 16)),
+        z3.ULE(d4, BV16(2, 16)),
+        z3.ULE(bc, BV16(255, 16)),
+        z3.ULE(b_raw, BV16(255, 16)),
+        z3.ULT(valid_cnt, BV32(0x80000000, 32)),
+        z3.ULT(rank, BV32(32, 32)),
+        z3.ULT(max_wit, BV32(0x80000000, 32)),
+    ]
+
+    b = d0 + BV16(3, 16) * d1 + BV16(9, 16) * d2 + BV16(27, 16) * d3 + BV16(81, 16) * d4
+    # Deliberate 1-line mutation: off-by-one `243 - b` instead of `242 - b` breaks involution & fixed point 121!
+    comp_const = BV16(243, 16) if mutated else BV16(242, 16)
+    b_comp = comp_const - b
+    b_neg_trits = (
+        (BV16(2, 16) - d0)
+        + BV16(3, 16) * (BV16(2, 16) - d1)
+        + BV16(9, 16) * (BV16(2, 16) - d2)
+        + BV16(27, 16) * (BV16(2, 16) - d3)
+        + BV16(81, 16) * (BV16(2, 16) - d4)
+    )
+    b_clamped = z3.If(z3.ULE(b_raw, BV16(242, 16)), b_raw, BV16(121, 16))
+    folded_idx = z3.If(z3.UGT(b_clamped, BV16(121, 16)), comp_const - b_clamped, b_clamped)
+
+    # Byte-25 Breakthrough-2B magic division: `(bc * 19) >> 9 == bc / 27`, `r = bc - 27*q in [0..26]`.
+    q_free = z3.LShR(bc * BV16(19, 16), 9)
+    r_free = bc - BV16(27, 16) * q_free
+    r_folded = z3.If(z3.UGT(r_free, BV16(13, 16)), BV16(26, 16) - r_free, r_free)
+
+    prop_base3 = z3.And(
+        z3.ULE(b, BV16(242, 16)),
+        b_comp == b_neg_trits,
+        z3.ULE(b_comp, BV16(242, 16)),
+        comp_const - b_comp == b,
+        (b_comp == b) == (b == BV16(121, 16)),
+        z3.Implies(b == BV16(121, 16), z3.And(d0 == BV16(1, 16), d1 == BV16(1, 16), d2 == BV16(1, 16), d3 == BV16(1, 16), d4 == BV16(1, 16))),
+        z3.ULE(folded_idx, BV16(121, 16)),
+        z3.Implies(z3.UGT(b_raw, BV16(242, 16)), folded_idx == BV16(121, 16)),
+        # Euclidean division uniqueness: `27 * q_free + r_free == bc` and `0 <= r_free <= 26`
+        # uniquely proves `q_free == bc / 27` and `r_free == bc % 27` without 32-bit divider bit-blasting!
+        BV16(27, 16) * q_free + r_free == bc,
+        z3.ULE(q_free, BV16(9, 16)),
+        z3.ULE(r_free, BV16(26, 16)),
+        z3.ULE(r_folded, BV16(13, 16)),
+        z3.Implies(bc == BV16(121, 16), z3.And(q_free == BV16(4, 16), r_free == BV16(13, 16), r_folded == BV16(13, 16))),
+    )
+
+    # Inclusion-Exclusion Power-Set identity across ALL 65,536 (P, M) in BitVec(8)^2:
+    #   ((pop(P) - pop(~P)) - (pop(M) - pop(~M))) / 2 == pop(P & ~M) - pop(M & ~P)
+    # Exact 2+2+2+2 bit-pair decomposition (`pop8(x) == sum_{k=0..3} pop2(slice_k(x))`) + cut-lemma
+    # `L /\ (L => Full)` (logically identical to `L /\ Full`, ZERO extra assumptions) solves in <50 ms!
+    BV6 = z3.BitVecVal
+
+    def _pop2(x2: z3.BitVecRef) -> z3.BitVecRef:
+        return z3.ZeroExt(5, z3.Extract(0, 0, x2)) + z3.ZeroExt(5, z3.Extract(1, 1, x2))
+
+    pair_cuts: list[z3.BoolRef] = []
+    tp_parts: list[z3.BitVecRef] = []
+    tm_parts: list[z3.BitVecRef] = []
+    tpc_parts: list[z3.BitVecRef] = []
+    r_parts: list[z3.BitVecRef] = []
+    for k in range(4):
+        pk = z3.Extract(2 * k + 1, 2 * k, p_mask)
+        mk = z3.Extract(2 * k + 1, 2 * k, m_mask)
+        tpk = _pop2(pk) - _pop2(~pk)
+        tmk = _pop2(mk) - _pop2(~mk)
+        tpck = _pop2(pk ^ z3.BitVecVal(3, 2)) - _pop2(~(pk ^ z3.BitVecVal(3, 2)))
+        rk = _pop2(pk & (~mk)) - _pop2(mk & (~pk))
+        tp_parts.append(tpk)
+        tm_parts.append(tmk)
+        tpc_parts.append(tpck)
+        r_parts.append(rk)
+        pair_cuts.append(
+            z3.And(
+                tpck == -tpk,
+                (tpk - tmk) == (rk << BV6(1, 6)),
+                z3.BitVecVal(-2, 6) <= rk,
+                rk <= z3.BitVecVal(2, 6),
+            )
+        )
+
+    t_p = (tp_parts[0] + tp_parts[1]) + (tp_parts[2] + tp_parts[3])
+    t_m = (tm_parts[0] + tm_parts[1]) + (tm_parts[2] + tm_parts[3])
+    t_p_comp = (tpc_parts[0] + tpc_parts[1]) + (tpc_parts[2] + tpc_parts[3])
+    ie_lhs_2x = t_p - t_m
+    ie_rhs_1x = (r_parts[0] + r_parts[1]) + (r_parts[2] + r_parts[3])
+    ie_pair_cut = z3.And(*pair_cuts)
+    prop_powerset = z3.And(
+        ie_pair_cut,
+        z3.Implies(
+            ie_pair_cut,
+            z3.And(
+                t_p_comp == -t_p,
+                (ie_lhs_2x & BV6(1, 6)) == BV6(0, 6),
+                (ie_lhs_2x >> BV6(1, 6)) == ie_rhs_1x,
+                ie_lhs_2x == (ie_rhs_1x << BV6(1, 6)),
+            ),
+        ),
+    )
+
+    # Voronoi witness bit-31 anomaly disjointness & 64-bit `dst < max_witnesses` OOB safety.
+    anom_bit = BV32(0x80000000, 32)
+    flagged_cnt = valid_cnt | anom_bit
+    dst64 = z3.ZeroExt(32, base_slot) + z3.ZeroExt(32, rank)
+    can_store = z3.And(z3.ULT(dst64, z3.ZeroExt(32, max_wit)), ids_nonnull)
+    prop_voronoi = z3.And(
+        (valid_cnt & anom_bit) == BV32(0, 32),
+        (flagged_cnt & anom_bit) == anom_bit,
+        flagged_cnt != valid_cnt,
+        z3.UGT(flagged_cnt, max_wit),
+        z3.Implies(can_store, z3.And(z3.ULT(dst64, z3.ZeroExt(32, max_wit)), z3.UGT(max_wit, BV32(0, 32)))),
+        z3.Implies(z3.UGE(base_slot, max_wit), z3.Not(can_store)),
+    )
+
+    return premises, [z3.Not(z3.And(prop_base3, prop_powerset, prop_voronoi))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -2993,6 +3230,21 @@ THEOREM_SPECS: tuple[
             "kernels/gb10/common/dyadic_bf16_gemv.cu",
         ),
         build_k32_dyadic_bf16_telescoping_and_exact_recon,
+    ),
+    (
+        "K33_LosslessPrefillScratchBoundsAndRouteThreshold",
+        "forall n>=1, k>=16 (16|k) & m>=0: required_e2m1(n,k)<required_fp8(n,k)<required_bf16(n,k) with zero 64-bit wrap, fail-closed staging enforces required<=capacity, and select_lossless_route(m) exhaustively partitions m<=3 (DirectDecodeGemv) vs m>=4 (ScratchDequantThenTcGemm) at LOSSLESS_TC_PREFILL_MIN_M==4",
+        ("crates/spark-model/src/weight_map/tans_prefill_bridge.rs",),
+        build_k33_lossless_prefill_scratch_and_route,
+    ),
+    (
+        "K34_Fq15ComplementInvolutionAndVoronoiWitnessSoundness",
+        "forall b in 0..=242, bc in 0..=255, (P,M) in u8^2 & Voronoi witness counts/slots: 242-b negates all 5 trits (fixed point 121), (bc*19)>>9==bc/27 with r=bc-27*q<=26, ((pop(P)-pop(~P))-(pop(M)-pop(~M)))/2==pop(P&~M)-pop(M&~P), bit-31 anomaly (0x80000000) is disjoint from valid counts <2^31, and dst<max_witnesses blocks OOB stores",
+        (
+            "kernels/gb10/common/fq15_complement_lut_gemv.cu",
+            "kernels/gb10/common/voronoi_lmhead_refine.cu",
+        ),
+        build_k34_fq15_complement_and_voronoi_witness,
     ),
 )
 
@@ -3586,6 +3838,42 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage1_refine_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage2_exact_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_reconstruct_exact\(',
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_map/tans_prefill_bridge.rs",
+        (
+            r"pub\s+const\s+LOSSLESS_TC_PREFILL_MIN_M:\s*usize\s*=\s*4",
+            r"pub\s+const\s+fn\s+select_lossless_route\(m:\s*usize\)\s*->\s*PrefillDequantRoute",
+            r"pub\s+struct\s+LosslessPrefillScratch",
+            r"pub\s+fn\s+required_bf16_bytes\(n:\s*usize,\s*k:\s*usize\)",
+            r"pub\s+fn\s+required_fp8_bytes\(n:\s*usize,\s*k:\s*usize\)",
+            r"pub\s+fn\s+required_e2m1_bytes\(n:\s*usize,\s*k:\s*usize\)",
+            r"required\s*<=\s*self\.capacity_bytes",
+        ),
+    ),
+    (
+        "kernels/gb10/common/fq15_complement_lut_gemv.cu",
+        (
+            r"const\s+uint32_t\s+bc\s*=\s*\(b\s*<=\s*242u\)\s*\?\s*b\s*:\s*121u",
+            r"out_idx\s*=\s*out_neg\s*\?\s*\(242u\s*-\s*bc\)\s*:\s*bc",
+            r"const\s+uint32_t\s+q_free\s*=\s*\(bc\s*\*\s*19u\)\s*>>\s*9",
+            r"const\s+uint32_t\s+r\s*=\s*bc\s*-\s*27u\s*\*\s*q_free",
+            r"const\s+uint32_t\s+idx\s*=\s*neg\s*\?\s*\(m\s*\^\s*0xFFu\)\s*:\s*m",
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(512,\s*2\)\s+fq15_complement_base3_gemv_bf16\(',
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(512,\s*2\)\s+fq15_complement_base3_gemv_fp32out\(',
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(512,\s*2\)\s+fq15_powerset_1bit_gemv_bf16\(',
+        ),
+    ),
+    (
+        "kernels/gb10/common/voronoi_lmhead_refine.cu",
+        (
+            r"static\s+constexpr\s+uint32_t\s+WITNESS_FAIL_CLOSED_BIT\s*=\s*0x80000000u",
+            r"if\s*\(dst\s*<\s*static_cast<uint64_t>\(max_witnesses\)\s*&&\s*out_witness_ids\s*!=\s*nullptr\)",
+            r"return\s+static_cast<uint16_t>\(\(expected_sign\s*<<\s*15\)\s*\|\s*\(lo_u\s*\+\s*r\)\)",
+            r'extern\s+"C"\s+__global__\s+void\s+lmhead_collect_witness_set_fp32\(',
+            r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_dequant_rows\(',
+            r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_decode_rows_gemv_fp32\(',
         ),
     ),
 )

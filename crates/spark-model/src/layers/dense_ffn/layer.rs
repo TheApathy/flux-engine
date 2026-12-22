@@ -4,7 +4,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 
 #[cfg(feature = "cuda")]
@@ -27,6 +27,7 @@ pub use crate::weight_map::tans_lossless::DenseFfnWeightsTansBf16;
 use crate::weight_map::tans_lossless::{
     TANS_BF16_GEMV_BF16_KERNEL, TANS_BF16_KERNEL_MODULE, TansBf16GpuWeight,
 };
+use crate::weight_map::tans_prefill_bridge::LosslessPrefillScratch;
 use crate::weight_map::{DenseWeight, QuantizedWeight};
 
 pub struct DenseFfnWeights {
@@ -121,6 +122,10 @@ pub struct DenseFfnLayer {
     /// Optional `tans_bf16_gemv::tans_bf16_gemv_bf16` handle loaded via `try_kernel`.
     /// Handle 0 disables `tANS-BF16` dispatch cleanly on older PTX builds.
     pub(super) tans_bf16_gemv_k: KernelHandle,
+    /// Model-wide reusable GPU scratch slab for zero-duplicate-VRAM `tANS-BF16` prefill staging.
+    /// Installed via [`Self::set_tans_prefill_scratch`] or
+    /// [`Self::compress_bf16_weights_to_tans_releasing_raw`].
+    pub(super) tans_prefill_scratch: Option<Arc<LosslessPrefillScratch>>,
     /// Transposed (`nvfp4_t` layout) FFN projections — populated when
     /// `ATLAS_FFN_M16_TRANSPOSED` is active (default ON unless `=0`) and the
     /// loader successfully built the transposed copies via
@@ -592,6 +597,7 @@ impl DenseFfnLayer {
             dense_gemm_bf16_k,
             tans_bf16_weights: None,
             tans_bf16_gemv_k,
+            tans_prefill_scratch: None,
             gate_proj_t: None,
             up_proj_t: None,
             down_proj_t: None,
@@ -948,10 +954,26 @@ impl DenseFfnLayer {
         self.tans_bf16_weights = Some(weights);
     }
 
+    /// Attach a model-wide reusable [`LosslessPrefillScratch`] slab for streaming `tANS-BF16` prefill.
+    pub fn set_tans_prefill_scratch(&mut self, scratch: Arc<LosslessPrefillScratch>) {
+        self.tans_prefill_scratch = Some(scratch);
+    }
+
     /// True when `tANS-BF16` weights are installed and the fused `tans_bf16_gemv_bf16` kernel is loaded.
     #[must_use]
     pub fn has_tans_bf16(&self) -> bool {
         self.tans_bf16_weights.is_some() && self.tans_bf16_gemv_k.0 != 0
+    }
+
+    /// True when `tANS-BF16` weights and a compatible [`LosslessPrefillScratch`] slab are installed
+    /// for zero-duplicate-VRAM prefill.
+    #[must_use]
+    pub fn has_tans_bf16_prefill(&self) -> bool {
+        self.tans_bf16_weights.is_some()
+            && self
+                .tans_prefill_scratch
+                .as_ref()
+                .is_some_and(|s| s.has_tans_bf16_dequant())
     }
 
     /// Compress installed device BF16 weights (`gate_proj`, `up_proj`, `down_proj`) into lossless
@@ -1008,6 +1030,91 @@ impl DenseFfnLayer {
         Ok(saved)
     }
 
+    /// Compress installed device BF16 weights (`gate_proj`, `up_proj`, `down_proj`) into lossless
+    /// `tANS-BF16`, install the shared [`LosslessPrefillScratch`] slab for streaming prefill, and
+    /// free the original raw BF16 GPU weight buffers to reclaim ~32% UMA VRAM.
+    ///
+    /// Fails closed (leaving `bf16_weights` untouched) if `tans_bf16_gemv_bf16` is missing,
+    /// `scratch` lacks `tans_bf16_dequant_bf16` or capacity for both `[inter, h]` and `[h, inter]`
+    /// BF16 projections, the prefill BF16 GEMM path is unavailable, or any compression/upload fails.
+    ///
+    /// # Errors
+    /// Returns an error if any readiness precondition, compression/upload, or raw buffer free fails.
+    pub fn compress_bf16_weights_to_tans_releasing_raw(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        h: usize,
+        inter: usize,
+        scratch: Arc<LosslessPrefillScratch>,
+    ) -> Result<usize> {
+        ensure!(
+            self.tans_bf16_gemv_k.0 != 0,
+            "DenseFfnLayer compress_bf16_weights_to_tans_releasing_raw requires {TANS_BF16_KERNEL_MODULE}::{TANS_BF16_GEMV_BF16_KERNEL}"
+        );
+        ensure!(
+            scratch.can_stage_tans_bf16(inter, h) && scratch.can_stage_tans_bf16(h, inter),
+            "DenseFfnLayer compress_bf16_weights_to_tans_releasing_raw requires LosslessPrefillScratch capable of staging [{inter}, {h}] and [{h}, {inter}] BF16 projections"
+        );
+        ensure!(
+            self.dense_gemm_bf16_k.0 != 0 || ops::cublas_gemm_enabled(),
+            "DenseFfnLayer compress_bf16_weights_to_tans_releasing_raw requires dense_gemm_bf16 kernel (or ATLAS_CUBLAS_GEMM=1)"
+        );
+
+        let bf16w = self.bf16_weights.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("DenseFfnLayer has no BF16 weights to compress to tANS-BF16")
+        })?;
+
+        let gate_proj = TansBf16GpuWeight::from_bf16_device(gpu, bf16w.gate_proj.weight, inter, h)?;
+        let up_proj = match TansBf16GpuWeight::from_bf16_device(gpu, bf16w.up_proj.weight, inter, h)
+        {
+            Ok(w) => w,
+            Err(err) => {
+                let _ = gate_proj.free(gpu);
+                return Err(err);
+            }
+        };
+        let down_proj =
+            match TansBf16GpuWeight::from_bf16_device(gpu, bf16w.down_proj.weight, h, inter) {
+                Ok(w) => w,
+                Err(err) => {
+                    let _ = up_proj.free(gpu);
+                    let _ = gate_proj.free(gpu);
+                    return Err(err);
+                }
+            };
+
+        let weights = DenseFfnWeightsTansBf16 {
+            gate_proj,
+            up_proj,
+            down_proj,
+        };
+        let saved = weights.total_saved_bytes();
+        self.tans_prefill_scratch = Some(scratch);
+        if let Some(prev) = self.tans_bf16_weights.replace(weights) {
+            let _ = prev.free(gpu);
+        }
+
+        let mut first_free_err: Option<anyhow::Error> = None;
+        if let Some(raw_bf16) = self.bf16_weights.take() {
+            for ptr in [
+                raw_bf16.down_proj.weight,
+                raw_bf16.up_proj.weight,
+                raw_bf16.gate_proj.weight,
+            ] {
+                if !ptr.is_null()
+                    && let Err(err) = gpu.free(ptr)
+                    && first_free_err.is_none()
+                {
+                    first_free_err = Some(err);
+                }
+            }
+        }
+        if let Some(err) = first_free_err {
+            return Err(err);
+        }
+        Ok(saved)
+    }
+
     /// Attach a decode-only Hadamard-64 QTIP dense FFN sidecar to this layer.
     pub fn set_qtip_sidecar(&mut self, sidecar: super::qtip_sidecar::DenseFfnQtipSidecar) {
         self.qtip_sidecar = Some(sidecar);
@@ -1055,9 +1162,9 @@ impl DenseFfnLayer {
     }
 
     /// Whether this layer can execute batched `forward_kgamma` (quantized W4/W3
-    /// weights; BF16 dense MLP weights use per-row GEMV/GEMM).
+    /// weights; BF16 and `tANS-BF16` dense MLP weights use per-row GEMV/GEMM).
     pub fn can_forward_kgamma(&self) -> bool {
-        self.bf16_weights.is_none()
+        self.bf16_weights.is_none() && self.tans_bf16_weights.is_none()
     }
 
     /// Whether `forward_kgamma(n)` will take the wide (`32 < n <= 256`)
@@ -1065,6 +1172,7 @@ impl DenseFfnLayer {
     /// back to legacy `ops::w4a16_gemm` or breaking default exactness.
     pub fn wide_kgamma_ready(&self, n: u32) -> bool {
         self.bf16_weights.is_none()
+            && self.tans_bf16_weights.is_none()
             && ffn_tc_active_for_rows(n)
             && n as usize > crate::layers::TC_VERIFY_MAX_ROWS
             && n <= FFN_KGAMMA_WIDE_MAX_ROWS
