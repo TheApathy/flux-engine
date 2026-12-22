@@ -84,6 +84,15 @@ Kraken Stage-3 Anti-Vacuity (`SAT`) and PTX-Level Mutation Sensitivity (`SAT`):
       prologue/64-bit row indexing, truncated-binary decode, non-zero & zero-cell
       BF16 `(sign << 15) | mag_u` reconstruction, and aligned `u32` vs `2 x u16`
       pair store parity.
+  - PTX-EQ-13 (`fq15_complement_moe.cu` / `fq15_complement_moe_gate_up_swiglu_sm121` +
+      `fq15_complement_moe_down_combine_bf16_sm121`):
+      Lifts real `sm_121a` PTX prologues, per-slot expert/pointer guards, Base-3
+      `decode_base3_lane`, and 4-bit Sign-1b Complement Power-Set folding across
+      BOTH routed-MoE kernels, proving CTA-uniform launch guards (`t>=1`, `top_k>=1`,
+      `hidden>=128 && 128|hidden`, `inter>=1` / `inter>=128 && 128|inter`, `eid>=0`,
+      `expert_ptrs[eid]!=0`), Base-3 OOB clamp `b>242 -> 121`, complement fold
+      `242 - b`, Byte-25 `(bc*19)>>9` with `r = bc - 27*q <= 26`, and 4-bit Sign-1b
+      complement fold `nib >= 8 -> nib ^ 0xF` + IEEE-754 scale sign flip.
 """
 
 from __future__ import annotations
@@ -145,6 +154,10 @@ BOUND_SOURCES: dict[str, tuple[str, ...]] = {
     ),
     "PTX-EQ-11": ("kernels/gb10/common/fq15_complement_lut_gemv.cu",),
     "PTX-EQ-12": ("kernels/gb10/common/voronoi_lmhead_refine.cu",),
+    "PTX-EQ-13": (
+        "kernels/gb10/common/fq15_complement_moe.cu",
+        "crates/spark-model/src/weight_loader/deepseek_v41/fq15_complement_lut.rs",
+    ),
 }
 
 SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
@@ -266,6 +279,22 @@ SOURCE_COUPLING_ANCHORS: dict[str, tuple[str, ...]] = {
         "const uint32_t val = is_short ? x : (peek_kp1 - threshold);",
         "return static_cast<uint16_t>((expected_sign << 15) | (lo_u + r));",
         "return static_cast<uint16_t>((sign << 15) | (exp << 7) | mant);",
+    ),
+    "kernels/gb10/common/fq15_complement_moe.cu": (
+        "fq15_complement_moe_gate_up_swiglu_sm121",
+        "fq15_complement_moe_down_combine_bf16_sm121",
+        "const uint32_t bc = (b <= 242u) ? b : 121u;",
+        "out_idx = out_neg ? (242u - bc) : bc;",
+        "const uint32_t q_free = (bc * 19u) >> 9;",
+        "const uint32_t r = bc - 27u * q_free;",
+        "const bool neg = (nib >= 8u);",
+        "const uint32_t idx = neg ? (nib ^ 0xFu) : nib;",
+    ),
+    "crates/spark-model/src/weight_loader/deepseek_v41/fq15_complement_lut.rs": (
+        "pub const FQ15_COMPLEMENT_BLOCK_K: u32 = 128;",
+        "pub const FQ15_COMPLEMENT_ROWS_PER_CTA: u32 = 64;",
+        "pub fn launch_fq15_complement_moe_gate_up_swiglu(",
+        "pub fn launch_fq15_complement_moe_down_combine_bf16(",
     ),
 }
 
@@ -2943,6 +2972,225 @@ $L__BB1_83:
 	ret;
 }
 """,
+    "fq15_complement_moe": """.visible .entry fq15_complement_moe_gate_up_swiglu_sm121(
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_0,
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_1,
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_2,
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_3,
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_4,
+	.param .u64 .ptr .align 1 fq15_complement_moe_gate_up_swiglu_sm121_param_5,
+	.param .u32 fq15_complement_moe_gate_up_swiglu_sm121_param_6,
+	.param .u32 fq15_complement_moe_gate_up_swiglu_sm121_param_7,
+	.param .u32 fq15_complement_moe_gate_up_swiglu_sm121_param_8,
+	.param .u32 fq15_complement_moe_gate_up_swiglu_sm121_param_9,
+	.param .f32 fq15_complement_moe_gate_up_swiglu_sm121_param_10
+)
+.maxntid 512
+.minnctapersm 2
+{
+	.reg .pred 	%p<1087>;
+	.reg .b16 	%rs<299>;
+	.reg .b32 	%r<3116>;
+	.reg .b32 	%f<1754>;
+	.reg .b64 	%rd<696>;
+	// demoted variable
+	.shared .align 16 .b8 _ZZ40fq15_complement_moe_gate_up_swiglu_sm121E4smem[49024];
+	ld.param.u64 	%rd55, [fq15_complement_moe_gate_up_swiglu_sm121_param_0];
+	ld.param.u64 	%rd56, [fq15_complement_moe_gate_up_swiglu_sm121_param_1];
+	ld.param.u64 	%rd57, [fq15_complement_moe_gate_up_swiglu_sm121_param_2];
+	ld.param.u32 	%r636, [fq15_complement_moe_gate_up_swiglu_sm121_param_6];
+	ld.param.u32 	%r637, [fq15_complement_moe_gate_up_swiglu_sm121_param_7];
+	ld.param.u32 	%r638, [fq15_complement_moe_gate_up_swiglu_sm121_param_8];
+	ld.param.u32 	%r639, [fq15_complement_moe_gate_up_swiglu_sm121_param_9];
+	min.s32 	%r640, %r636, %r637;
+	setp.lt.s32 	%p180, %r640, 1;
+	setp.lt.s32 	%p181, %r638, 128;
+	or.pred  	%p182, %p180, %p181;
+	mov.pred 	%p1029, -1;
+	@%p182 bra 	$L__BB0_2;
+	ld.param.u32 	%r2951, [fq15_complement_moe_gate_up_swiglu_sm121_param_8];
+	and.b32  	%r641, %r2951, 127;
+	setp.ne.s32 	%p1029, %r641, 0;
+$L__BB0_2:
+	setp.lt.s32 	%p183, %r639, 1;
+	or.pred  	%p184, %p183, %p1029;
+	@%p184 bra 	$L__BB0_618;
+	mov.u32 	%r1, %ctaid.y;
+	div.u32 	%r2, %r1, %r637;
+	mov.u32 	%r642, %ctaid.x;
+	shl.b32 	%r3, %r642, 6;
+	setp.ge.u32 	%p185, %r2, %r636;
+	setp.ge.u32 	%p186, %r3, %r639;
+	or.pred  	%p187, %p186, %p185;
+	@%p187 bra 	$L__BB0_618;
+	cvta.to.global.u64 	%rd61, %rd57;
+	mul.wide.u32 	%rd62, %r1, 4;
+	add.s64 	%rd63, %rd61, %rd62;
+	ld.global.nc.u32 	%r4, [%rd63];
+	setp.lt.s32 	%p188, %r4, 0;
+	@%p188 bra 	$L__BB0_618;
+	cvta.to.global.u64 	%rd64, %rd55;
+	mul.wide.u32 	%rd65, %r4, 8;
+	add.s64 	%rd66, %rd64, %rd65;
+	ld.global.nc.u64 	%rd1, [%rd66];
+	setp.eq.s64 	%p189, %rd1, 0;
+	@%p189 bra 	$L__BB0_618;
+	ld.param.u32 	%r2952, [fq15_complement_moe_gate_up_swiglu_sm121_param_8];
+	shr.u32 	%r2977, %r2952, 7;
+	mov.u32 	%r6, %tid.x;
+	and.b32  	%r7, %r6, 31;
+	shr.u32 	%r643, %r6, 3;
+	and.b32  	%r644, %r643, 60;
+	add.s32 	%r8, %r644, %r3;
+	mul.wide.u32 	%rd2, %r2, %r2952;
+	setp.lt.u32 	%p387, %r1031, 243;
+	selp.b32 	%r68, %r1031, 121, %p387;
+	@%p386 bra 	$L__BB0_46;
+	setp.gt.u32 	%p1031, %r68, 121;
+	sub.s32 	%r1036, 242, %r68;
+	selp.b32 	%r2991, %r1036, %r68, %p1031;
+	bra.uni 	$L__BB0_47;
+$L__BB0_46:
+	mul.lo.s32 	%r1032, %r68, 19;
+	shr.u32 	%r1033, %r1032, 9;
+	mad.lo.s32 	%r1034, %r1033, -27, %r68;
+	setp.gt.u32 	%p1031, %r1034, 13;
+	sub.s32 	%r1035, 26, %r1034;
+	selp.b32 	%r2991, %r1035, %r1034, %p1031;
+$L__BB0_47:
+	and.b32  	%r1037, %r67, 255;
+	cvt.rn.f32.u16 	%f544, %rs1;
+	setp.gt.u32 	%p388, %r7, 24;
+	add.s32 	%r1038, %r2991, %r20;
+	shl.b32 	%r1039, %r1038, 2;
+	mov.u32 	%r1040, _ZZ40fq15_complement_moe_gate_up_swiglu_sm121E4smem;
+	add.s32 	%r1041, %r1040, %r1039;
+	ld.shared.f32 	%f545, [%r1041];
+	neg.ftz.f32 	%f546, %f544;
+	selp.f32 	%f547, %f546, %f544, %p1031;
+	shr.u32 	%r1901, %r426, %r394;
+	and.b32  	%r1902, %r1901, 15;
+	setp.gt.u32 	%p638, %r1902, 7;
+	xor.b32  	%r1903, %r1902, 15;
+	selp.b32 	%r1904, %r1903, %r1902, %p638;
+	ld.u8 	%rs179, [%rd22];
+	cvt.rn.f32.u16 	%f898, %rs179;
+	add.s32 	%r1905, %r393, %r1904;
+	shl.b32 	%r1906, %r1905, 2;
+	add.s32 	%r1907, %r427, %r1906;
+	ld.shared.f32 	%f899, [%r1907];
+	neg.ftz.f32 	%f900, %f898;
+	selp.f32 	%f901, %f900, %f898, %p638;
+	ret;
+}
+
+.visible .entry fq15_complement_moe_down_combine_bf16_sm121(
+	.param .u64 .ptr .align 1 fq15_complement_moe_down_combine_bf16_sm121_param_0,
+	.param .u64 .ptr .align 1 fq15_complement_moe_down_combine_bf16_sm121_param_1,
+	.param .u64 .ptr .align 1 fq15_complement_moe_down_combine_bf16_sm121_param_2,
+	.param .u64 .ptr .align 1 fq15_complement_moe_down_combine_bf16_sm121_param_3,
+	.param .u64 .ptr .align 1 fq15_complement_moe_down_combine_bf16_sm121_param_4,
+	.param .u32 fq15_complement_moe_down_combine_bf16_sm121_param_5,
+	.param .u32 fq15_complement_moe_down_combine_bf16_sm121_param_6,
+	.param .u32 fq15_complement_moe_down_combine_bf16_sm121_param_7,
+	.param .u32 fq15_complement_moe_down_combine_bf16_sm121_param_8
+)
+.maxntid 512
+.minnctapersm 2
+{
+	.reg .pred 	%p<614>;
+	.reg .b16 	%rs<159>;
+	.reg .b32 	%r<1803>;
+	.reg .b32 	%f<902>;
+	.reg .b64 	%rd<362>;
+	// demoted variable
+	.shared .align 16 .b8 _ZZ43fq15_complement_moe_down_combine_bf16_sm121E4smem[49024];
+	ld.param.u32 	%r341, [fq15_complement_moe_down_combine_bf16_sm121_param_5];
+	ld.param.u32 	%r342, [fq15_complement_moe_down_combine_bf16_sm121_param_6];
+	ld.param.u32 	%r343, [fq15_complement_moe_down_combine_bf16_sm121_param_7];
+	min.s32 	%r345, %r341, %r342;
+	setp.lt.s32 	%p92, %r345, 1;
+	setp.lt.s32 	%p93, %r343, 128;
+	or.pred  	%p94, %p92, %p93;
+	mov.pred 	%p585, -1;
+	@%p94 bra 	$L__BB1_2;
+	ld.param.u32 	%r1624, [fq15_complement_moe_down_combine_bf16_sm121_param_7];
+	and.b32  	%r346, %r1624, 127;
+	setp.ne.s32 	%p585, %r346, 0;
+$L__BB1_2:
+	ld.param.u32 	%r1711, [fq15_complement_moe_down_combine_bf16_sm121_param_8];
+	setp.lt.s32 	%p95, %r1711, 128;
+	or.pred  	%p96, %p95, %p585;
+	and.b32  	%r347, %r1711, 127;
+	setp.ne.s32 	%p97, %r347, 0;
+	or.pred  	%p98, %p97, %p96;
+	@%p98 bra 	$L__BB1_337;
+	ld.param.u32 	%r1625, [fq15_complement_moe_down_combine_bf16_sm121_param_7];
+	mov.u32 	%r348, %ctaid.y;
+	mov.u32 	%r349, %ctaid.x;
+	shl.b32 	%r350, %r349, 6;
+	setp.ge.u32 	%p99, %r348, %r341;
+	setp.ge.u32 	%p100, %r350, %r1625;
+	or.pred  	%p101, %p99, %p100;
+	@%p101 bra 	$L__BB1_337;
+$L__BB1_6:
+	ld.param.u32 	%r1622, [fq15_complement_moe_down_combine_bf16_sm121_param_6];
+	ld.param.u64 	%rd359, [fq15_complement_moe_down_combine_bf16_sm121_param_2];
+	mov.u32 	%r361, %ctaid.y;
+	mad.lo.s32 	%r13, %r1622, %r361, %r1718;
+	cvta.to.global.u64 	%rd41, %rd359;
+	mul.wide.u32 	%rd42, %r13, 4;
+	add.s64 	%rd43, %rd41, %rd42;
+	ld.global.nc.u32 	%r14, [%rd43];
+	setp.lt.s32 	%p105, %r14, 0;
+	@%p105 bra 	$L__BB1_327;
+	ld.param.u64 	%rd357, [fq15_complement_moe_down_combine_bf16_sm121_param_0];
+	cvta.to.global.u64 	%rd44, %rd357;
+	mul.wide.u32 	%rd45, %r14, 8;
+	add.s64 	%rd46, %rd44, %rd45;
+	ld.global.nc.u64 	%rd2, [%rd46];
+	setp.eq.s64 	%p106, %rd2, 0;
+	@%p106 bra 	$L__BB1_327;
+	setp.lt.u32 	%p251, %r610, 243;
+	selp.b32 	%r67, %r610, 121, %p251;
+	@%p250 bra 	$L__BB1_41;
+	setp.gt.u32 	%p586, %r67, 121;
+	sub.s32 	%r615, 242, %r67;
+	selp.b32 	%r1742, %r615, %r67, %p586;
+	bra.uni 	$L__BB1_42;
+$L__BB1_41:
+	mul.lo.s32 	%r611, %r67, 19;
+	shr.u32 	%r612, %r611, 9;
+	mad.lo.s32 	%r613, %r612, -27, %r67;
+	setp.gt.u32 	%p586, %r613, 13;
+	sub.s32 	%r614, 26, %r613;
+	selp.b32 	%r1742, %r614, %r613, %p586;
+$L__BB1_42:
+	and.b32  	%r616, %r66, 255;
+	cvt.rn.f32.u16 	%f300, %rs1;
+	add.s32 	%r617, %r1742, %r2;
+	shl.b32 	%r618, %r617, 2;
+	mov.u32 	%r619, _ZZ43fq15_complement_moe_down_combine_bf16_sm121E4smem;
+	add.s32 	%r620, %r619, %r618;
+	ld.shared.f32 	%f301, [%r620];
+	neg.ftz.f32 	%f302, %f300;
+	selp.f32 	%f303, %f302, %f300, %p586;
+	shr.u32 	%r1315, %r238, %r6;
+	and.b32  	%r1316, %r1315, 15;
+	setp.gt.u32 	%p448, %r1316, 7;
+	xor.b32  	%r1317, %r1316, 15;
+	selp.b32 	%r1318, %r1317, %r1316, %p448;
+	ld.u8 	%rs115, [%rd17];
+	cvt.rn.f32.u16 	%f589, %rs115;
+	add.s32 	%r1319, %r5, %r1318;
+	shl.b32 	%r1320, %r1319, 2;
+	add.s32 	%r1321, %r239, %r1320;
+	ld.shared.f32 	%f590, [%r1321];
+	neg.ftz.f32 	%f591, %f589;
+	selp.f32 	%f592, %f591, %f589, %p448;
+	ret;
+}
+""",
 }
 
 
@@ -3038,7 +3286,7 @@ def _compile_ptx(
 
 
 def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
-    """Compile all 13 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
+    """Compile all 14 unmodified production `.cu` files to `sm_121a` PTX in parallel."""
     topk_driver = tmp_dir / "ptx_verify_topk_driver.cu"
     topk_driver.write_text(
         '#include "sampler_topk_candidates.cu"\n'
@@ -3132,6 +3380,12 @@ def _compile_live_ptx_bundle(tmp_dir: Path) -> dict[str, str]:
         "voronoi_lmhead_refine": (
             common_dir / "voronoi_lmhead_refine.cu",
             tmp_dir / "voronoi_lmhead_refine.ptx",
+            FAST_MATH_FLAGS,
+            (common_dir,),
+        ),
+        "fq15_complement_moe": (
+            common_dir / "fq15_complement_moe.cu",
+            tmp_dir / "fq15_complement_moe.ptx",
             FAST_MATH_FLAGS,
             (common_dir,),
         ),
@@ -8683,6 +8937,655 @@ def verify_ptx_eq_12_voronoi_witness_and_dequant(ptx_text: str) -> TheoremProofR
 
 
 # ---------------------------------------------------------------------------
+# PTX-EQ-13: `fq15_complement_moe.cu` (`fq15_complement_moe_gate_up_swiglu_sm121`
+#            + `fq15_complement_moe_down_combine_bf16_sm121`)
+# ---------------------------------------------------------------------------
+
+
+def _extract_fq15_moe_base3_and_sign1b_slices(
+    fn: lifter.PtxFunction,
+    prefix: str,
+) -> tuple[lifter.PtxFunction, dict[str, str], lifter.PtxFunction, dict[str, str]]:
+    """Extract `decode_base3_lane` + SMEM/scale-flip AND 4-bit Sign-1b complement fold slices."""
+    instrs = fn.instrs
+
+    # 1. Base-3 `decode_base3_lane` + SMEM offset + scale sign flip.
+    b3_start = next(
+        (i for i, ins in enumerate(instrs) if ins.label is None and ins.opcode == "setp.lt.u32" and ins.operands[2] == "243"),
+        None,
+    )
+    if b3_start is None:
+        raise RuntimeError(f"Could not locate Base-3 `setp.lt.u32 ..., 243` in {fn.name}")
+    b3_selp_f32 = next(
+        (i for i in range(b3_start, min(b3_start + 35, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "selp.f32"),
+        None,
+    )
+    if b3_selp_f32 is None:
+        raise RuntimeError(f"Could not locate Base-3 `selp.f32` in {fn.name}")
+    b3_slice = lifter.slice_ptx_function(fn, b3_start, b3_selp_f32 + 1, name=f"{prefix}_base3_decode")
+
+    b3_in_reg = instrs[b3_start].operands[1]
+    b3_bc_reg = instrs[b3_start + 1].operands[0]
+    b3_bra_ins = instrs[b3_start + 2]
+    assert b3_bra_ins.opcode == "bra" and b3_bra_ins.guard_pred is not None
+    b3_lane25_pred = b3_bra_ins.guard_pred
+    b3_mul19 = next(
+        i for i in range(b3_start, b3_selp_f32) if instrs[i].label is None and instrs[i].opcode == "mul.lo.s32" and instrs[i].operands[2] == "19"
+    )
+    b3_q_reg = instrs[b3_mul19 + 1].operands[0]
+    b3_r_reg = instrs[b3_mul19 + 2].operands[0]
+    b3_idx_reg = instrs[b3_mul19 + 5].operands[0]
+    b3_neg_pred = instrs[b3_mul19 + 5].operands[3]
+    b3_cvt_idx = next(i for i in range(b3_mul19, b3_selp_f32) if instrs[i].label is None and instrs[i].opcode == "cvt.rn.f32.u16")
+    b3_rs_in_reg = instrs[b3_cvt_idx].operands[1]
+    b3_sc_f32_reg = instrs[b3_cvt_idx].operands[0]
+    b3_add_grp = next(
+        i for i in range(b3_mul19 + 5, b3_selp_f32) if instrs[i].label is None and instrs[i].opcode == "add.s32" and b3_idx_reg in instrs[i].operands[1:]
+    )
+    b3_grp_base_reg = instrs[b3_add_grp].operands[2] if instrs[b3_add_grp].operands[1] == b3_idx_reg else instrs[b3_add_grp].operands[1]
+    b3_ld_smem = next(i for i in range(b3_add_grp, b3_selp_f32) if instrs[i].label is None and instrs[i].opcode == "ld.shared.f32")
+    b3_smem_addr_reg = instrs[b3_ld_smem - 1].operands[0]
+    b3_smem_sym_reg = instrs[b3_ld_smem - 2].operands[0]
+    b3_sc_out_reg = instrs[b3_selp_f32].operands[0]
+
+    b3_meta = {
+        "in_reg": b3_in_reg,
+        "bc_reg": b3_bc_reg,
+        "lane25_pred": b3_lane25_pred,
+        "q_reg": b3_q_reg,
+        "r_reg": b3_r_reg,
+        "idx_reg": b3_idx_reg,
+        "neg_pred": b3_neg_pred,
+        "rs_in_reg": b3_rs_in_reg,
+        "sc_f32_reg": b3_sc_f32_reg,
+        "grp_base_reg": b3_grp_base_reg,
+        "smem_sym_reg": b3_smem_sym_reg,
+        "smem_addr_reg": b3_smem_addr_reg,
+        "sc_out_reg": b3_sc_out_reg,
+    }
+
+    # 2. 4-bit Sign-1b Complement Power-Set fold (`shr.u32; and 15; setp.gt.u32 7; xor 15; selp; ld.u8; cvt; smem; neg; selp.f32`).
+    gt7_idx = next(
+        (
+            i
+            for i in range(b3_selp_f32, len(instrs) - 2)
+            if instrs[i].label is None
+            and instrs[i].opcode == "setp.gt.u32"
+            and instrs[i].operands[2] == "7"
+            and instrs[i + 1].label is None
+            and instrs[i + 1].opcode == "xor.b32"
+            and instrs[i + 1].operands[2] == "15"
+        ),
+        None,
+    )
+    if gt7_idx is None or gt7_idx < 2:
+        raise RuntimeError(f"Could not locate 4-bit Sign-1b `setp.gt.u32 ..., 7` / `xor.b32 ..., 15` in {fn.name}")
+    s1b_start = gt7_idx - 2
+    s1b_selp_f32 = next(
+        (i for i in range(gt7_idx, min(gt7_idx + 16, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "selp.f32"),
+        None,
+    )
+    if s1b_selp_f32 is None:
+        raise RuntimeError(f"Could not locate 4-bit Sign-1b `selp.f32` in {fn.name}")
+    s1b_slice = lifter.slice_ptx_function(fn, s1b_start, s1b_selp_f32 + 1, name=f"{prefix}_sign1b_fold4")
+
+    s1b_word_reg = instrs[s1b_start].operands[1]
+    s1b_shift_reg = instrs[s1b_start].operands[2]
+    s1b_nib_reg = instrs[s1b_start + 1].operands[0]
+    s1b_neg_pred = instrs[gt7_idx].operands[0]
+    s1b_idx_reg = instrs[gt7_idx + 2].operands[0]
+    s1b_cvt_idx = next(i for i in range(gt7_idx, s1b_selp_f32) if instrs[i].label is None and instrs[i].opcode == "cvt.rn.f32.u16")
+    s1b_sc_f32_reg = instrs[s1b_cvt_idx].operands[0]
+    s1b_add_lane = next(
+        i for i in range(gt7_idx + 2, s1b_selp_f32) if instrs[i].label is None and instrs[i].opcode == "add.s32" and s1b_idx_reg in instrs[i].operands[1:]
+    )
+    s1b_lane_base_reg = instrs[s1b_add_lane].operands[1] if instrs[s1b_add_lane].operands[2] == s1b_idx_reg else instrs[s1b_add_lane].operands[2]
+    s1b_ld_smem = next(i for i in range(s1b_add_lane, s1b_selp_f32) if instrs[i].label is None and instrs[i].opcode == "ld.shared.f32")
+    s1b_smem_addr_reg = instrs[s1b_ld_smem - 1].operands[0]
+    s1b_smem_base_reg = instrs[s1b_ld_smem - 1].operands[1]
+    s1b_sc_out_reg = instrs[s1b_selp_f32].operands[0]
+
+    s1b_meta = {
+        "word_reg": s1b_word_reg,
+        "shift_reg": s1b_shift_reg,
+        "nib_reg": s1b_nib_reg,
+        "neg_pred": s1b_neg_pred,
+        "idx_reg": s1b_idx_reg,
+        "sc_f32_reg": s1b_sc_f32_reg,
+        "lane_base_reg": s1b_lane_base_reg,
+        "smem_base_reg": s1b_smem_base_reg,
+        "smem_addr_reg": s1b_smem_addr_reg,
+        "sc_out_reg": s1b_sc_out_reg,
+    }
+    return b3_slice, b3_meta, s1b_slice, s1b_meta
+
+
+def _extract_fq15_moe_gate_up_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[lifter.PtxFunction, dict[str, str], lifter.PtxFunction, dict[str, str], lifter.PtxFunction, dict[str, str]]:
+    """Extract unified prologue + Base-3 + Sign-1b slices from `fq15_complement_moe_gate_up_swiglu_sm121`."""
+    instrs = fn.instrs
+    null_ptr_idx = next(
+        (i for i in range(min(55, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "setp.eq.s64" and instrs[i].operands[2] == "0"),
+        None,
+    )
+    if null_ptr_idx is None:
+        raise RuntimeError("Could not locate `raw_ptr == 0` guard in fq15_complement_moe_gate_up_swiglu_sm121")
+    mul_tok_idx = next(
+        (i for i in range(null_ptr_idx, min(null_ptr_idx + 20, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "mul.wide.u32"),
+        None,
+    )
+    if mul_tok_idx is None:
+        raise RuntimeError("Could not locate 64-bit `tok * hidden` mul.wide.u32 in fq15_complement_moe_gate_up_swiglu_sm121")
+    pro_slice = lifter.slice_ptx_function(fn, 0, mul_tok_idx + 1, name="fq15_moe_gate_up_prologue")
+    exit_bras = [
+        instrs[i]
+        for i in range(0, null_ptr_idx + 2)
+        if instrs[i].label is None and instrs[i].opcode == "bra" and instrs[i].guard_pred is not None
+    ]
+    # exit_bras[0] is short-circuit `@%p182 bra $L__BB0_2`; [1..4] are dims, bounds, eid<0, raw_ptr==0 early exits!
+    if len(exit_bras) < 5 or any(b.guard_pred is None for b in exit_bras[1:5]):
+        raise RuntimeError("Could not locate all 4 CTA-uniform early-exit guards in fq15_complement_moe_gate_up_swiglu_sm121")
+    blocks_reg = next(
+        instrs[i].operands[0] for i in range(null_ptr_idx, mul_tok_idx) if instrs[i].label is None and instrs[i].opcode == "shr.u32" and instrs[i].operands[2] == "7"
+    )
+    w_row0_reg = next(
+        instrs[i].operands[0] for i in range(mul_tok_idx - 1, null_ptr_idx, -1) if instrs[i].label is None and instrs[i].opcode == "add.s32"
+    )
+    tok_hid_reg = instrs[mul_tok_idx].operands[0]
+    pro_meta = {
+        "dims_exit_pred": str(exit_bras[1].guard_pred),
+        "bounds_exit_pred": str(exit_bras[2].guard_pred),
+        "eid_exit_pred": str(exit_bras[3].guard_pred),
+        "ptr_exit_pred": str(exit_bras[4].guard_pred),
+        "blocks_reg": blocks_reg,
+        "w_row0_reg": w_row0_reg,
+        "tok_hid_reg": tok_hid_reg,
+    }
+
+    b3_slice, b3_meta, s1b_slice, s1b_meta = _extract_fq15_moe_base3_and_sign1b_slices(fn, "fq15_moe_gu")
+    return pro_slice, pro_meta, b3_slice, b3_meta, s1b_slice, s1b_meta
+
+
+def _extract_fq15_moe_down_slices(
+    fn: lifter.PtxFunction,
+) -> tuple[
+    lifter.PtxFunction,
+    dict[str, str],
+    lifter.PtxFunction,
+    dict[str, str],
+    lifter.PtxFunction,
+    dict[str, str],
+    lifter.PtxFunction,
+    dict[str, str],
+]:
+    """Extract prologue + slot expert guard + Base-3 + Sign-1b slices from `fq15_complement_moe_down_combine_bf16_sm121`."""
+    instrs = fn.instrs
+
+    # 1. Prologue CTA-uniform dim & grid bounds guard (`0 .. second early-exit bra` inclusive).
+    exit_bras = [
+        i for i in range(min(40, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "bra" and instrs[i].guard_pred is not None
+    ]
+    # exit_bras[0] is short-circuit `@%p94 bra $L__BB1_2`; exit_bras[1] is dims guard; exit_bras[2] is tok/cta_row0 guard.
+    if len(exit_bras) < 3:
+        raise RuntimeError("Could not locate prologue exit branches in fq15_complement_moe_down_combine_bf16_sm121")
+    pro_slice = lifter.slice_ptx_function(fn, 0, exit_bras[2] + 1, name="fq15_moe_down_prologue")
+    pro_meta = {
+        "dims_exit_pred": str(instrs[exit_bras[1]].guard_pred),
+        "bounds_exit_pred": str(instrs[exit_bras[2]].guard_pred),
+    }
+
+    # 2. Per-slot expert lookup + `eid < 0` + `raw_ptr == 0` guard inside the top_k loop.
+    mad_pick_idx = next(
+        (i for i in range(exit_bras[2], min(100, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "mad.lo.s32"),
+        None,
+    )
+    if mad_pick_idx is None:
+        raise RuntimeError("Could not locate `pick = tok * top_k + s` in fq15_complement_moe_down_combine_bf16_sm121")
+    slot_start = next(i for i in range(mad_pick_idx, exit_bras[2], -1) if instrs[i].label is not None) + 1
+    null_ptr_idx = next(
+        (i for i in range(mad_pick_idx, min(mad_pick_idx + 20, len(instrs))) if instrs[i].label is None and instrs[i].opcode == "setp.eq.s64" and instrs[i].operands[2] == "0"),
+        None,
+    )
+    if null_ptr_idx is None:
+        raise RuntimeError("Could not locate `raw_ptr == 0` guard in fq15_complement_moe_down_combine_bf16_sm121")
+    slot_slice = lifter.slice_ptx_function(fn, slot_start, null_ptr_idx + 2, name="fq15_moe_down_slot_guard")
+    slot_bras = [
+        instrs[i]
+        for i in range(slot_start, null_ptr_idx + 2)
+        if instrs[i].label is None and instrs[i].opcode == "bra" and instrs[i].guard_pred is not None
+    ]
+    if len(slot_bras) < 2:
+        raise RuntimeError("Could not locate per-slot `eid < 0` and `raw_ptr == 0` guards in fq15_complement_moe_down_combine_bf16_sm121")
+    slot_meta = {
+        "s_reg": instrs[mad_pick_idx].operands[3],
+        "pick_reg": instrs[mad_pick_idx].operands[0],
+        "eid_exit_pred": str(slot_bras[0].guard_pred),
+        "ptr_exit_pred": str(slot_bras[1].guard_pred),
+    }
+
+    b3_slice, b3_meta, s1b_slice, s1b_meta = _extract_fq15_moe_base3_and_sign1b_slices(fn, "fq15_moe_dn")
+    return pro_slice, pro_meta, slot_slice, slot_meta, b3_slice, b3_meta, s1b_slice, s1b_meta
+
+
+def verify_ptx_eq_13_fq15_complement_moe(ptx_text: str) -> TheoremProofResult:
+    t0 = time.perf_counter()
+    gu_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "fq15_complement_moe_gate_up_swiglu_sm121"))
+    dn_fn = lifter.parse_ptx_function(lifter.extract_ptx_function_text(ptx_text, "fq15_complement_moe_down_combine_bf16_sm121"))
+
+    gu_pro, gu_pro_meta, gu_b3, gu_b3_meta, gu_s1b, gu_s1b_meta = _extract_fq15_moe_gate_up_slices(gu_fn)
+    dn_pro, dn_pro_meta, dn_slot, dn_slot_meta, dn_b3, dn_b3_meta, dn_s1b, dn_s1b_meta = _extract_fq15_moe_down_slices(dn_fn)
+
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+    zero32 = BV32(0, 32)
+    zero64 = BV64(0, 64)
+
+    # --- 13a. Lift `fq15_complement_moe_gate_up_swiglu_sm121` unified CTA-uniform prologue ---
+    gu_eptr, gu_ridx = z3.BitVecs("m13_gu_eptr m13_gu_ridx", 64)
+    gu_t, gu_topk, gu_hid, gu_inter = z3.BitVecs("m13_gu_t m13_gu_topk m13_gu_hid m13_gu_inter", 32)
+    gu_bx, gu_by, gu_tx = z3.BitVecs("m13_gu_bx m13_gu_by m13_gu_tx", 32)
+    gu_eid = z3.BitVec("m13_gu_eid", 32)
+    gu_rawptr = z3.BitVec("m13_gu_rawptr", 64)
+
+    gu_pnames = [p.name for p in gu_fn.params]
+
+    def _gu_load_hook(_addr: z3.BitVecRef, width: int, _idx: int) -> z3.BitVecRef:
+        return gu_eid if width == 4 else gu_rawptr
+
+    res_gu_pro = lifter.PtxSymbolicExecutor(
+        gu_pro,
+        params={
+            gu_pnames[0]: gu_eptr,
+            gu_pnames[2]: gu_ridx,
+            gu_pnames[6]: gu_t,
+            gu_pnames[7]: gu_topk,
+            gu_pnames[8]: gu_hid,
+            gu_pnames[9]: gu_inter,
+        },
+        special_regs={"%ctaid.x": gu_bx, "%ctaid.y": gu_by, "%tid.x": gu_tx},
+        global_load_hook=_gu_load_hook,
+    ).execute()
+
+    gu_pro_premises = [
+        z3.ULE(gu_bx, BV32(4096, 32)),
+        z3.ULE(gu_by, BV32(1024, 32)),
+        z3.ULT(gu_tx, BV32(512, 32)),
+        gu_t >= BV32(-4, 32),
+        gu_t <= BV32(64, 32),
+        gu_topk >= BV32(-2, 32),
+        gu_topk <= BV32(16, 32),
+        gu_hid >= BV32(-128, 32),
+        gu_hid <= BV32(8192, 32),
+        gu_inter >= BV32(-4, 32),
+        gu_inter <= BV32(16384, 32),
+    ]
+    gu_dims_ok = z3.And(
+        gu_t >= BV32(1, 32),
+        gu_topk >= BV32(1, 32),
+        gu_hid >= BV32(128, 32),
+        (gu_hid & BV32(127, 32)) == zero32,
+        gu_inter >= BV32(1, 32),
+    )
+    gu_tok_spec = z3.UDiv(gu_by, gu_topk)
+    gu_cta_row0 = gu_bx << BV32(6, 32)
+    gu_bounds_ok = z3.And(z3.ULT(gu_tok_spec, gu_t), z3.ULT(gu_cta_row0, gu_inter))
+    gu_eid_ok = gu_eid >= zero32
+    gu_ptr_ok = gu_rawptr != zero64
+    gu_spec_reach = z3.And(gu_dims_ok, gu_bounds_ok, gu_eid_ok, gu_ptr_ok)
+    gu_st = res_gu_pro.exit_state.regs
+
+    _prove_unsat(
+        "PTX-EQ-13",
+        gu_pro_premises,
+        z3.Not(
+            z3.And(
+                gu_st[gu_pro_meta["dims_exit_pred"]] == z3.Not(gu_dims_ok),
+                z3.Implies(gu_dims_ok, gu_st[gu_pro_meta["bounds_exit_pred"]] == z3.Not(gu_bounds_ok)),
+                res_gu_pro.global_accesses[0].path_cond == z3.And(gu_dims_ok, gu_bounds_ok),
+                z3.Implies(z3.And(gu_dims_ok, gu_bounds_ok), gu_st[gu_pro_meta["eid_exit_pred"]] == z3.Not(gu_eid_ok)),
+                res_gu_pro.global_accesses[1].path_cond == z3.And(gu_dims_ok, gu_bounds_ok, gu_eid_ok),
+                z3.Implies(z3.And(gu_dims_ok, gu_bounds_ok, gu_eid_ok), gu_st[gu_pro_meta["ptr_exit_pred"]] == z3.Not(gu_ptr_ok)),
+                z3.Implies(
+                    z3.And(gu_dims_ok, gu_bounds_ok),
+                    res_gu_pro.global_accesses[0].addr == gu_ridx + (z3.ZeroExt(32, gu_by) << BV64(2, 64)),
+                ),
+                z3.Implies(
+                    z3.And(gu_dims_ok, gu_bounds_ok, gu_eid_ok),
+                    res_gu_pro.global_accesses[1].addr == gu_eptr + (z3.ZeroExt(32, gu_eid) << BV64(3, 64)),
+                ),
+                z3.Implies(
+                    gu_spec_reach,
+                    z3.And(
+                        gu_st[gu_pro_meta["blocks_reg"]] == z3.LShR(gu_hid, 7),
+                        gu_st[gu_pro_meta["w_row0_reg"]] == gu_cta_row0 + (z3.LShR(gu_tx, 5) << BV32(2, 32)),
+                        gu_st[gu_pro_meta["tok_hid_reg"]] == z3.ZeroExt(32, gu_tok_spec) * z3.ZeroExt(32, gu_hid),
+                    ),
+                ),
+            )
+        ),
+    )
+
+    # --- 13b. Lift `fq15_complement_moe_down_combine_bf16_sm121` prologue & per-slot expert guard ---
+    dn_eptr, dn_ridx = z3.BitVecs("m13_dn_eptr m13_dn_ridx", 64)
+    dn_t, dn_topk, dn_hid, dn_inter = z3.BitVecs("m13_dn_t m13_dn_topk m13_dn_hid m13_dn_inter", 32)
+    dn_bx, dn_by, dn_s = z3.BitVecs("m13_dn_bx m13_dn_by m13_dn_s", 32)
+    dn_eid = z3.BitVec("m13_dn_eid", 32)
+    dn_rawptr = z3.BitVec("m13_dn_rawptr", 64)
+    dn_pnames = [p.name for p in dn_fn.params]
+
+    def _lift_dn_pro(target_pro: lifter.PtxFunction) -> lifter.PtxExecResult:
+        return lifter.PtxSymbolicExecutor(
+            target_pro,
+            params={
+                dn_pnames[5]: dn_t,
+                dn_pnames[6]: dn_topk,
+                dn_pnames[7]: dn_hid,
+                dn_pnames[8]: dn_inter,
+            },
+            special_regs={"%ctaid.x": dn_bx, "%ctaid.y": dn_by},
+        ).execute()
+
+    res_dn_pro = _lift_dn_pro(dn_pro)
+    dn_pro_premises = [
+        z3.ULE(dn_bx, BV32(4096, 32)),
+        z3.ULE(dn_by, BV32(1024, 32)),
+        dn_t >= BV32(-4, 32),
+        dn_t <= BV32(1024, 32),
+        dn_topk >= BV32(-2, 32),
+        dn_topk <= BV32(64, 32),
+        dn_hid >= BV32(-128, 32),
+        dn_hid <= BV32(65536, 32),
+        dn_inter >= BV32(-128, 32),
+        dn_inter <= BV32(65536, 32),
+    ]
+    dn_dims_ok = z3.And(
+        dn_t >= BV32(1, 32),
+        dn_topk >= BV32(1, 32),
+        dn_hid >= BV32(128, 32),
+        (dn_hid & BV32(127, 32)) == zero32,
+        dn_inter >= BV32(128, 32),
+        (dn_inter & BV32(127, 32)) == zero32,
+    )
+    dn_bounds_ok = z3.And(z3.ULT(dn_by, dn_t), z3.ULT(dn_bx << BV32(6, 32), dn_hid))
+    dn_spec_reach = z3.And(dn_dims_ok, dn_bounds_ok)
+    dn_st = res_dn_pro.exit_state.regs
+    dn_lifted_reach = z3.And(
+        z3.Not(dn_st[dn_pro_meta["dims_exit_pred"]]),
+        z3.Not(dn_st[dn_pro_meta["bounds_exit_pred"]]),
+    )
+    _prove_unsat(
+        "PTX-EQ-13",
+        dn_pro_premises,
+        z3.Not(
+            z3.And(
+                dn_st[dn_pro_meta["dims_exit_pred"]] == z3.Not(dn_dims_ok),
+                z3.Implies(dn_dims_ok, dn_st[dn_pro_meta["bounds_exit_pred"]] == z3.Not(dn_bounds_ok)),
+                dn_lifted_reach == dn_spec_reach,
+            )
+        ),
+    )
+
+    def _dn_slot_hook(_addr: z3.BitVecRef, width: int, _idx: int) -> z3.BitVecRef:
+        return dn_eid if width == 4 else dn_rawptr
+
+    res_dn_slot = lifter.PtxSymbolicExecutor(
+        dn_slot,
+        params={dn_pnames[0]: dn_eptr, dn_pnames[2]: dn_ridx, dn_pnames[6]: dn_topk},
+        special_regs={"%ctaid.y": dn_by},
+        init_regs={dn_slot_meta["s_reg"]: dn_s},
+        global_load_hook=_dn_slot_hook,
+    ).execute()
+    dn_slot_premises = [
+        z3.UGE(dn_topk, BV32(1, 32)),
+        z3.ULE(dn_topk, BV32(64, 32)),
+        z3.ULE(dn_by, BV32(1024, 32)),
+        z3.ULT(dn_s, dn_topk),
+    ]
+    dn_pick_spec = dn_by * dn_topk + dn_s
+    dn_eid_ok = dn_eid >= zero32
+    dn_ptr_ok = dn_rawptr != zero64
+    ds_st = res_dn_slot.exit_state.regs
+    _prove_unsat(
+        "PTX-EQ-13",
+        dn_slot_premises,
+        z3.Not(
+            z3.And(
+                ds_st[dn_slot_meta["pick_reg"]] == dn_pick_spec,
+                res_dn_slot.global_accesses[0].addr == dn_ridx + (z3.ZeroExt(32, dn_pick_spec) << BV64(2, 64)),
+                ds_st[dn_slot_meta["eid_exit_pred"]] == z3.Not(dn_eid_ok),
+                res_dn_slot.global_accesses[1].path_cond == dn_eid_ok,
+                z3.Implies(dn_eid_ok, res_dn_slot.global_accesses[1].addr == dn_eptr + (z3.ZeroExt(32, dn_eid) << BV64(3, 64))),
+                z3.Implies(dn_eid_ok, ds_st[dn_slot_meta["ptr_exit_pred"]] == z3.Not(dn_ptr_ok)),
+            )
+        ),
+    )
+
+    # --- 13c. Lift Base-3 `decode_base3_lane` + SMEM + sign-flip in BOTH `gate_up` AND `down_combine` ---
+    b_in, b_lane = z3.BitVecs("m13_b_in m13_b_lane", 32)
+    b_sc_u16 = z3.BitVec("m13_b_sc_u16", 16)
+    b3_premises = [
+        z3.ULE(b_in, BV32(255, 32)),
+        z3.ULT(b_lane, BV32(26, 32)),
+        z3.ULE(b_sc_u16, z3.BitVecVal(255, 16)),
+    ]
+    b_lane25 = b_lane == BV32(25, 32)
+    b_grp_base = b_lane * BV32(122, 32)
+
+    spec_bc = z3.If(z3.ULE(b_in, BV32(242, 32)), b_in, BV32(121, 32))
+    spec_q = z3.LShR(spec_bc * BV32(19, 32), 9)
+    spec_r = spec_bc - BV32(27, 32) * spec_q
+    spec_b3_neg = z3.If(b_lane25, z3.UGT(spec_r, BV32(13, 32)), z3.UGT(spec_bc, BV32(121, 32)))
+    spec_b3_idx = z3.If(
+        b_lane25,
+        z3.If(z3.UGT(spec_r, BV32(13, 32)), BV32(26, 32) - spec_r, spec_r),
+        z3.If(z3.UGT(spec_bc, BV32(121, 32)), BV32(242, 32) - spec_bc, spec_bc),
+    )
+
+    def _lift_b3(target_sl: lifter.PtxFunction, meta: dict[str, str]) -> lifter.PtxExecResult:
+        return lifter.PtxSymbolicExecutor(
+            target_sl,
+            init_regs={
+                meta["in_reg"]: b_in,
+                meta["lane25_pred"]: b_lane25,
+                meta["rs_in_reg"]: b_sc_u16,
+                meta["grp_base_reg"]: b_grp_base,
+            },
+        ).execute()
+
+    res_gu_b3 = _lift_b3(gu_b3, gu_b3_meta)
+    res_dn_b3 = _lift_b3(dn_b3, dn_b3_meta)
+
+    for res_b3, meta in ((res_gu_b3, gu_b3_meta), (res_dn_b3, dn_b3_meta)):
+        st = res_b3.exit_state.regs
+        sc_f32 = st[meta["sc_f32_reg"]]
+        smem_off = st[meta["smem_addr_reg"]] - st[meta["smem_sym_reg"]]
+        _prove_unsat(
+            "PTX-EQ-13",
+            b3_premises,
+            z3.Not(
+                z3.And(
+                    st[meta["bc_reg"]] == spec_bc,
+                    st[meta["idx_reg"]] == spec_b3_idx,
+                    st[meta["neg_pred"]] == spec_b3_neg,
+                    st[meta["sc_out_reg"]] == z3.If(spec_b3_neg, sc_f32 ^ BV32(0x80000000, 32), sc_f32),
+                    # Exact Byte-25 Breakthrough-2B `/27` division + remainder bounds (`0 <= r <= 26`)
+                    z3.Implies(
+                        b_lane25,
+                        z3.And(
+                            st[meta["q_reg"]] == spec_q,
+                            st[meta["r_reg"]] == spec_r,
+                            BV32(27, 32) * st[meta["q_reg"]] + st[meta["r_reg"]] == spec_bc,
+                            z3.ULE(st[meta["r_reg"]], BV32(26, 32)),
+                            z3.ULE(st[meta["idx_reg"]], BV32(13, 32)),
+                        ),
+                    ),
+                    z3.Implies(z3.Not(b_lane25), z3.ULE(st[meta["idx_reg"]], BV32(121, 32))),
+                    # Static SMEM bounds: 1 block = 3064 floats = 12,256 B (4 blocks = 49,024 B <= 48 KiB)
+                    smem_off == ((b_grp_base + spec_b3_idx) << BV32(2, 32)),
+                    z3.ULT(smem_off, BV32(3064 * 4, 32)),
+                )
+            ),
+        )
+
+    # --- 13d. Lift 4-bit Sign-1b Complement Power-Set fold in BOTH `gate_up` AND `down_combine` ---
+    s1b_word = z3.BitVec("m13_s1b_word", 32)
+    s1b_lane = z3.BitVec("m13_s1b_lane", 32)
+    s1b_smem_base = z3.BitVec("m13_s1b_smem_base", 32)
+    s1b_sc_byte = z3.BitVec("m13_s1b_sc_byte", 8)
+    s1b_premises = [z3.ULT(s1b_lane, BV32(32, 32))]
+    s1b_shift = (s1b_lane & BV32(7, 32)) << BV32(2, 32)
+    s1b_lane_base = s1b_lane << BV32(3, 32)
+
+    spec_nib = z3.LShR(s1b_word, s1b_shift) & BV32(15, 32)
+    spec_s1b_neg = z3.UGE(spec_nib, BV32(8, 32))
+    spec_s1b_idx = z3.If(spec_s1b_neg, spec_nib ^ BV32(15, 32), spec_nib)
+
+    def _s1b_load_hook(_addr: z3.BitVecRef, _width: int, _idx: int) -> z3.BitVecRef:
+        return s1b_sc_byte
+
+    def _lift_s1b(target_sl: lifter.PtxFunction, meta: dict[str, str]) -> lifter.PtxExecResult:
+        return lifter.PtxSymbolicExecutor(
+            target_sl,
+            init_regs={
+                meta["word_reg"]: s1b_word,
+                meta["shift_reg"]: s1b_shift,
+                meta["lane_base_reg"]: s1b_lane_base,
+                meta["smem_base_reg"]: s1b_smem_base,
+            },
+            global_load_hook=_s1b_load_hook,
+        ).execute()
+
+    res_gu_s1b = _lift_s1b(gu_s1b, gu_s1b_meta)
+    res_dn_s1b = _lift_s1b(dn_s1b, dn_s1b_meta)
+
+    for res_s1b, meta in ((res_gu_s1b, gu_s1b_meta), (res_dn_s1b, dn_s1b_meta)):
+        st = res_s1b.exit_state.regs
+        sc_f32 = st[meta["sc_f32_reg"]]
+        smem_off = st[meta["smem_addr_reg"]] - s1b_smem_base
+        _prove_unsat(
+            "PTX-EQ-13",
+            s1b_premises,
+            z3.Not(
+                z3.And(
+                    st[meta["nib_reg"]] == spec_nib,
+                    st[meta["neg_pred"]] == spec_s1b_neg,
+                    st[meta["idx_reg"]] == spec_s1b_idx,
+                    z3.ULT(st[meta["idx_reg"]], BV32(8, 32)),
+                    st[meta["sc_out_reg"]] == z3.If(spec_s1b_neg, sc_f32 ^ BV32(0x80000000, 32), sc_f32),
+                    # 1 block = 32 groups x 8 floats = 256 floats = 1,024 B (40 blocks = 40,960 B <= 49,024 B)
+                    smem_off == ((s1b_lane_base + spec_s1b_idx) << BV32(2, 32)),
+                    z3.ULT(smem_off, BV32(256 * 4, 32)),
+                )
+            ),
+        )
+
+    n_lifted = (
+        res_gu_pro.instructions_lifted
+        + res_dn_pro.instructions_lifted
+        + res_dn_slot.instructions_lifted
+        + res_gu_b3.instructions_lifted
+        + res_dn_b3.instructions_lifted
+        + res_gu_s1b.instructions_lifted
+        + res_dn_s1b.instructions_lifted
+    )
+
+    # Anti-vacuity witness across active gate_up + down_combine + Base-3 + Sign-1b paths.
+    witness = _check_anti_vacuity(
+        "PTX-EQ-13",
+        gu_pro_premises + [gu_spec_reach, b_in == BV32(200, 32), b_lane == BV32(25, 32), spec_s1b_neg],
+        lambda m: (
+            f"t={m.eval(gu_t, model_completion=True).as_long()}, "
+            f"top_k={m.eval(gu_topk, model_completion=True).as_long()}, "
+            f"hidden={m.eval(gu_hid, model_completion=True).as_long()}, "
+            f"b=200(lane25->idx={m.eval(spec_b3_idx, model_completion=True).as_long()}), "
+            f"nib=0x{m.eval(spec_nib, model_completion=True).as_long():X}->idx={m.eval(spec_s1b_idx, model_completion=True).as_long()}"
+        ),
+    )
+
+    # Quad PTX-level mutations across BOTH kernels:
+    #   (1) `down_combine` prologue: weaken `(inter & 127) != 0` (`127` -> `63`) -> `inter=192` bypasses 128-multiple guard!
+    mut_dn_pro, mut_pro_desc = lifter.mutate_replace_imm(dn_pro, "and.b32", "127", "63", occurrence=1)
+    m_dn_res = _lift_dn_pro(mut_dn_pro)
+    m_dn_dims_exit = m_dn_res.exit_state.regs[dn_pro_meta["dims_exit_pred"]]
+    mut_pro_ce = _check_mutation_sat(
+        "PTX-EQ-13",
+        dn_pro_premises,
+        m_dn_dims_exit != z3.Not(dn_dims_ok),
+        lambda m: (
+            f"t={m.eval(dn_t, model_completion=True).as_long()}, "
+            f"hidden={m.eval(dn_hid, model_completion=True).as_long()}, "
+            f"inter={m.eval(dn_inter, model_completion=True).as_long()} -> "
+            f"mut_exit={m.eval(m_dn_dims_exit, model_completion=True)} "
+            f"vs spec_exit={m.eval(z3.Not(dn_dims_ok), model_completion=True)}"
+        ),
+    )
+
+    #   (2) `gate_up` Base-3 OOB clamp: `setp.lt.u32 ..., 243` -> `244` -> byte 243 escapes clamping!
+    mut_gu_b3, mut_oob_desc = lifter.mutate_replace_imm(gu_b3, "setp.lt.u32", "243", "244", occurrence=0)
+    m_oob_res = _lift_b3(mut_gu_b3, gu_b3_meta)
+    mut_oob_ce = _check_mutation_sat(
+        "PTX-EQ-13",
+        b3_premises,
+        m_oob_res.exit_state.regs[gu_b3_meta["bc_reg"]] != spec_bc,
+        lambda m: (
+            f"b={m.eval(b_in, model_completion=True).as_long()} -> "
+            f"mut_bc={m.eval(m_oob_res.exit_state.regs[gu_b3_meta['bc_reg']], model_completion=True).as_long()} "
+            f"vs spec_bc={m.eval(spec_bc, model_completion=True).as_long()}"
+        ),
+    )
+
+    #   (3) `down_combine` Byte-25 magic multiplier: `mul.lo.s32 ..., 19` -> `18` -> remainder `r > 26`!
+    mut_dn_b3, mut_div_desc = lifter.mutate_replace_imm(dn_b3, "mul.lo.s32", "19", "18", occurrence=0)
+    m_div_res = _lift_b3(mut_dn_b3, dn_b3_meta)
+    mut_div_ce = _check_mutation_sat(
+        "PTX-EQ-13",
+        b3_premises + [b_lane25],
+        z3.UGT(m_div_res.exit_state.regs[dn_b3_meta["r_reg"]], BV32(26, 32)),
+        lambda m: (
+            f"bc={m.eval(spec_bc, model_completion=True).as_long()} -> "
+            f"mut_q={m.eval(m_div_res.exit_state.regs[dn_b3_meta['q_reg']], model_completion=True).as_long()}, "
+            f"mut_r={m.eval(m_div_res.exit_state.regs[dn_b3_meta['r_reg']], model_completion=True).as_long()} (>26!)"
+        ),
+    )
+
+    #   (4) `gate_up` 4-bit Sign-1b complement XOR: `xor.b32 ..., 15` -> `14` -> `nib=0x8` folds to wrong index!
+    mut_gu_s1b, mut_s1b_desc = lifter.mutate_replace_imm(gu_s1b, "xor.b32", "15", "14", occurrence=0)
+    m_s1b_res = _lift_s1b(mut_gu_s1b, gu_s1b_meta)
+    mut_s1b_ce = _check_mutation_sat(
+        "PTX-EQ-13",
+        s1b_premises,
+        m_s1b_res.exit_state.regs[gu_s1b_meta["idx_reg"]] != spec_s1b_idx,
+        lambda m: (
+            f"nib=0x{m.eval(spec_nib, model_completion=True).as_long():X} -> "
+            f"mut_idx={m.eval(m_s1b_res.exit_state.regs[gu_s1b_meta['idx_reg']], model_completion=True).as_long()} "
+            f"vs spec_idx={m.eval(spec_s1b_idx, model_completion=True).as_long()}"
+        ),
+    )
+
+    elapsed_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+    return TheoremProofResult(
+        theorem="PTX-EQ-13",
+        kernel_source="kernels/gb10/common/fq15_complement_moe.cu",
+        ptx_entry="fq15_complement_moe_gate_up_swiglu_sm121 + fq15_complement_moe_down_combine_bf16_sm121",
+        ptx_instructions_lifted=n_lifted,
+        premises_satisfiable=True,
+        anti_vacuity_witness=witness,
+        theorem_proved=True,
+        mutation_caught=True,
+        mutation_description=f"{mut_pro_desc} || {mut_oob_desc} || {mut_div_desc} || {mut_s1b_desc}",
+        mutation_counterexample=f"[dn_guard] {mut_pro_ce} || [oob242] {mut_oob_ce} || [div27] {mut_div_ce} || [sign1b4] {mut_s1b_ce}",
+        solver_ms=elapsed_ms,
+        subchecks=(
+            "compiled_moe_gate_up_and_down_cta_uniform_guards_and_expert_null_checks",
+            "compiled_moe_base3_oob_clamp_complement_fold_and_byte25_div27_magic_in_both_kernels",
+            "compiled_moe_sign1b_4bit_complement_fold_smem_bounds_and_ieee754_sign_flip_in_both_kernels",
+        ),
+        status="PROVED (PTX-LIFTED, NON-VACUOUS & MUTATION-SENSITIVE)",
+    )
+
+
+# ---------------------------------------------------------------------------
 # Suite Runner & CLI
 # ---------------------------------------------------------------------------
 
@@ -8709,6 +9612,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_pascal = OFFLINE_PTX_FIXTURES["pascal_shell16_gemv"]
         ptx_fq15_comp = OFFLINE_PTX_FIXTURES["fq15_complement_lut_gemv"]
         ptx_voronoi = OFFLINE_PTX_FIXTURES["voronoi_lmhead_refine"]
+        ptx_fq15_moe = OFFLINE_PTX_FIXTURES["fq15_complement_moe"]
     else:
         nvcc_version = _detect_nvcc_version()
         if nvcc_version is None:
@@ -8735,6 +9639,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         ptx_pascal = bundle["pascal_shell16_gemv"]
         ptx_fq15_comp = bundle["fq15_complement_lut_gemv"]
         ptx_voronoi = bundle["voronoi_lmhead_refine"]
+        ptx_fq15_moe = bundle["fq15_complement_moe"]
 
     proofs = [
         verify_ptx_eq_1_fq15_5trit(ptx_fq15),
@@ -8749,6 +9654,7 @@ def verify_all_ptx_functional_equiv(*, offline_selftest: bool = False) -> dict[s
         verify_ptx_eq_10_dyadic_and_pascal_shell16(ptx_dyadic, ptx_pascal),
         verify_ptx_eq_11_fq15_complement_and_powerset(ptx_fq15_comp),
         verify_ptx_eq_12_voronoi_witness_and_dequant(ptx_voronoi),
+        verify_ptx_eq_13_fq15_complement_moe(ptx_fq15_moe),
     ]
 
     total_ms = round((time.perf_counter() - t_total) * 1000.0, 2)

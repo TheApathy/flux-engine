@@ -25,6 +25,11 @@ use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle, PinnedHostBuffer};
 use spark_runtime::kernel_args::KernelLaunch;
 
 use super::device_allocs::{DeviceAllocs, SharedGpu};
+use super::fq15_complement_lut::{
+    Fq15ComplementLutPolicy, Fq15ComplementMoeDownArgs, Fq15ComplementMoeGateUpArgs,
+    Fq15ComplementMoeKernels, launch_fq15_complement_moe_down_combine_bf16,
+    launch_fq15_complement_moe_gate_up_swiglu,
+};
 use super::fwd::V41RoutedMoe;
 use super::moe::{COMBINE_MODULE, ROUTE_TOPK_FN};
 use super::moe_decode::DECODE_MODULE;
@@ -1059,6 +1064,7 @@ pub struct Fq15RoutedMoe {
     fwht_f32: KernelHandle,
     gate_up_b3: Option<KernelHandle>,
     down_b3: Option<KernelHandle>,
+    complement_moe: Option<Fq15ComplementMoeKernels>,
     gate_up_e811: Option<KernelHandle>,
     down_e811: Option<KernelHandle>,
     gate_up_e812: Option<KernelHandle>,
@@ -1680,6 +1686,13 @@ impl Fq15RoutedMoe {
                 None,
             ),
             Fq15Format::QtipApex => (None, None, None, None, None, None, None, None),
+        };
+        let complement_moe = if format == Fq15Format::Base3Sign1b {
+            let policy = Fq15ComplementLutPolicy::from_env()?;
+            let loaded = Fq15ComplementMoeKernels::try_load(gpu);
+            Fq15ComplementMoeKernels::resolve_for_policy(policy, loaded)?
+        } else {
+            None
         };
         let mut allocs = DeviceAllocs::owned(shared.clone());
 
@@ -2623,6 +2636,7 @@ impl Fq15RoutedMoe {
             .is_some_and(|qt| qt.x_fp8_dev != DevicePtr::NULL);
         tracing::info!(
             format = fmt_str,
+            complement_lut_moe = complement_moe.is_some(),
             apex_v2_plane = any_apex_v2,
             tc64_fp8_prefill,
             hybrid_expert_cache = lru_cache.is_some(),
@@ -2648,6 +2662,7 @@ impl Fq15RoutedMoe {
             fwht_f32,
             gate_up_b3,
             down_b3,
+            complement_moe,
             gate_up_e811,
             down_e811,
             gate_up_e812,
@@ -3679,22 +3694,43 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     expert_is_b3: Some(is_b3),
                 },
             ) => {
-                KernelLaunch::new(gpu, self.gate_up_b3.context("missing gate_up_b3")?)
-                    .grid([(self.inter as u32).div_ceil(8), (t * TOP_K) as u32, 1])
-                    .block([256, 1, 1])
-                    .shared_mem((self.hidden * 4) as u32)
-                    .arg_ptr(*expert_ptrs)
-                    .arg_ptr(*is_b3)
-                    .arg_ptr(self.route_idx_dev)
-                    .arg_ptr(self.route_w_dev)
-                    .arg_ptr(self.x_rot_dev)
-                    .arg_ptr(self.h_buf_dev)
-                    .arg_u32(t as u32)
-                    .arg_u32(TOP_K as u32)
-                    .arg_u32(self.hidden as u32)
-                    .arg_u32(self.inter as u32)
-                    .arg_f32(self.swiglu_limit)
-                    .launch(ops.stream)?;
+                if let Some(comp) = self.complement_moe {
+                    launch_fq15_complement_moe_gate_up_swiglu(
+                        gpu,
+                        comp.gate_up_swiglu(),
+                        &Fq15ComplementMoeGateUpArgs {
+                            expert_ptrs: *expert_ptrs,
+                            expert_is_b3: *is_b3,
+                            route_idx: self.route_idx_dev,
+                            route_w: self.route_w_dev,
+                            x_rot: self.x_rot_dev,
+                            h_out: self.h_buf_dev,
+                            t,
+                            top_k: TOP_K,
+                            hidden: self.hidden,
+                            inter: self.inter,
+                            swiglu_limit: self.swiglu_limit,
+                        },
+                        ops.stream,
+                    )?;
+                } else {
+                    KernelLaunch::new(gpu, self.gate_up_b3.context("missing gate_up_b3")?)
+                        .grid([(self.inter as u32).div_ceil(8), (t * TOP_K) as u32, 1])
+                        .block([256, 1, 1])
+                        .shared_mem((self.hidden * 4) as u32)
+                        .arg_ptr(*expert_ptrs)
+                        .arg_ptr(*is_b3)
+                        .arg_ptr(self.route_idx_dev)
+                        .arg_ptr(self.route_w_dev)
+                        .arg_ptr(self.x_rot_dev)
+                        .arg_ptr(self.h_buf_dev)
+                        .arg_u32(t as u32)
+                        .arg_u32(TOP_K as u32)
+                        .arg_u32(self.hidden as u32)
+                        .arg_u32(self.inter as u32)
+                        .arg_f32(self.swiglu_limit)
+                        .launch(ops.stream)?;
+                }
 
                 self.invoke_activation_tap(ops, layer, t, y)?;
                 KernelLaunch::new(gpu, self.fwht_f32)
@@ -3705,20 +3741,39 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                     .arg_u32(self.inter as u32)
                     .launch(ops.stream)?;
 
-                KernelLaunch::new(gpu, self.down_b3.context("missing down_b3")?)
-                    .grid([(self.hidden as u32).div_ceil(8), t as u32, 1])
-                    .block([256, 1, 1])
-                    .shared_mem((self.inter * 4) as u32)
-                    .arg_ptr(*expert_ptrs)
-                    .arg_ptr(*is_b3)
-                    .arg_ptr(self.route_idx_dev)
-                    .arg_ptr(self.h_buf_dev)
-                    .arg_ptr(out)
-                    .arg_u32(t as u32)
-                    .arg_u32(TOP_K as u32)
-                    .arg_u32(self.hidden as u32)
-                    .arg_u32(self.inter as u32)
-                    .launch(ops.stream)?;
+                if let Some(comp) = self.complement_moe {
+                    launch_fq15_complement_moe_down_combine_bf16(
+                        gpu,
+                        comp.down_combine_bf16(),
+                        &Fq15ComplementMoeDownArgs {
+                            expert_ptrs: *expert_ptrs,
+                            expert_is_b3: *is_b3,
+                            route_idx: self.route_idx_dev,
+                            h_rot: self.h_buf_dev,
+                            out_bf16: out,
+                            t,
+                            top_k: TOP_K,
+                            hidden: self.hidden,
+                            inter: self.inter,
+                        },
+                        ops.stream,
+                    )?;
+                } else {
+                    KernelLaunch::new(gpu, self.down_b3.context("missing down_b3")?)
+                        .grid([(self.hidden as u32).div_ceil(8), t as u32, 1])
+                        .block([256, 1, 1])
+                        .shared_mem((self.inter * 4) as u32)
+                        .arg_ptr(*expert_ptrs)
+                        .arg_ptr(*is_b3)
+                        .arg_ptr(self.route_idx_dev)
+                        .arg_ptr(self.h_buf_dev)
+                        .arg_ptr(out)
+                        .arg_u32(t as u32)
+                        .arg_u32(TOP_K as u32)
+                        .arg_u32(self.hidden as u32)
+                        .arg_u32(self.inter as u32)
+                        .launch(ops.stream)?;
+                }
             }
             (Fq15Format::QtipApex, LayerStorage::Resident { expert_ptrs, .. }) => {
                 let apex_ld = ld.apex.as_ref().context("missing ApexLayerDev")?;

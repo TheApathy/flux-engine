@@ -167,6 +167,8 @@ mod ssm_mamba;
 mod ssm_preproc;
 #[path = "ops/tensor_fp8.rs"]
 mod tensor_fp8;
+#[path = "ops/voronoi_lm_head.rs"]
+pub mod voronoi_lm_head;
 #[path = "ops/w4a4_decode_sk3.rs"]
 pub mod w4a4_decode_sk3;
 
@@ -258,6 +260,7 @@ pub use ssm_gdn_batched::*;
 pub use ssm_mamba::*;
 pub use ssm_preproc::*;
 pub use tensor_fp8::*;
+pub use voronoi_lm_head::*;
 pub use w4a4_decode_sk3::*;
 
 #[cfg(test)]

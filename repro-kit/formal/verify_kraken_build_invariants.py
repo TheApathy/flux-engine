@@ -2937,6 +2937,221 @@ def build_k34_fq15_complement_and_voronoi_witness(
     return premises, [z3.Not(z3.And(prop_base3, prop_powerset, prop_voronoi))]
 
 
+def build_k35_voronoi_witness_and_dyadic_layout(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K35: Voronoi witness fail-closed classification, row-decode geometry & Dyadic-BF16 layout monotonicity.
+
+    Source-coupled to `crates/spark-model/src/layers/ops/voronoi_lm_head.rs`
+    (`WITNESS_FAIL_CLOSED_BIT`, `MAX_ALLOWED_WITNESSES`, `classify_witness_count`,
+    `voronoi_row_decode_launch_geometry`) and `crates/spark-model/src/weight_map/dyadic_gpu.rs`
+    (`validate_dyadic_dims`, `validate_dyadic_layout`, `DyadicBf16GpuWeight`).
+    """
+    BV32 = z3.BitVecVal
+    BV64 = z3.BitVecVal
+
+    # 1. Pure fail-closed witness count classification (`u32`, max_witnesses in 1..=65535).
+    raw_count = z3.BitVec("k35_raw_count", 32)
+    max_wit = z3.BitVec("k35_max_wit", 32)
+
+    # 2. `voronoi_row_decode_launch_geometry(num_rows)` coverage & zero-overflow bounds.
+    num_rows = z3.BitVec("k35_num_rows", 32)
+
+    # 3. `DyadicBf16GpuWeight` stage byte monotonicity & checked dimensions (Z3 Real for <10 ms proof).
+    d_rows, d_kw32 = z3.Reals("k35_d_rows k35_d_kw32")
+    d_exp_pad, d_off_bytes = z3.Reals("k35_d_exp_pad k35_d_off_bytes")
+
+    premises: list[z3.BoolRef] = [
+        z3.UGE(max_wit, BV32(1, 32)),
+        z3.ULE(max_wit, BV32(65_535, 32)),
+        z3.UGE(num_rows, BV32(1, 32)),
+        z3.ULE(num_rows, BV32(1 << 28, 32)),
+        d_rows >= z3.RealVal(1),
+        d_rows <= z3.RealVal(1 << 24),
+        d_kw32 >= z3.RealVal(1),
+        d_kw32 <= z3.RealVal(1 << 20),
+        d_exp_pad >= z3.RealVal(16),  # TANS_TAIL_PAD_BYTES == 16
+        d_off_bytes >= z3.RealVal(16),  # >= 2 x u64 tile offsets
+    ]
+
+    # Exact `classify_witness_count(raw_count, max_wit)` model.
+    anom_bit = BV32(0x8000_0000, 32)
+    is_anom = (raw_count & anom_bit) != BV32(0, 32)
+    # Deliberate 1-line mutation: off-by-one overflow limit `max_wit + 1` lets `raw_count == max_wit + 1`
+    # slip into `RefineWitnesses`, causing an OOB index in `witness_ids[max_witnesses + 1]`!
+    overflow_cmp = z3.UGT(raw_count, max_wit + BV32(1, 32)) if mutated else z3.UGT(raw_count, max_wit)
+    STATE_CERTIFIED_ZERO = BV32(0, 32)
+    STATE_REFINE = BV32(1, 32)
+    STATE_FAIL_CLOSED = BV32(2, 32)
+    state = z3.If(
+        is_anom,
+        STATE_FAIL_CLOSED,
+        z3.If(
+            overflow_cmp,
+            STATE_FAIL_CLOSED,
+            z3.If(raw_count == BV32(0, 32), STATE_CERTIFIED_ZERO, STATE_REFINE),
+        ),
+    )
+    anomaly_flag = z3.If(is_anom, z3.BoolVal(True), z3.BoolVal(False))
+
+    prop_witness = z3.And(
+        z3.Or(is_anom, z3.UGT(raw_count, max_wit)) == (state == STATE_FAIL_CLOSED),
+        (raw_count == BV32(0, 32)) == (state == STATE_CERTIFIED_ZERO),
+        z3.And(z3.UGE(raw_count, BV32(1, 32)), z3.ULE(raw_count, max_wit)) == (state == STATE_REFINE),
+        z3.Or(state == STATE_CERTIFIED_ZERO, state == STATE_REFINE, state == STATE_FAIL_CLOSED),
+        z3.Implies(state == STATE_FAIL_CLOSED, anomaly_flag == is_anom),
+        z3.Implies(
+            state == STATE_REFINE,
+            z3.And(
+                z3.ULT(raw_count, anom_bit),
+                z3.ULE(raw_count + BV32(1, 32), max_wit + BV32(1, 32)),
+                z3.ULE(raw_count + BV32(1, 32), BV32(65_536, 32)),
+            ),
+        ),
+    )
+
+    # Exact `voronoi_row_decode_launch_geometry(num_rows)` model (`<=64 => (n, 32)` else `(ceil(n/4), 128)`).
+    is_small = z3.ULE(num_rows, BV32(64, 32))
+    grid_x = z3.If(is_small, num_rows, z3.LShR(num_rows + BV32(3, 32), 2))
+    warps_per_cta = z3.If(is_small, BV32(1, 32), BV32(4, 32))
+    block_x = z3.If(is_small, BV32(32, 32), BV32(128, 32))
+    total_warps64 = z3.ZeroExt(32, grid_x) * z3.ZeroExt(32, warps_per_cta)
+    num_rows64 = z3.ZeroExt(32, num_rows)
+
+    prop_geom = z3.And(
+        z3.UGE(grid_x, BV32(1, 32)),
+        block_x == warps_per_cta * BV32(32, 32),
+        z3.UGE(total_warps64, num_rows64),
+        z3.ULT(total_warps64 - num_rows64, BV64(4, 64)),
+        z3.Implies(is_small, total_warps64 == num_rows64),
+    )
+
+    # Exact `DyadicBf16GpuWeight` plane sizing (`cols = 32 * k_w32`, `3b + 2b + 3b == 8b`, LUT = 8192 B).
+    d_cols = z3.RealVal(32) * d_kw32
+    d_elems = d_rows * d_cols
+    sm0_bytes = d_rows * z3.RealVal(12) * d_kw32  # (elems / 8) * 3
+    stage0_bytes = sm0_bytes + d_exp_pad + d_off_bytes + z3.RealVal(8192)
+    stage1_bytes = d_rows * z3.RealVal(8) * d_kw32  # elems / 4
+    stage2_bytes = d_rows * z3.RealVal(12) * d_kw32  # (elems / 8) * 3
+    total_gpu_bytes = stage0_bytes + stage1_bytes + stage2_bytes
+    raw_bf16_bytes = z3.RealVal(2) * d_elems
+
+    prop_dyadic = z3.And(
+        d_cols >= z3.RealVal(32),
+        stage0_bytes > z3.RealVal(0),
+        stage1_bytes > z3.RealVal(0),
+        stage2_bytes > z3.RealVal(0),
+        stage0_bytes < stage0_bytes + stage1_bytes,
+        stage0_bytes + stage1_bytes < total_gpu_bytes,
+        stage1_bytes < stage2_bytes,
+        sm0_bytes + stage1_bytes + stage2_bytes == d_elems,
+        raw_bf16_bytes < z3.RealVal(1 << 64),
+    )
+
+    return premises, [z3.Not(z3.And(prop_witness, prop_geom, prop_dyadic))]
+
+
+def build_k36_fq15_complement_moe_powerset4_and_guard(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K36: FQ15 MoE 4-bit Sign-1b complement symmetry, 48 KiB SMEM union bound & CTA-uniform launch guards.
+
+    Source-coupled to `kernels/gb10/common/fq15_complement_moe.cu` (`SIGN1B_TILE_BLOCKS`,
+    `SIGN1B_BLK_ENTRIES`, `BASE3_LUT_ENTRIES`, `MoeLutSmem`, `build_sign1b_4bit_lut`,
+    `fq15_complement_moe_gate_up_swiglu_sm121`, `fq15_complement_moe_down_combine_bf16_sm121`) and
+    `crates/spark-model/src/weight_loader/deepseek_v41/fq15_complement_lut.rs`
+    (`FQ15_COMPLEMENT_BLOCK_K`, `FQ15_COMPLEMENT_ROWS_PER_CTA`,
+    `launch_fq15_complement_moe_gate_up_swiglu`, `launch_fq15_complement_moe_down_combine_bf16`).
+    """
+    BV4 = z3.BitVecVal
+
+    # 1. Exact 4-bit Sign-1b complement symmetry `T[m ^ 0xF] = -T[m]` over ALL 16 nibbles & ALL x in R^4.
+    m = z3.BitVec("k36_nib", 4)
+    x0, x1, x2, x3 = z3.Reals("k36_x0 k36_x1 k36_x2 k36_x3")
+
+    # 2. CTA-uniform MoE launch guards & `ceil(N / 64) * 64 >= N` full row coverage.
+    t, top_k, hidden, inter = z3.Ints("k36_t k36_top_k k36_hidden k36_inter")
+    eid, raw_ptr = z3.Ints("k36_eid k36_raw_ptr")
+    n_rows, target_row = z3.Ints("k36_n_rows k36_target_row")
+
+    premises: list[z3.BoolRef] = [
+        n_rows >= 1,
+        n_rows <= (1 << 24),
+        target_row >= 0,
+        target_row < n_rows,
+        raw_ptr >= 0,
+    ]
+
+    def _dot4(nib: z3.BitVecRef) -> z3.ArithRef:
+        xs = (x0, x1, x2, x3)
+        terms = [
+            z3.If(z3.Extract(bit, bit, nib) == z3.BitVecVal(1, 1), xs[bit], -xs[bit])
+            for bit in range(4)
+        ]
+        return terms[0] + terms[1] + terms[2] + terms[3]
+
+    # Deliberate 1-line mutation: `m ^ 0xE` instead of `m ^ 0xF` drops bit-0 inversion, breaking `T[m ^ 0xF] = -T[m]`!
+    xor_mask = BV4(0xE, 4) if mutated else BV4(0xF, 4)
+    neg = z3.UGE(m, BV4(8, 4))
+    idx = z3.If(neg, m ^ xor_mask, m)
+    t_m = _dot4(m)
+    t_comp = _dot4(m ^ BV4(0xF, 4))
+    t_folded = z3.If(neg, -_dot4(idx), _dot4(idx))
+
+    # Static 48 KiB SMEM union bound (`MoeLutSmem`: Base-3 4*3064*4 = 49,024 B vs Sign-1b 40*256*4 = 40,960 B).
+    base3_entries = 25 * 122 + 14  # 3064
+    base3_smem_bytes = 4 * base3_entries * 4  # 49,024 B
+    sign1b_entries = 32 * 8  # 256
+    sign1b_smem_bytes = 40 * sign1b_entries * 4  # 40,960 B
+    static_smem_limit = 49_152  # 48 KiB hardware static SMEM limit
+
+    prop_sign1b_and_smem = z3.And(
+        z3.ULT(idx, BV4(8, 4)),
+        z3.Extract(3, 3, idx) == z3.BitVecVal(0, 1),
+        t_comp == -t_m,
+        t_folded == t_m,
+        z3.BoolVal(base3_entries == 3064),
+        z3.BoolVal(base3_smem_bytes == 49_024),
+        z3.BoolVal(sign1b_entries == 256),
+        z3.BoolVal(sign1b_smem_bytes == 40_960),
+        z3.BoolVal(sign1b_smem_bytes <= base3_smem_bytes),
+        z3.BoolVal(base3_smem_bytes <= static_smem_limit),
+    )
+
+    # CTA-uniform launch guards (`gate_up_swiglu` & `down_combine`) and `ceil(N/64)*64` row coverage.
+    gate_up_ok = z3.And(t >= 1, top_k >= 1, hidden >= 128, hidden % 128 == 0, inter >= 1)
+    down_ok = z3.And(t >= 1, top_k >= 1, hidden >= 128, hidden % 128 == 0, inter >= 128, inter % 128 == 0)
+    expert_ok = z3.And(eid >= 0, raw_ptr != 0)
+
+    grid_x = (n_rows + 63) / 64
+    cta_x = target_row / 64
+    in_cta = target_row % 64
+    wid = in_cta / 4
+    r_lane = in_cta % 4
+    reconstructed_row = cta_x * 64 + wid * 4 + r_lane
+
+    prop_guards = z3.And(
+        z3.Implies(down_ok, gate_up_ok),
+        z3.Implies(gate_up_ok, z3.And(hidden / 128 >= 1, (hidden / 128) * 128 == hidden)),
+        z3.Implies(down_ok, z3.And(inter / 128 >= 1, (inter / 128) * 128 == inter)),
+        z3.Implies(z3.Or(eid < 0, raw_ptr == 0), z3.Not(expert_ok)),
+        grid_x >= 1,
+        grid_x * 64 >= n_rows,
+        grid_x * 64 - n_rows < 64,
+        cta_x >= 0,
+        cta_x < grid_x,
+        wid >= 0,
+        wid < 16,
+        r_lane >= 0,
+        r_lane < 4,
+        reconstructed_row == target_row,
+        reconstructed_row >= 0,
+        reconstructed_row < n_rows,
+    )
+
+    return premises, [z3.Not(z3.And(prop_sign1b_and_smem, prop_guards))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -3245,6 +3460,24 @@ THEOREM_SPECS: tuple[
             "kernels/gb10/common/voronoi_lmhead_refine.cu",
         ),
         build_k34_fq15_complement_and_voronoi_witness,
+    ),
+    (
+        "K35_VoronoiWitnessClassificationAndDyadicLayoutMonotonicity",
+        "forall raw_count in u32, max_witnesses in 1..=65535, num_rows>=1 & Dyadic-BF16 shapes (rows>=1, 32|cols): classify_witness_count exhaustively & disjointly partitions FailClosedOverflow / CertifiedZeroWitnesses / RefineWitnesses without OOB, voronoi_row_decode_launch_geometry covers num_rows with <4 slack warps, and DyadicBf16GpuWeight satisfies 0<stage0<stage0+stage1<total_gpu_bytes",
+        (
+            "crates/spark-model/src/layers/ops/voronoi_lm_head.rs",
+            "crates/spark-model/src/weight_map/dyadic_gpu.rs",
+        ),
+        build_k35_voronoi_witness_and_dyadic_layout,
+    ),
+    (
+        "K36_Fq15ComplementMoePowerSet4BitAndRouteGuard",
+        "forall 4-bit nibbles m in 0..15, x in R^4 & MoE launch dims: Sign-1b complement T[m^0xF]==-T[m] folds into 8 entries (40*256*4=40,960 B <= 49,024 B <= 48 KiB static SMEM), CTA-uniform guards reject invalid dims/negative eid/null expert_ptrs, and ceil(N/64)*64 covers every row [0..N) with zero OOB writes",
+        (
+            "kernels/gb10/common/fq15_complement_moe.cu",
+            "crates/spark-model/src/weight_loader/deepseek_v41/fq15_complement_lut.rs",
+        ),
+        build_k36_fq15_complement_moe_powerset4_and_guard,
     ),
 )
 
@@ -3874,6 +4107,56 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+void\s+lmhead_collect_witness_set_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_dequant_rows\(',
             r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_decode_rows_gemv_fp32\(',
+        ),
+    ),
+    (
+        "crates/spark-model/src/layers/ops/voronoi_lm_head.rs",
+        (
+            r"pub\s+const\s+WITNESS_FAIL_CLOSED_BIT:\s*u32\s*=\s*0x8000_0000",
+            r"pub\s+const\s+MAX_ALLOWED_WITNESSES:\s*u32\s*=\s*65_535",
+            r"pub\s+const\s+VORONOI_SMALL_WITNESS_ROW_THRESHOLD:\s*u32\s*=\s*64",
+            r"pub\s+const\s+fn\s+classify_witness_count\(raw_count:\s*u32,\s*max_witnesses:\s*u32\)\s*->\s*WitnessCountState",
+            r"if\s*\(raw_count\s*&\s*WITNESS_FAIL_CLOSED_BIT\)\s*!=\s*0",
+            r"if\s+raw_count\s*>\s*max_witnesses",
+            r"pub\s+const\s+fn\s+voronoi_row_decode_launch_geometry\(num_rows:\s*u32\)\s*->\s*\(u32,\s*u32\)",
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_map/dyadic_gpu.rs",
+        (
+            r"fn\s+validate_dyadic_dims\(rows:\s*usize,\s*cols:\s*usize\)",
+            r"rows\s*>\s*0\s*&&\s*cols\s*>=\s*TANS_WARP_LANES\s*&&\s*cols\.is_multiple_of\(TANS_WARP_LANES\)",
+            r"pub\s+struct\s+DyadicBf16GpuWeight",
+            r"pub\s+stage0_bytes:\s*usize",
+            r"pub\s+stage1_bytes:\s*usize",
+            r"pub\s+stage2_bytes:\s*usize",
+            r"pub\s+total_gpu_bytes:\s*usize",
+            r"let\s+expected_3b\s*=\s*\(elems\s*/\s*8\)",
+            r"let\s+expected_2b\s*=\s*elems\s*/\s*4",
+        ),
+    ),
+    (
+        "kernels/gb10/common/fq15_complement_moe.cu",
+        (
+            r"static\s+constexpr\s+uint32_t\s+ROWS_PER_CTA\s*=\s*WARPS_PER_CTA\s*\*\s*ROWS_PER_WARP;\s*//\s*64",
+            r"static\s+constexpr\s+uint32_t\s+BASE3_LUT_ENTRIES\s*=\s*BASE3_TAIL_OFFSET\s*\+\s*14u;\s*//\s*3064",
+            r"static\s+constexpr\s+uint32_t\s+SIGN1B_TILE_BLOCKS\s*=\s*40u",
+            r"static\s+constexpr\s+uint32_t\s+SIGN1B_BLK_ENTRIES\s*=\s*32u\s*\*\s*8u;\s*//\s*256",
+            r"const\s+bool\s+neg\s*=\s*\(nib\s*>=\s*8u\)",
+            r"const\s+uint32_t\s+idx\s*=\s*neg\s*\?\s*\(nib\s*\^\s*0xFu\)\s*:\s*nib",
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(512,\s*2\)\s+fq15_complement_moe_gate_up_swiglu_sm121\(',
+            r'extern\s+"C"\s+__global__\s+void\s+__launch_bounds__\(512,\s*2\)\s+fq15_complement_moe_down_combine_bf16_sm121\(',
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_loader/deepseek_v41/fq15_complement_lut.rs",
+        (
+            r"pub\s+const\s+FQ15_COMPLEMENT_BLOCK_K:\s*u32\s*=\s*128",
+            r"pub\s+const\s+FQ15_COMPLEMENT_ROWS_PER_CTA:\s*u32\s*=\s*64",
+            r"pub\s+const\s+FQ15_COMPLEMENT_MOE_GATE_UP_SWIGLU_FN:\s*&str\s*=\s*\"fq15_complement_moe_gate_up_swiglu_sm121\"",
+            r"pub\s+const\s+FQ15_COMPLEMENT_MOE_DOWN_COMBINE_BF16_FN:\s*&str\s*=\s*\"fq15_complement_moe_down_combine_bf16_sm121\"",
+            r"pub\s+fn\s+launch_fq15_complement_moe_gate_up_swiglu\(",
+            r"pub\s+fn\s+launch_fq15_complement_moe_down_combine_bf16\(",
         ),
     ),
 )

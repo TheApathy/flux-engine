@@ -185,6 +185,9 @@ pub struct TransformerModel {
     /// eagerly quantized at model load when `ATLAS_LM_HEAD_INT8_BLOCK32=1`
     /// (before `QWEN4_RELEASE_*_UNUSED` frees BF16 `lm_head.weight`).
     pub(super) lm_head_int8_block32: Option<ops::Int8Block32DeviceWeight>,
+    /// Optional two-plane Voronoi progressive BF16 LM-head refiner (opt-in via
+    /// `ATLAS_LM_HEAD_VORONOI_EXACT=1`, default `None`).
+    pub(super) lm_head_voronoi: Option<std::sync::Arc<crate::layers::ops::VoronoiLmHeadRefiner>>,
     pub(super) lm_head_peel: Option<crate::factory::LmHeadPeelHook>,
     pub(super) lm_head_nvfp4: Option<QuantizedWeight>,
     /// Transposed NVFP4 lm_head shared with the DFlash drafter propose path.

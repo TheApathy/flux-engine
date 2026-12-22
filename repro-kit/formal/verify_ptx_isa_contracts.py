@@ -710,6 +710,16 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "voronoi_bf16_decode_rows_gemv_fp32",
         ),
     ),
+    # Wave 5D Book-of-Proof zero-spill kernel:
+    # - Routed-MoE FQ15 Complement-Quotient Subset-Tree LUT + 4-bit Sign-1b Power-Set LUT (49,024 B static SMEM)
+    KernelContract(
+        rel_path="kernels/gb10/common/fq15_complement_moe.cu",
+        require_zero_spills=True,
+        required_ptx_entries=(
+            "fq15_complement_moe_gate_up_swiglu_sm121",
+            "fq15_complement_moe_down_combine_bf16_sm121",
+        ),
+    ),
 )
 
 PLAIN_FP8_MMA_RE = re.compile(

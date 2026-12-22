@@ -2237,6 +2237,86 @@ impl TransformerModel {
         )
     }
 
+    /// Opt-in exact two-plane Voronoi LM-head refinement for single-token FP32 logits.
+    ///
+    /// Invoked ONLY when `self.lm_head_voronoi` is attached AND
+    /// `ATLAS_LM_HEAD_VORONOI_EXACT=1` (strict fail-closed policy parsing).
+    /// Default OFF (`None` or env unset/disabled): returns `Ok(None)` immediately
+    /// with zero overhead and zero behavior change.
+    fn try_refine_single_token_logits_voronoi(
+        &self,
+        hidden: DevicePtr,
+        logits: DevicePtr,
+        vocab: u32,
+        hidden_size: u32,
+        stream: u64,
+    ) -> Result<Option<DevicePtr>> {
+        let Some(ref refiner) = self.lm_head_voronoi else {
+            return Ok(None);
+        };
+        if ops::VoronoiExactLmHeadPolicy::from_env()? != ops::VoronoiExactLmHeadPolicy::Enabled {
+            return Ok(None);
+        }
+        if self.gpu.stream_is_capturing(stream)
+            || self.lm_head_peel.is_some()
+            || self.w4a16_gemv_logits_kernel.0 == 0
+            || self.argmax_logits_kernel.0 == 0
+            || refiner.weight().vocab_size != vocab as usize
+            || refiner.weight().hidden_size != hidden_size as usize
+        {
+            return Ok(None);
+        }
+
+        let plane0_weight = refiner.weight().plane0_quantized_weight();
+        ops::w4a16_gemv(
+            self.gpu.as_ref(),
+            self.w4a16_gemv_logits_kernel,
+            hidden,
+            &plane0_weight,
+            logits,
+            vocab,
+            hidden_size,
+            stream,
+        )?;
+
+        match refiner.certify_and_refine_logits_fp32_auto(
+            hidden,
+            logits,
+            self.argmax_logits_kernel,
+            stream,
+        )? {
+            ops::VoronoiWitnessOutcome::CertifiedExactTop { .. }
+            | ops::VoronoiWitnessOutcome::RefinedExact { .. } => Ok(Some(logits)),
+            ops::VoronoiWitnessOutcome::FailClosedOverflow {
+                raw_count,
+                anomaly_flag,
+            } => {
+                tracing::debug!(
+                    target: "atlas::lm_head",
+                    raw_count,
+                    anomaly_flag,
+                    max_witnesses = refiner.max_witnesses(),
+                    "Voronoi LM-head certification failed closed — falling back to exact BF16 path"
+                );
+                if !self.lm_head_weight.weight.is_null() && self.dense_gemv_fp32out_kernel.0 != 0 {
+                    ops::dense_gemv(
+                        self.gpu.as_ref(),
+                        self.dense_gemv_fp32out_kernel,
+                        hidden,
+                        &self.lm_head_weight,
+                        logits,
+                        vocab,
+                        hidden_size,
+                        stream,
+                    )?;
+                } else {
+                    refiner.exact_full_gemv_fp32(hidden, logits, stream)?;
+                }
+                Ok(Some(logits))
+            }
+        }
+    }
+
     pub(super) fn lm_head(&self, hidden: DevicePtr, stream: u64) -> Result<DevicePtr> {
         let det_batch = crate::layers::deterministic_batch::deterministic_batch_policy()?;
         let h = self.config.hidden_size as u32;
@@ -2249,6 +2329,16 @@ impl TransformerModel {
         } else {
             (self.buffers.logits(), false)
         };
+        if fp32
+            && let Some(voronoi_logits) =
+                self.try_refine_single_token_logits_voronoi(hidden, logits, v, h, stream)?
+        {
+            if self.logit_softcap_kernel.0 != 0 || self.logit_softcap_fp32_kernel.0 != 0 {
+                let cap = self.config.final_logit_softcapping;
+                self.apply_logit_softcap_dtype(voronoi_logits, v, cap, fp32, stream)?;
+            }
+            return Ok(voronoi_logits);
+        }
         if !fp32
             && let Some(int8_logits) =
                 self.try_lm_head_int8_block32_logits(hidden, 1, v, h, stream)?

@@ -11,6 +11,8 @@
 pub mod cutlass_scale_layout;
 #[path = "weight_map/dual_plane.rs"]
 pub mod dual_plane;
+#[path = "weight_map/dyadic_gpu.rs"]
+pub mod dyadic_gpu;
 #[path = "weight_map/expert.rs"]
 mod expert;
 #[path = "weight_map/eym_sidecar.rs"]
@@ -67,6 +69,11 @@ pub mod w3_sidecar;
 mod tests;
 
 pub use dual_plane::*;
+pub use dyadic_gpu::{
+    DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL, DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL,
+    DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL, DyadicBf16GpuWeight, DyadicBf16Kernels,
+    DyadicDecodeStage,
+};
 pub use expert::*;
 pub use loaders_fp8::*;
 pub use loaders_mtp::*;

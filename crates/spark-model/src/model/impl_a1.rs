@@ -1329,6 +1329,7 @@ impl TransformerModel {
             lm_head_weight,
             lm_head_fp8: None,
             lm_head_int8_block32: None,
+            lm_head_voronoi: None,
             lm_head_peel: None,
             lm_head_nvfp4,
             lm_head_nvfp4_t,
@@ -1495,6 +1496,14 @@ impl TransformerModel {
         if let Some(prev) = self.lm_head_int8_block32.replace(weight) {
             ops::free_lm_head_int8_block32_weight(self.gpu.as_ref(), prev);
         }
+    }
+
+    /// Attach an optional two-plane Voronoi progressive BF16 LM-head refiner.
+    pub(crate) fn set_lm_head_voronoi(
+        &mut self,
+        refiner: std::sync::Arc<crate::layers::ops::VoronoiLmHeadRefiner>,
+    ) {
+        self.lm_head_voronoi = Some(refiner);
     }
 
     /// Eagerly builds the tiered 3-bit hot + 1-bit cold Had-32 Pass-1 + exact
