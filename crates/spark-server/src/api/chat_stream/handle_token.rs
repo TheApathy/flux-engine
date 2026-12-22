@@ -1498,7 +1498,7 @@ mod token_batch_parity_tests {
 
     #[test]
     fn gemma4_streaming_routes_direct_json_to_content_and_strips_thought_prefix() {
-        // Vocab: 0=[UNK], 1=<|channel>, 2=<channel|>, 3=tho, 4=ught, 5=\n, 6=step 1, 7={, 8="ok":true}, 9=ful
+        // Vocab: 0=[UNK], 1=<|channel>, 2=<channel|>, 3=tho, 4=ught, 5=\n, 6=step 1, 7={, 8="ok":true}, 9=less
         let ctx = make_gemma4_or_mistral_ctx(
             crate::reasoning_parser::ReasoningFormat::Gemma4,
             &[
@@ -1511,7 +1511,7 @@ mod token_batch_parity_tests {
                 "step 1",
                 "{",
                 "\"ok\":true}",
-                "ful",
+                "less",
             ],
             1,
             2,
@@ -1535,10 +1535,10 @@ mod token_batch_parity_tests {
             (String::new(), r#"{"ok":true}"#.to_string())
         );
 
-        // 4. Ordinary word `"thoughtful"` inside channel is NOT stripped.
+        // 4. Ordinary word `"thoughtless"` inside channel is NOT stripped.
         assert_eq!(
             run_stream_both_modes(&ctx, &[1, 3, 4, 9, 2, 7, 8]),
-            ("thoughtful".to_string(), r#"{"ok":true}"#.to_string())
+            ("thoughtless".to_string(), r#"{"ok":true}"#.to_string())
         );
     }
 
