@@ -1167,24 +1167,33 @@ const UMA_HEADROOM_MARGIN_GIB: f64 = 1.5;
 const MIN_UMA_HEADROOM_GIB: f64 = 10.5;
 
 /// OS page-cache and kernel-allocation jitter slack reserved above
-/// `startup_ledger::memavailable_floor_bytes()` (`6,656 MiB` default -> `7,168 MiB` = `7.0 GiB`)
-/// so `audit_startup_budget` cannot refuse after loading ~95 GiB of MoE experts.
+/// `startup_ledger::memavailable_floor_bytes()` so `audit_startup_budget`
+/// cannot refuse after loading ~82–95 GiB of MoE experts.
 const FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES: u64 = 512 * 1024 * 1024;
+/// Lazy per-sequence `V41Seq` + `CoreSlot` state headroom (~285 MiB at 32K,
+/// chunk=8192, rounded to 300 MiB) reserved per concurrent batch slot so
+/// multi-sequence serving does not breach `MEM_WATCH`.
+const FQ15_PER_SEQ_HEADROOM_BYTES: u64 = 300 * 1024 * 1024;
+/// Minimum UMA headroom floor (`7.5 GiB` = `7,680 MiB`) when
+/// `!floor_override_selected()` so DeepSeek-V4.1 passes `audit_startup_budget`
+/// and serves requests without tripping `MEM_WATCH`.
+const FQ15_MIN_UMA_HEADROOM_BYTES: u64 = 7_680 * 1024 * 1024;
 
 /// Compute the effective UMA headroom in bytes for [`Fq15RoutedMoe::load`].
 ///
 /// When `floor_override_selected` is `false` (default qualification mode),
 /// clamps `configured_headroom_gib` up to at least
-/// `startup_floor_bytes + FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES` (`7,168 MiB`
-/// at the default `6,656 MiB` floor) so preset defaults like
-/// `ATLAS_DSV41_E811_HEADROOM_GIB=4.5` never overshoot the startup ledger
-/// floor. When `floor_override_selected` is `true`
+/// `max(startup_floor_bytes + FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES + max_batch_size.max(1) * 300 MiB, 7.5 GiB)`
+/// so preset defaults like `ATLAS_DSV41_E811_HEADROOM_GIB=4.5` never overshoot
+/// the startup ledger floor or breach `MEM_WATCH` under concurrent requests.
+/// When `floor_override_selected` is `true`
 /// (`ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1`), honors `configured_headroom_gib`
 /// verbatim.
 #[must_use]
 fn effective_fq15_uma_headroom_bytes(
     configured_headroom_gib: f64,
     startup_floor_bytes: u64,
+    max_batch_size: usize,
     floor_override_selected: bool,
 ) -> u64 {
     let configured_bytes = if configured_headroom_gib.is_finite() && configured_headroom_gib > 0.0 {
@@ -1195,7 +1204,11 @@ fn effective_fq15_uma_headroom_bytes(
     if floor_override_selected {
         return configured_bytes;
     }
-    let min_floor_bytes = startup_floor_bytes.saturating_add(FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES);
+    let batch_headroom = (max_batch_size.max(1) as u64).saturating_mul(FQ15_PER_SEQ_HEADROOM_BYTES);
+    let min_floor_bytes = startup_floor_bytes
+        .saturating_add(FQ15_STARTUP_FLOOR_JITTER_SLACK_BYTES)
+        .saturating_add(batch_headroom)
+        .max(FQ15_MIN_UMA_HEADROOM_BYTES);
     configured_bytes.max(min_floor_bytes)
 }
 
@@ -1540,13 +1553,14 @@ impl Fq15RoutedMoe {
             swiglu_limit,
             route_scale,
             None,
+            1,
         )
     }
 
     /// Loads `fq15_dir` into GPU UMA, reusing a prebuilt [`SharedQtipLut`] when supplied.
     #[expect(
         clippy::too_many_arguments,
-        reason = "mirrors Fq15RoutedMoe::load with an optional shared LUT4096 handle"
+        reason = "mirrors Fq15RoutedMoe::load with an optional shared LUT4096 handle and batch size"
     )]
     pub(crate) fn load_with_shared_lut(
         shared: SharedGpu,
@@ -1557,6 +1571,7 @@ impl Fq15RoutedMoe {
         swiglu_limit: f32,
         route_scale: f32,
         shared_lut: Option<Arc<SharedQtipLut>>,
+        max_batch_size: usize,
     ) -> Result<Self> {
         let manifest_raw = fs::read_to_string(fq15_dir.join("manifest.json"))
             .with_context(|| format!("reading {}/manifest.json", fq15_dir.display()))?;
@@ -1874,11 +1889,13 @@ impl Fq15RoutedMoe {
             let headroom_bytes = effective_fq15_uma_headroom_bytes(
                 configured_headroom_gib,
                 startup_floor_bytes,
+                max_batch_size,
                 floor_override,
             );
             let configured_bytes = effective_fq15_uma_headroom_bytes(
                 configured_headroom_gib,
                 startup_floor_bytes,
+                max_batch_size,
                 true,
             );
             if headroom_bytes > configured_bytes {
@@ -1887,9 +1904,10 @@ impl Fq15RoutedMoe {
                     effective_headroom_gib =
                         format_args!("{:.2}", headroom_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
                     startup_floor_mib = startup_floor_bytes >> 20,
+                    max_batch_size,
                     "DSV41_UMA_HEADROOM_CLAMPED_TO_STARTUP_FLOOR: raised headroom to stay above \
-                     startup_ledger floor (+512 MiB slack; set ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 \
-                     to allow lower headroom)"
+                     startup_ledger floor + per-seq V41Seq/CoreSlot batch headroom (min 7.5 GiB; \
+                     set ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 to allow lower headroom)"
                 );
             }
             avail_bytes.saturating_sub(headroom_bytes)
@@ -4782,37 +4800,47 @@ mod tests {
         let default_floor = spark_runtime::startup_ledger::QUALIFICATION_FLOOR_BYTES as u64;
         assert_eq!(default_floor, 6_656 * MIB);
 
-        // Preset 4.5 GiB without floor override clamps up to 6,656 + 512 = 7,168 MiB (7.0 GiB).
+        // Preset 4.5 GiB at C=1 without floor override clamps up to at least 7.5 GiB (7,680 MiB).
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(4.5, default_floor, false),
-            7_168 * MIB
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, 1, false),
+            7_680 * MIB
         );
-        // Configured headroom above floor + slack is preserved verbatim.
+        // At C=2, default_floor (6,656) + 512 + 2 * 300 = 7,768 MiB (> 7.5 GiB).
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(13.5, default_floor, false),
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, 2, false),
+            7_768 * MIB
+        );
+        // At C=8, default_floor (6,656) + 512 + 8 * 300 = 9,568 MiB.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, 8, false),
+            9_568 * MIB
+        );
+        // Configured headroom above floor + slack + batch reserve is preserved verbatim.
+        assert_eq!(
+            effective_fq15_uma_headroom_bytes(13.5, default_floor, 2, false),
             13 * GIB + 512 * MIB
         );
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(9.0, default_floor, false),
+            effective_fq15_uma_headroom_bytes(9.0, default_floor, 2, false),
             9 * GIB
         );
-        // Raised startup floor (e.g. 8,192 MiB) clamps to 8,192 + 512 = 8,704 MiB.
+        // Raised startup floor (e.g. 8,192 MiB) at C=2 clamps to 8,192 + 512 + 600 = 9,304 MiB.
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(4.5, 8_192 * MIB, false),
-            8_704 * MIB
+            effective_fq15_uma_headroom_bytes(4.5, 8_192 * MIB, 2, false),
+            9_304 * MIB
         );
         // Explicit ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 honors the 4.5 GiB override verbatim.
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(4.5, default_floor, true),
+            effective_fq15_uma_headroom_bytes(4.5, default_floor, 8, true),
             4 * GIB + 512 * MIB
         );
         // Non-finite or negative configured headroom never underflows or panics.
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(f64::NAN, default_floor, false),
-            7_168 * MIB
+            effective_fq15_uma_headroom_bytes(f64::NAN, default_floor, 1, false),
+            7_680 * MIB
         );
         assert_eq!(
-            effective_fq15_uma_headroom_bytes(-2.0, default_floor, true),
+            effective_fq15_uma_headroom_bytes(-2.0, default_floor, 1, true),
             0
         );
     }

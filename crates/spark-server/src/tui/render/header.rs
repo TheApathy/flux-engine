@@ -222,10 +222,7 @@ pub(crate) fn header_line(app: &App) -> String {
     let mut line = format!(
         "{} · kv {} · :{}",
         live_model_name(app),
-        // Ours is a `String` with a clap default of "fp8", not an `Option`
-        // resolved later against MODEL.toml, so it is always concrete and
-        // there is no "auto" case to label.
-        a.kv_cache_dtype,
+        a.effective_kv_cache_dtype(),
         a.port
     );
     if app.stats.gen_tps > 0.0 {

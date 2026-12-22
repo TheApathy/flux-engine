@@ -83,7 +83,7 @@ pub(super) fn promote_completed_prefills(
             0,
             p.min_tokens,
         );
-        let initial_thinking = initial_thinking_state(
+        let initial_thinking = initial_thinking_state_with_grammar(
             p.enable_thinking,
             spontaneous_think,
             first,
@@ -95,6 +95,7 @@ pub(super) fn promote_completed_prefills(
             p.max_tokens,
             honor_eos_inside_thinking(),
             eos_suppressed_outside_thinking,
+            p.grammar_state.is_some(),
         );
         let first_is_visible = initial_thinking.first_is_visible(spontaneous_think);
         let grammar_terminated = advance_prefill_first_token_grammar(
@@ -192,6 +193,9 @@ pub(super) fn promote_completed_prefills(
             model.decode_rollback_ring_slots(),
         );
         super::logits_row_receipt::prefill_output(&a);
+        if !immediate_finish {
+            super::think_budget_nudge::arm_post_eom_channel_open_if_needed(&mut a, first);
+        }
         if initial_thinking.publishes_hidden_boundary() {
             publish_thinking_done(&mut a);
         }
@@ -353,6 +357,7 @@ fn build_active_seq_from_prefill(
         difficulty_probe: Default::default(),
         think_nudge: super::think_nudge::new_state(p.think_nudge, p.max_tokens),
         budget_nudge: None,
+        channel_close: p.channel_close,
         force_end_thinking: initial_thinking.force_end_thinking,
         consecutive_confident: 0,
         in_code_fence: initial_thinking.in_code_fence,

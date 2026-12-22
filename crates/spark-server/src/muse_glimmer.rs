@@ -53,10 +53,30 @@ static SERVING: AtomicBool = AtomicBool::new(false);
 /// at model load. Empty when not configured (e.g. unit tests without a tokenizer).
 static THOUGHT_HEADER_PREFIXES: RwLock<Vec<Vec<u32>>> = RwLock::new(Vec::new());
 
+/// Token IDs that would reopen a thinking channel (`to=self` / `to=thought`)
+/// immediately after a tool-safe forced close ending in `<|eom|><|start|>assistant to`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PostCloseThoughtBan {
+    /// Tokens directly starting `=self` / `=thought` after `"assistant to"` (e.g. `=self`).
+    pub after_to: Vec<u32>,
+    /// Standalone `"="` token (valid for `to=commentary` / `to=<tool>`, so NOT banned itself).
+    pub eq_token: Option<u32>,
+    /// Tokens that complete `=self` / `=thought` immediately after `eq_token` (e.g. `self`, `thought`).
+    pub after_eq: Vec<u32>,
+}
+
+static POST_CLOSE_THOUGHT_BAN: RwLock<PostCloseThoughtBan> = RwLock::new(PostCloseThoughtBan {
+    after_to: Vec::new(),
+    eq_token: None,
+    after_eq: Vec::new(),
+});
+
 #[cfg(test)]
 thread_local! {
     static TEST_SERVING_OVERRIDE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     static TEST_THOUGHT_HEADERS_OVERRIDE: std::cell::RefCell<Option<Vec<Vec<u32>>>> =
+        const { std::cell::RefCell::new(None) };
+    static TEST_POST_CLOSE_BAN_OVERRIDE: std::cell::RefCell<Option<PostCloseThoughtBan>> =
         const { std::cell::RefCell::new(None) };
 }
 
@@ -76,10 +96,57 @@ pub fn serving() -> bool {
     SERVING.load(Ordering::Relaxed)
 }
 
+/// Compute the post-close thinking-header ban table from `tokenizer` so a
+/// tool-safe forced close (`<|eom|><|start|>assistant to`) can block immediate
+/// `to=self` / `to=thought` re-entry without disturbing natural BPE merges for
+/// `to=user`, `to=commentary`, or `to=<fn>`.
+#[must_use]
+pub fn compute_post_close_thought_ban(tokenizer: &ChatTokenizer) -> PostCloseThoughtBan {
+    let mut ban = PostCloseThoughtBan::default();
+    let Ok(base_ids) = tokenizer.encode("assistant to") else {
+        return ban;
+    };
+    if base_ids.is_empty() {
+        return ban;
+    }
+    if let Ok(eq_ids) = tokenizer.encode("assistant to=")
+        && eq_ids.starts_with(&base_ids)
+        && eq_ids.len() == base_ids.len() + 1
+    {
+        ban.eq_token = Some(eq_ids[base_ids.len()]);
+    }
+    for channel in ["self", "thought"] {
+        if let Ok(full_ids) = tokenizer.encode(&format!("assistant to={channel}"))
+            && full_ids.starts_with(&base_ids)
+        {
+            let tail = &full_ids[base_ids.len()..];
+            if tail.len() == 1 {
+                if !ban.after_to.contains(&tail[0]) {
+                    ban.after_to.push(tail[0]);
+                }
+            } else if ban.eq_token.is_some()
+                && tail.first() == ban.eq_token.as_ref()
+                && tail.len() == 2
+                && !ban.after_eq.contains(&tail[1])
+            {
+                ban.after_eq.push(tail[1]);
+            }
+        }
+        if let Ok(standalone) = tokenizer.encode(channel)
+            && standalone.len() == 1
+            && !ban.after_eq.contains(&standalone[0])
+        {
+            ban.after_eq.push(standalone[0]);
+        }
+    }
+    ban
+}
+
 /// Record the active tokenizer's encodings of Muse Glimmer thinking channel
-/// headers (`" to=self"`, `"to=self"`, `" to=thought"`, `"to=thought"`) so the
-/// scheduler can detect if the model opened a non-thinking channel (`to=user`
-/// or `to=<tool>`) directly at token 0.
+/// headers (`" to=self"`, `"to=self"`, `" to=thought"`, `"to=thought"`) and
+/// post-close re-entry ban tokens so the scheduler can detect direct non-thought
+/// opens, spontaneous `to=self` entries, and block thinking re-entry after a
+/// tool-safe forced close.
 pub fn configure_thinking_headers(tokenizer: &ChatTokenizer) {
     let mut prefixes = Vec::new();
     for candidate in [" to=self", "to=self", " to=thought", "to=thought"] {
@@ -90,18 +157,65 @@ pub fn configure_thinking_headers(tokenizer: &ChatTokenizer) {
             prefixes.push(ids);
         }
     }
+    let ban = compute_post_close_thought_ban(tokenizer);
     *THOUGHT_HEADER_PREFIXES
         .write()
         .unwrap_or_else(|e| e.into_inner()) = prefixes;
+    *POST_CLOSE_THOUGHT_BAN
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = ban;
 }
 
-/// Clear stored thinking-channel header prefixes (called when swapping away
-/// from Muse Glimmer).
+/// Clear stored thinking-channel header prefixes and post-close ban table
+/// (called when swapping away from Muse Glimmer).
 pub fn clear_thinking_headers() {
     THOUGHT_HEADER_PREFIXES
         .write()
         .unwrap_or_else(|e| e.into_inner())
         .clear();
+    *POST_CLOSE_THOUGHT_BAN
+        .write()
+        .unwrap_or_else(|e| e.into_inner()) = PostCloseThoughtBan::default();
+}
+
+/// Return the active post-close thinking-header ban tokens for Muse Glimmer.
+#[must_use]
+pub fn post_close_thought_ban() -> PostCloseThoughtBan {
+    #[cfg(test)]
+    if let Some(ban) = TEST_POST_CLOSE_BAN_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return ban;
+    }
+    POST_CLOSE_THOUGHT_BAN
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+/// Returns `true` when `prior_tokens` (the tokens generated BEFORE a `<|message|>`
+/// delimiter) is the turn's first channel header and matches one of the configured
+/// `to=self` / `to=thought` thinking headers.
+#[must_use]
+pub fn is_initial_thought_header(prior_tokens: &[u32]) -> bool {
+    if prior_tokens.is_empty()
+        || prior_tokens.len() > 16
+        || prior_tokens.contains(&MESSAGE_ID)
+        || prior_tokens.contains(&EOM_ID)
+        || prior_tokens.contains(&START_ID)
+    {
+        return false;
+    }
+    #[cfg(test)]
+    if let Some(found) = TEST_THOUGHT_HEADERS_OVERRIDE.with(|cell| {
+        cell.borrow().as_ref().map(|prefixes| {
+            !prefixes.is_empty() && prefixes.iter().any(|p| p.as_slice() == prior_tokens)
+        })
+    }) {
+        return found;
+    }
+    let prefixes = THOUGHT_HEADER_PREFIXES
+        .read()
+        .unwrap_or_else(|e| e.into_inner());
+    !prefixes.is_empty() && prefixes.iter().any(|p| p.as_slice() == prior_tokens)
 }
 
 /// Returns `true` when `prior_tokens` (the tokens generated BEFORE a `<|message|>`
@@ -134,40 +248,119 @@ pub fn is_initial_non_thought_header(prior_tokens: &[u32]) -> bool {
     !prefixes.is_empty() && !prefixes.iter().any(|p| p.as_slice() == prior_tokens)
 }
 
+/// Target channel for a forced Muse Glimmer thinking close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelCloseTarget<'a> {
+    /// No active tools: `<|eom|><|start|>assistant to=user<|message|>`.
+    User,
+    /// Tools active (`auto` / `required`): `<|eom|><|start|>assistant to`
+    /// so the next token merges naturally as `=<fn>` or `=user` (with
+    /// `to=self` / `to=thought` blocked on the immediately following header step).
+    OpenToolOrUser,
+    /// Explicit `tool_choice` for a specific function:
+    /// `<|eom|><|start|>assistant to=<function><|message|>`.
+    SpecificTool(&'a str),
+}
+
+fn validate_channel_header_ids(label: &str, header_ids: &[u32]) -> anyhow::Result<()> {
+    if header_ids.is_empty() {
+        anyhow::bail!("Muse Glimmer channel close header '{label}' tokenized to empty");
+    }
+    if let Some(&bad) = header_ids
+        .iter()
+        .find(|&&id| matches!(id, END_OF_TEXT_ID | EOT_ID | EOM_ID | START_ID | MESSAGE_ID))
+    {
+        anyhow::bail!("Muse Glimmer channel close header '{label}' contains control token {bad}");
+    }
+    Ok(())
+}
+
 /// Build Muse Glimmer's multi-token channel-close tail:
 /// `<|eom|><|start|>assistant to=user<|message|>`.
 ///
 /// # Errors
 ///
 /// Returns an error if `"assistant to=user"` fails to tokenize, tokenizes to
-/// empty, or contains a terminal EOS ID (`<|end_of_text|>` or `<|eot|>`).
+/// empty, or contains a control/EOS token ID.
 pub fn build_channel_close_tail(tokenizer: &ChatTokenizer) -> anyhow::Result<Vec<u32>> {
-    let header_ids = tokenizer.encode("assistant to=user")?;
-    if header_ids.is_empty() {
-        anyhow::bail!("Muse Glimmer channel close header 'assistant to=user' tokenized to empty");
-    }
-    if let Some(&bad) = header_ids
-        .iter()
-        .find(|&&id| id == END_OF_TEXT_ID || id == EOT_ID)
-    {
-        anyhow::bail!(
-            "Muse Glimmer channel close header 'assistant to=user' contains EOS token {bad}"
-        );
-    }
-    let mut seq = Vec::with_capacity(header_ids.len() + 3);
+    build_channel_close_tail_for(tokenizer, ChannelCloseTarget::User)
+}
+
+/// Build Muse Glimmer's tool-safe open channel-close tail:
+/// `<|eom|><|start|>assistant to`.
+///
+/// Stops before `=` because `o200k` merges `=` with common recipient prefixes
+/// (`=user`, `=get`, `=B`, `=list`, `=find`), keeping the next sampled header
+/// token on its native BPE boundary.
+///
+/// # Errors
+///
+/// Returns an error if `"assistant to"` fails to tokenize, tokenizes to empty,
+/// or contains a control/EOS token ID.
+pub fn build_tool_open_channel_close_tail(tokenizer: &ChatTokenizer) -> anyhow::Result<Vec<u32>> {
+    build_channel_close_tail_for(tokenizer, ChannelCloseTarget::OpenToolOrUser)
+}
+
+/// Build Muse Glimmer's specific-tool channel-close tail:
+/// `<|eom|><|start|>assistant to=<function_name><|message|>`.
+///
+/// # Errors
+///
+/// Returns an error if `function_name` is empty, contains whitespace or special
+/// token delimiters, or fails header tokenization validation.
+pub fn build_specific_tool_channel_close_tail(
+    tokenizer: &ChatTokenizer,
+    function_name: &str,
+) -> anyhow::Result<Vec<u32>> {
+    build_channel_close_tail_for(tokenizer, ChannelCloseTarget::SpecificTool(function_name))
+}
+
+/// Build Muse Glimmer's multi-token channel-close tail for the requested
+/// [`ChannelCloseTarget`].
+///
+/// # Errors
+///
+/// Returns an error if the target function name is invalid or if the header
+/// fails tokenization validation.
+pub fn build_channel_close_tail_for(
+    tokenizer: &ChatTokenizer,
+    target: ChannelCloseTarget<'_>,
+) -> anyhow::Result<Vec<u32>> {
+    let (header_text, append_message_tok) = match target {
+        ChannelCloseTarget::User => ("assistant to=user".to_string(), true),
+        ChannelCloseTarget::OpenToolOrUser => ("assistant to".to_string(), false),
+        ChannelCloseTarget::SpecificTool(name) => {
+            if name.is_empty()
+                || name.chars().any(char::is_whitespace)
+                || name.contains("<|")
+                || name.contains("|>")
+            {
+                anyhow::bail!("invalid Muse Glimmer specific tool channel name {name:?}");
+            }
+            (format!("assistant to={name}"), true)
+        }
+    };
+    let header_ids = tokenizer.encode(&header_text)?;
+    validate_channel_header_ids(&header_text, &header_ids)?;
+    let extra = 2 + usize::from(append_message_tok);
+    let mut seq = Vec::with_capacity(header_ids.len() + extra);
     seq.push(EOM_ID);
     seq.push(START_ID);
     seq.extend_from_slice(&header_ids);
-    seq.push(MESSAGE_ID);
+    if append_message_tok {
+        seq.push(MESSAGE_ID);
+    }
     Ok(seq)
 }
 
-/// Thread-local RAII guard overriding [`serving`] (and optional thought-header
-/// prefixes) inside unit tests without racing parallel tests on other threads.
+/// Thread-local RAII guard overriding [`serving`], optional thought-header
+/// prefixes, and optional post-close ban tokens inside unit tests without
+/// racing parallel tests on other threads.
 #[cfg(test)]
 pub(crate) struct TestServingGuard {
     prev_serving: Option<bool>,
     prev_headers: Option<Vec<Vec<u32>>>,
+    prev_ban: Option<PostCloseThoughtBan>,
 }
 
 #[cfg(test)]
@@ -175,18 +368,37 @@ impl TestServingGuard {
     pub(crate) fn new(on: bool) -> Self {
         let prev_serving = TEST_SERVING_OVERRIDE.with(|c| c.replace(Some(on)));
         let prev_headers = TEST_THOUGHT_HEADERS_OVERRIDE.with(|c| c.replace(None));
+        let prev_ban = TEST_POST_CLOSE_BAN_OVERRIDE.with(|c| c.replace(None));
         Self {
             prev_serving,
             prev_headers,
+            prev_ban,
         }
     }
 
     pub(crate) fn with_thought_headers(on: bool, headers: Vec<Vec<u32>>) -> Self {
         let prev_serving = TEST_SERVING_OVERRIDE.with(|c| c.replace(Some(on)));
         let prev_headers = TEST_THOUGHT_HEADERS_OVERRIDE.with(|c| c.replace(Some(headers)));
+        let prev_ban = TEST_POST_CLOSE_BAN_OVERRIDE.with(|c| c.replace(None));
         Self {
             prev_serving,
             prev_headers,
+            prev_ban,
+        }
+    }
+
+    pub(crate) fn with_thought_headers_and_ban(
+        on: bool,
+        headers: Vec<Vec<u32>>,
+        ban: PostCloseThoughtBan,
+    ) -> Self {
+        let prev_serving = TEST_SERVING_OVERRIDE.with(|c| c.replace(Some(on)));
+        let prev_headers = TEST_THOUGHT_HEADERS_OVERRIDE.with(|c| c.replace(Some(headers)));
+        let prev_ban = TEST_POST_CLOSE_BAN_OVERRIDE.with(|c| c.replace(Some(ban)));
+        Self {
+            prev_serving,
+            prev_headers,
+            prev_ban,
         }
     }
 }
@@ -197,6 +409,9 @@ impl Drop for TestServingGuard {
         TEST_SERVING_OVERRIDE.with(|c| c.set(self.prev_serving));
         TEST_THOUGHT_HEADERS_OVERRIDE.with(|c| {
             let _ = c.replace(self.prev_headers.take());
+        });
+        TEST_POST_CLOSE_BAN_OVERRIDE.with(|c| {
+            let _ = c.replace(self.prev_ban.take());
         });
     }
 }
@@ -295,6 +510,7 @@ enum InlineHit {
     Eom,
     Start,
     TurnEnd,
+    StopString,
 }
 
 /// Streaming and blocking state machine routing Muse Glimmer special-token
@@ -608,6 +824,11 @@ impl MuseGlimmerRouter {
                     if let Some(p) = self.pending.find(START_TOK) {
                         consider(p, START_TOK.len(), InlineHit::Start);
                     }
+                    for stop in &self.stop_strings {
+                        if let Some(p) = self.pending.find(stop.as_str()) {
+                            consider(p, stop.len(), InlineHit::StopString);
+                        }
+                    }
 
                     if let Some((pos, len, hit)) = best {
                         match hit {
@@ -633,14 +854,28 @@ impl MuseGlimmerRouter {
                                 self.phase = RouterPhase::Done;
                                 break;
                             }
+                            InlineHit::StopString => {
+                                self.inline_atem_buf.push_str(&self.pending[..pos]);
+                                self.pending.clear();
+                                let payload = std::mem::take(&mut self.inline_atem_buf);
+                                if !payload.is_empty() {
+                                    self.tool_payloads.push((String::new(), payload));
+                                }
+                                self.stopped = true;
+                                self.phase = RouterPhase::Done;
+                                break;
+                            }
                         }
                         continue;
                     }
 
-                    let holdback = longest_partial_suffix(
+                    let mut holdback = longest_partial_suffix(
                         &self.pending,
                         &[ATEM_CLOSE, EOM_TOK, EOT_TOK, END_OF_TEXT_TOK, START_TOK],
                     );
+                    for stop in &self.stop_strings {
+                        holdback = holdback.max(partial_suffix_len(&self.pending, stop));
+                    }
                     let safe_len = self.pending.len().saturating_sub(holdback);
                     if safe_len > 0 && self.pending.is_char_boundary(safe_len) {
                         let tail = self.pending.split_off(safe_len);
@@ -868,6 +1103,12 @@ impl MuseGlimmerStreamState {
     #[must_use]
     pub fn cancel_flag(&self) -> &AtomicBool {
         &self.cancel
+    }
+
+    /// Returns `true` once a client stop string has matched in routed output.
+    #[must_use]
+    pub fn is_stopped(&self) -> bool {
+        self.router.is_stopped()
     }
 
     /// Feed already-decoded text directly into the inner router.
@@ -1754,5 +1995,163 @@ mod tests {
         assert_eq!(streamed.reasoning, routed.reasoning);
         assert_eq!(streamed.content, routed.content);
         assert!(streamed.tool_calls.is_empty());
+    }
+
+    #[test]
+    fn inline_atem_scans_client_stop_strings_blocking_and_char_by_char() {
+        let tools = vec![weather_tool()];
+        let stops = vec!["STOP_HERE".to_string()];
+
+        // Unclosed `<atem:function_calls>` containing a client stop string must
+        // stop cleanly in both blocking and 1-char streaming, setting `stopped`
+        // and tripping the streaming `cancel_flag`.
+        let unclosed = concat!(
+            " to=user<|message|>Before ",
+            "<atem:function_calls><atem:invoke name=\"get_weather\">",
+            "<atem:parameter name=\"city\">TokyoSTOP_HERE_NEVER_EMIT",
+        );
+        let expected_unclosed = concat!(
+            "Before ",
+            "<atem:function_calls><atem:invoke name=\"get_weather\">",
+            "<atem:parameter name=\"city\">Tokyo",
+        );
+        let blocking = route_blocking(unclosed, false, false, &stops, &tools, true, "length");
+        assert!(
+            blocking.stopped,
+            "blocking InlineAtem must honor stop_strings"
+        );
+        assert_eq!(blocking.finish_reason, "stop");
+        assert_eq!(blocking.content, expected_unclosed);
+        assert!(
+            !blocking.content.contains("STOP_HERE") && !blocking.content.contains("NEVER_EMIT")
+        );
+        assert!(blocking.tool_calls.is_empty());
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut st = MuseGlimmerStreamState::new_with_eos(
+            false,
+            false,
+            stops.clone(),
+            true,
+            END_OF_TEXT_ID,
+            Arc::clone(&cancel),
+        );
+        let mut streamed_content = String::new();
+        for ch in unclosed.chars() {
+            let mut buf = [0u8; 4];
+            for d in st.feed_text(ch.encode_utf8(&mut buf)) {
+                if let Delta::Content(c) = d {
+                    streamed_content.push_str(&c);
+                }
+            }
+        }
+        assert!(
+            st.is_stopped(),
+            "streaming InlineAtem must stop on stop_strings"
+        );
+        assert!(
+            cancel.load(Ordering::Acquire),
+            "streaming InlineAtem stop must trip cancel_flag"
+        );
+        let mut finish_reason = String::new();
+        for d in st.finish_text(&tools, "length") {
+            match d {
+                Delta::Content(c) => streamed_content.push_str(&c),
+                Delta::Finish(r) => finish_reason = r,
+                _ => {}
+            }
+        }
+        assert_eq!(streamed_content, expected_unclosed);
+        assert_eq!(finish_reason, "stop");
+
+        // Closed `<atem:function_calls>...</atem:function_calls>` followed by a
+        // client stop string must still parse the tool call cleanly and stop.
+        let closed_then_stop = concat!(
+            " to=user<|message|>Intro ",
+            "<atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Osaka</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls>",
+            " after STOP_HERE tail",
+        );
+        let blocking_closed =
+            route_blocking(closed_then_stop, false, false, &stops, &tools, true, "stop");
+        assert!(blocking_closed.stopped);
+        assert_eq!(blocking_closed.content, "Intro  after ");
+        assert_eq!(blocking_closed.tool_calls.len(), 1);
+        assert_eq!(blocking_closed.tool_calls[0].function.name, "get_weather");
+
+        let streamed_closed =
+            reassemble_stream_char_by_char(closed_then_stop, false, false, stops, &tools);
+        assert!(streamed_closed.stopped);
+        assert_eq!(streamed_closed.content, blocking_closed.content);
+        assert_eq!(streamed_closed.tool_calls.len(), 1);
+        assert_eq!(
+            streamed_closed.tool_calls[0].function,
+            blocking_closed.tool_calls[0].function
+        );
+    }
+
+    #[test]
+    fn initial_thought_header_matches_only_self_and_thought_channels() {
+        let _guard = TestServingGuard::with_thought_headers(
+            true,
+            vec![vec![328, 19_669], vec![328, 41, 156_037]],
+        );
+        assert!(is_initial_thought_header(&[328, 19_669]));
+        assert!(is_initial_thought_header(&[328, 41, 156_037]));
+        assert!(!is_initial_thought_header(&[]));
+        assert!(!is_initial_thought_header(&[328, 76_976]));
+        assert!(!is_initial_thought_header(&[328, 61_320, 42]));
+        assert!(!is_initial_thought_header(&[328, 19_669, MESSAGE_ID, 5]));
+        assert!(!is_initial_thought_header(&[328, 19_669, EOM_ID, 5]));
+    }
+
+    #[test]
+    fn channel_close_tails_route_cleanly_for_user_tool_open_and_specific_tool() {
+        let tools = vec![weather_tool()];
+
+        // 1. Tool-open forced close (`<|eom|><|start|>assistant to`) followed by
+        //    either `=get_weather<|message|>` or `=user<|message|>` parses cleanly.
+        let tool_open_call = concat!(
+            " to=self<|message|>Budget reached.<|eom|>",
+            "<|start|>assistant to",
+            "=get_weather<|message|><atem:function_calls>\n",
+            "<atem:invoke name=\"get_weather\">\n",
+            "<atem:parameter name=\"city\">Kyoto</atem:parameter>\n",
+            "</atem:invoke>\n",
+            "</atem:function_calls><|eot|>",
+        );
+        let blocking_call = route_blocking(tool_open_call, true, false, &[], &tools, true, "stop");
+        assert_eq!(blocking_call.reasoning.as_deref(), Some("Budget reached."));
+        assert_eq!(blocking_call.content, "");
+        assert_eq!(blocking_call.tool_calls.len(), 1);
+        assert_eq!(blocking_call.tool_calls[0].function.name, "get_weather");
+        assert_eq!(blocking_call.finish_reason, "tool_calls");
+        let streamed_call =
+            reassemble_stream_char_by_char(tool_open_call, true, false, vec![], &tools);
+        assert_eq!(streamed_call.reasoning, blocking_call.reasoning);
+        assert_eq!(streamed_call.content, blocking_call.content);
+        assert_eq!(streamed_call.tool_calls.len(), 1);
+        assert_eq!(
+            streamed_call.tool_calls[0].function,
+            blocking_call.tool_calls[0].function
+        );
+
+        let tool_open_user = concat!(
+            " to=self<|message|>No tool needed.<|eom|>",
+            "<|start|>assistant to",
+            "=user<|message|>Direct answer.<|eot|>",
+        );
+        let blocking_user = route_blocking(tool_open_user, true, false, &[], &tools, true, "stop");
+        assert_eq!(blocking_user.reasoning.as_deref(), Some("No tool needed."));
+        assert_eq!(blocking_user.content, "Direct answer.");
+        assert!(blocking_user.tool_calls.is_empty());
+        assert_eq!(blocking_user.finish_reason, "stop");
+        let streamed_user =
+            reassemble_stream_char_by_char(tool_open_user, true, false, vec![], &tools);
+        assert_eq!(streamed_user.content, blocking_user.content);
+        assert_eq!(streamed_user.reasoning, blocking_user.reasoning);
     }
 }

@@ -62,6 +62,7 @@ pub fn prefill_request(
     let req_decode_timeout_at = req.decode_timeout_at();
     let req_intervention_ledger = req.intervention_ledger();
     let req_think_nudge = req.think_nudge();
+    let req_channel_close = super::think_budget_nudge::take_request_channel_close(&req);
     let grammar_spec = req.take_grammar_spec();
     let allow_parallel_tool_close = unconstrained_parallel_tools(&grammar_spec);
     let mut grammar_state = compile_grammar_state(grammar_engine, &grammar_spec);
@@ -310,7 +311,7 @@ pub fn prefill_request(
         0,
         req_min_tokens,
     );
-    let initial_thinking = initial_thinking_state(
+    let initial_thinking = initial_thinking_state_with_grammar(
         req_enable_thinking,
         spontaneous_think,
         first,
@@ -322,6 +323,7 @@ pub fn prefill_request(
         max_tokens,
         honor_eos_inside_thinking(),
         eos_suppressed_outside_thinking,
+        grammar_state.is_some(),
     );
     let first_is_visible = initial_thinking.first_is_visible(spontaneous_think);
     let grammar_terminated = advance_prefill_first_token_grammar(
@@ -416,6 +418,7 @@ pub fn prefill_request(
             difficulty_probe: Default::default(),
             think_nudge: super::think_nudge::new_state(req_think_nudge.clone(), max_tokens),
             budget_nudge: None,
+            channel_close: req_channel_close,
             force_end_thinking: initial_thinking.force_end_thinking,
             consecutive_confident: 0,
             in_code_fence: initial_thinking.in_code_fence,
@@ -552,6 +555,7 @@ pub fn prefill_request(
         difficulty_probe: Default::default(),
         think_nudge: super::think_nudge::new_state(req_think_nudge.clone(), max_tokens),
         budget_nudge: None,
+        channel_close: req_channel_close,
         force_end_thinking: initial_thinking.force_end_thinking,
         consecutive_confident: 0,
         in_code_fence: initial_thinking.in_code_fence,
@@ -591,6 +595,7 @@ pub fn prefill_request(
         adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
     };
     super::logits_row_receipt::prefill_output(&a);
+    super::think_budget_nudge::arm_post_eom_channel_open_if_needed(&mut a, first);
     if initial_thinking.publishes_hidden_boundary() {
         publish_thinking_done(&mut a);
     }

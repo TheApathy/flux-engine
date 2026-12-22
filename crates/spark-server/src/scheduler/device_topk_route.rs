@@ -59,7 +59,9 @@ pub(super) fn device_topk_route(
         return TopkRoute::Host(reason);
     }
     let params = a.sampling_params(a.temperature);
-    let extra = reflection_suppress_ids.len() + FIXED_LOWERED_IDS;
+    let extra = reflection_suppress_ids.len()
+        + FIXED_LOWERED_IDS
+        + super::think_budget_nudge::post_close_banned_tokens(a).len();
     let f2 = a.inside_thinking && super::think_spec_accept::f2_window_active(a);
     if f2 && reflection_suppress_ids.len() + 1 > spark_runtime::sampler::f2_certify::F2_EDITS_MAX {
         return TopkRoute::Host("f2_edit_budget");

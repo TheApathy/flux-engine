@@ -117,6 +117,7 @@ pub(super) fn active_seq_with_ssm_ring(
         difficulty_probe: Default::default(),
         think_nudge: None,
         budget_nudge: None,
+        channel_close: Default::default(),
     }
 }
 
@@ -138,6 +139,7 @@ pub(super) fn prefill_in_progress(sink: ResponseSink) -> PrefillInProgress {
         sink,
         intervention_ledger: None,
         think_nudge: None,
+        channel_close: Default::default(),
         cancel_flag: None,
         request_start: Instant::now(),
         temperature: 0.0,

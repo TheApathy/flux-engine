@@ -72,6 +72,7 @@ pub(super) struct PreparedPrefillRequest {
     pub decode_timeout_at: Option<Instant>,
     pub intervention_ledger: Option<crate::openai::SharedInterventionLedger>,
     pub think_nudge: Option<Arc<super::think_nudge::ThinkNudgeConfig>>,
+    pub channel_close: super::think_budget_nudge::ChannelCloseState,
     pub allow_parallel_tool_close: bool,
     pub grammar_state: Option<GrammarState>,
     pub first_params: SamplingParams,
@@ -130,6 +131,7 @@ pub(super) fn prepare_prefill_request(
     let decode_timeout_at = req.decode_timeout_at();
     let intervention_ledger = req.intervention_ledger();
     let think_nudge = req.think_nudge();
+    let channel_close = super::think_budget_nudge::take_request_channel_close(&req);
     let grammar_spec = req.take_grammar_spec();
     let allow_parallel_tool_close = unconstrained_parallel_tools(&grammar_spec);
     let grammar_state = compile_grammar_state(grammar_engine, &grammar_spec);
@@ -222,6 +224,7 @@ pub(super) fn prepare_prefill_request(
         decode_timeout_at,
         intervention_ledger,
         think_nudge,
+        channel_close,
         allow_parallel_tool_close,
         grammar_state,
         first_params,
@@ -647,6 +650,7 @@ pub fn start_chunked_prefill_with_defer(
             sink: prep.sink,
             intervention_ledger: prep.intervention_ledger,
             think_nudge: prep.think_nudge,
+            channel_close: prep.channel_close,
             cancel_flag: prep.cancel_flag,
             request_start: prep.request_start,
             temperature: prep.temperature,
@@ -685,13 +689,14 @@ pub fn start_chunked_prefill_with_defer(
 }
 
 /// Whether prefill first-token sampling must enforce an active content grammar.
-/// Mirrors [`initial_thinking_state`]: skip only when the prompt opened `<think>`.
+/// Mirrors [`initial_thinking_state`]: skip when the prompt opened `<think>` or
+/// Muse Glimmer's `to=self` reasoning channel.
 #[must_use]
 pub(super) fn prefill_first_token_applies_grammar(
     enable_thinking: bool,
     think_end_token: Option<u32>,
 ) -> bool {
-    !(enable_thinking && think_end_token.is_some())
+    !(enable_thinking && (think_end_token.is_some() || crate::muse_glimmer::serving()))
 }
 
 /// Advance a prefill request's content grammar on its first sampled token.
@@ -777,6 +782,7 @@ pub(super) fn finalize_prefill_first_token(
         decode_timeout_at: req_decode_timeout_at,
         intervention_ledger: req_intervention_ledger,
         think_nudge: req_think_nudge,
+        channel_close: req_channel_close,
         allow_parallel_tool_close,
         mut grammar_state,
         first_params,
@@ -851,7 +857,7 @@ pub(super) fn finalize_prefill_first_token(
         0,
         req_min_tokens,
     );
-    let initial_thinking = initial_thinking_state(
+    let initial_thinking = initial_thinking_state_with_grammar(
         req_enable_thinking,
         spontaneous_think,
         first,
@@ -863,6 +869,7 @@ pub(super) fn finalize_prefill_first_token(
         max_tokens,
         honor_eos_inside_thinking(),
         eos_suppressed_outside_thinking,
+        grammar_state.is_some(),
     );
     let first_is_visible = initial_thinking.first_is_visible(spontaneous_think);
     let grammar_terminated = advance_prefill_first_token_grammar(
@@ -953,6 +960,7 @@ pub(super) fn finalize_prefill_first_token(
             difficulty_probe: Default::default(),
             think_nudge: super::think_nudge::new_state(req_think_nudge.clone(), max_tokens),
             budget_nudge: None,
+            channel_close: req_channel_close,
             force_end_thinking: initial_thinking.force_end_thinking,
             consecutive_confident: 0,
             in_code_fence: initial_thinking.in_code_fence,
@@ -1094,6 +1102,7 @@ pub(super) fn finalize_prefill_first_token(
             difficulty_probe: Default::default(),
             think_nudge: super::think_nudge::new_state(req_think_nudge.clone(), max_tokens),
             budget_nudge: None,
+            channel_close: req_channel_close,
             force_end_thinking: initial_thinking.force_end_thinking,
             consecutive_confident: 0,
             in_code_fence: initial_thinking.in_code_fence,
@@ -1133,6 +1142,7 @@ pub(super) fn finalize_prefill_first_token(
             adaptive: crate::adaptive_sampler::AdaptiveSamplingState::new(temperature),
         };
         super::logits_row_receipt::prefill_output(&a);
+        super::think_budget_nudge::arm_post_eom_channel_open_if_needed(&mut a, first);
         if initial_thinking.publishes_hidden_boundary() {
             publish_thinking_done(&mut a);
         }

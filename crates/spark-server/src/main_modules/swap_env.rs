@@ -228,6 +228,34 @@ pub(crate) fn process_flags(argv: &[String]) -> Vec<String> {
     out
 }
 
+/// Like [`process_flags`], but falls back to the server's actual bound
+/// `(bind, port)` when the original process argv omitted `--bind`/`--host` or
+/// `--port` (for example, when initial boot used `--recipe` with custom YAML
+/// `port:` / `host:` defaults).
+#[must_use]
+pub(crate) fn process_flags_with_bound(argv: &[String], bound: Option<(&str, u16)>) -> Vec<String> {
+    let mut out = process_flags(argv);
+    if let Some((bind, port)) = bound {
+        let has_bind = out.iter().any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
+            name == "--bind" || name == "--host"
+        });
+        let has_port = out.iter().any(|arg| {
+            let name = arg.split_once('=').map_or(arg.as_str(), |(n, _)| n);
+            name == "--port"
+        });
+        if !has_bind && !bind.is_empty() {
+            out.push("--bind".to_string());
+            out.push(bind.to_string());
+        }
+        if !has_port && port > 0 {
+            out.push("--port".to_string());
+            out.push(port.to_string());
+        }
+    }
+    out
+}
+
 /// `recipe_argv` with its own process-scoped flags removed and `process`'s appended.
 pub(crate) fn reexec_argv(recipe_argv: &[String], process: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(recipe_argv.len() + process.len());
@@ -278,10 +306,14 @@ pub(crate) fn reexec_env(
 /// after prospective validation while the outgoing model is still live: a
 /// successful exec replaces every scheduler/I/O thread and its CUDA context;
 /// an exec error leaves the running model untouched.
-pub(crate) fn exec(recipe_argv: &[String], wanted: &BTreeMap<String, String>) -> anyhow::Error {
+pub(crate) fn exec(
+    recipe_argv: &[String],
+    wanted: &BTreeMap<String, String>,
+    bound: Option<(&str, u16)>,
+) -> anyhow::Error {
     use std::os::unix::process::CommandExt as _;
     let original: Vec<String> = std::env::args().collect();
-    let argv = reexec_argv(recipe_argv, &process_flags(&original));
+    let argv = reexec_argv(recipe_argv, &process_flags_with_bound(&original, bound));
     let set = profile_set()
         .lock()
         .unwrap_or_else(|p| p.into_inner())

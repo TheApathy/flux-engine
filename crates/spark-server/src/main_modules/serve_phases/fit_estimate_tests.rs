@@ -28,6 +28,7 @@ fn fn_facts() -> FitFacts {
         arena_bytes: gib(3.48),
         kv_bytes: gib(3.15),
         qsa_bytes: gib(1.58),
+        merged_gate_up_bytes: 0,
         dflash: false,
     }
 }
@@ -46,6 +47,7 @@ fn q27_facts() -> FitFacts {
         arena_bytes: gib(2.98),
         kv_bytes: gib(2.25),
         qsa_bytes: 0,
+        merged_gate_up_bytes: 0,
         dflash: true,
     }
 }
@@ -214,6 +216,7 @@ fn lean_fn_facts() -> FitFacts {
         arena_bytes: 3_519 * MIB_U,
         kv_bytes: 384 * MIB_U,
         qsa_bytes: 239 * MIB_U,
+        merged_gate_up_bytes: 0,
         dflash: false,
     }
 }
@@ -317,4 +320,51 @@ fn preload_skip_drops_muse_glimmer_vision_and_checkpoint_resident_counts_qtipa_p
     dsv41_cfg.model_type = "deepseek_v41".to_string();
     let res = checkpoint_resident(&dsv41_cfg, tmp.path()).expect("checkpoint resident");
     assert_eq!(res.store, 16 + 4096 + 1024);
+}
+
+#[test]
+fn qwen4_dflash_skip_unused_mtp_excludes_mtp_tensors_from_checkpoint_resident() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let header = br#"{"model.layers.0.mlp.weight":{"dtype":"U8","shape":[64],"data_offsets":[0,64]},"mtp.layers.0.mlp.weight":{"dtype":"U8","shape":[128],"data_offsets":[64,192]}}"#;
+    let mut shard = (header.len() as u64).to_le_bytes().to_vec();
+    shard.extend_from_slice(header);
+    shard.extend_from_slice(&[0u8; 192]);
+    std::fs::write(tmp.path().join("model.safetensors"), &shard).expect("write shard");
+
+    let mut q4_cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    q4_cfg.model_type = "qwen4_exp".to_string();
+
+    // Native MTP (`skip_unused_mtp = false`) keeps `mtp.*` in both store and mtp counts.
+    let with_mtp = checkpoint_resident_with_options(&q4_cfg, tmp.path(), false).expect("with mtp");
+    assert_eq!(with_mtp.store, 64 + 128);
+    assert_eq!(with_mtp.mtp, 128);
+
+    // DFlash-only / plain (`skip_unused_mtp = true`) excludes `mtp.*` completely so fit
+    // estimation does not double-count skipped tensors when ATLAS_QWEN4_RELEASE_UNUSED is unset.
+    let skipped = checkpoint_resident_with_options(&q4_cfg, tmp.path(), true).expect("skip mtp");
+    assert_eq!(skipped.store, 64);
+    assert_eq!(skipped.mtp, 0);
+}
+
+#[test]
+fn merged_gate_up_term_is_emitted_in_both_uma_and_discrete_estimates() {
+    let merged = 8_207_007_744usize;
+    let base = q27_facts();
+    let with_merged = FitFacts {
+        merged_gate_up_bytes: merged,
+        ..base.clone()
+    };
+    let est_base = estimate(&base, 128 * 1024 * MIB_U, FLOOR);
+    let est_merged = estimate(&with_merged, 128 * 1024 * MIB_U, FLOOR);
+    assert!(est_base.term("merged-gate-up").is_none());
+    let term = est_merged
+        .term("merged-gate-up")
+        .expect("merged-gate-up modelled row");
+    assert_eq!(term.source, TermSource::Modelled);
+    assert_eq!(term.bytes, merged as i64);
+    assert_eq!(est_merged.need_bytes() - est_base.need_bytes(), merged);
+
+    let disc_base = estimate_discrete(&base, 96 * 1024 * MIB_U, 96 * 1024 * MIB_U);
+    let disc_merged = estimate_discrete(&with_merged, 96 * 1024 * MIB_U, 96 * 1024 * MIB_U);
+    assert_eq!(disc_merged.need_bytes() - disc_base.need_bytes(), merged);
 }

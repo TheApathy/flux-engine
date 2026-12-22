@@ -175,7 +175,7 @@ fn a_setting_the_recipe_does_not_list_can_be_added() {
     // `kv_cache_dtype` is a `String` (clap default "fp8") and
     // `fp8_kv_calibration_tokens` a `usize`. The override still has to land,
     // which is what this test is for — only the shape of the assert changes.
-    assert_eq!(args.kv_cache_dtype, "fp8");
+    assert_eq!(args.kv_cache_dtype.as_deref(), Some("fp8"));
     assert_eq!(args.fp8_kv_calibration_tokens, 512);
 }
 

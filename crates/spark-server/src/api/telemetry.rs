@@ -87,9 +87,10 @@ pub async fn memory_telemetry(State(host): State<Arc<ModelHost>>) -> Response {
 
     let args = host.args();
     let block_size = args.as_ref().map_or(16usize, |a| a.block_size.max(1));
-    let kv_dtype = args
-        .as_ref()
-        .map_or_else(|| "fp8".to_string(), |a| a.kv_cache_dtype.clone());
+    let kv_dtype = args.as_ref().map_or_else(
+        || "fp8".to_string(),
+        |a| a.effective_kv_cache_dtype().to_string(),
+    );
 
     let sched = crate::scheduler::snapshot::read();
     let kv_cache = match sched {

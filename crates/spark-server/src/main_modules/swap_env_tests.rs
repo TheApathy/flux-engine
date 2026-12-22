@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use super::{
     Conflict, conflicts, is_profile_set, operator_environment_value_with, process_flags,
-    record_profile_set, reexec_argv, reexec_env, swap_conflicts,
+    process_flags_with_bound, record_profile_set, reexec_argv, reexec_env, swap_conflicts,
 };
 
 fn map(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -294,4 +294,61 @@ fn record_profile_set_marks_keys_profile_owned_and_reexec_strips_them() {
     assert!(!env.contains_key("ATLAS_DFLASH_SAM"));
     assert_eq!(env.get("OPERATOR_KEEP").map(String::as_str), Some("yes"));
     assert_eq!(env.get("PATH").map(String::as_str), Some("/bin"));
+}
+
+#[test]
+fn process_flags_with_bound_preserves_recipe_defined_port_and_bind_across_reexec() {
+    use clap::Parser as _;
+
+    // Initial server booted via `--recipe` with custom YAML port 9911 / host 0.0.0.0:
+    // original argv has no explicit `--port` or `--bind`.
+    let recipe_boot_argv = strings(&[
+        "flux-cli",
+        "serve",
+        "--recipe",
+        "custom-port.yaml",
+        "--no-tui",
+    ]);
+    let carried = process_flags_with_bound(&recipe_boot_argv, Some(("0.0.0.0", 9911)));
+    assert_eq!(
+        carried,
+        strings(&["--no-tui", "--bind", "0.0.0.0", "--port", "9911"])
+    );
+
+    let incoming_recipe = strings(&[
+        "flux-cli",
+        "serve",
+        "/models/Muse-Glimmer-1.5-30B-NVFP4",
+        "--port",
+        "8888",
+        "--bind",
+        "127.0.0.1",
+    ]);
+    let reexec = reexec_argv(&incoming_recipe, &carried);
+    let cli = crate::cli::Cli::try_parse_from(&reexec).expect("valid reexec argv");
+    let crate::cli::Command::Serve(args) = cli.command;
+    assert_eq!(args.port, 9911);
+    assert_eq!(args.bind, "0.0.0.0");
+    assert!(args.no_tui);
+
+    // Explicit CLI `--port=8897` and `--host 10.0.0.5` in original argv win and are never duplicated.
+    let explicit_argv = strings(&[
+        "flux-cli",
+        "serve",
+        "m",
+        "--port=8897",
+        "--host",
+        "10.0.0.5",
+    ]);
+    assert_eq!(
+        process_flags_with_bound(&explicit_argv, Some(("0.0.0.0", 9911))),
+        strings(&["--port=8897", "--host", "10.0.0.5"])
+    );
+
+    // Partial original argv (`--bind` present, `--port` omitted) only appends `--port`.
+    let partial_argv = strings(&["flux-cli", "serve", "m", "--bind", "127.0.0.1"]);
+    assert_eq!(
+        process_flags_with_bound(&partial_argv, Some(("0.0.0.0", 9911))),
+        strings(&["--bind", "127.0.0.1", "--port", "9911"])
+    );
 }

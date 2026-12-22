@@ -105,6 +105,7 @@ fn projection_sums_modeled_terms_including_eager_qsa_shadows() {
         buffer_arena_bytes: 3_640 * MIB,
         kv_projected_bytes: 3_168 * MIB,
         qsa_fp8_shadow_bytes: 1_661_337_600,
+        merged_gate_up_bytes: 0,
         floor_bytes: 6_656 * MIB,
         is_discrete: false,
     };

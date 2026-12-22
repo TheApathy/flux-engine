@@ -146,7 +146,7 @@ fn the_quant_chip_names_all_three_dtypes_that_can_differ() {
     // `kv_cache_dtype` is a `String` here, and there is no `lm_head_dtype`
     // arg on this engine — the badge drops that field, so the assertion
     // below checks the two chips we can actually render.
-    a.kv_cache_dtype = "fp8".into();
+    a.kv_cache_dtype = Some("fp8".into());
     a.mtp_quantization = "nvfp4".into();
     let chip = badges(&a, false)
         .into_iter()

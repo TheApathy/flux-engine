@@ -99,6 +99,114 @@ pub const fn key_bits(seed: u64, abs_pos: u64, token_id: u32) -> u64 {
     splitmix64_mix(position_base(seed, abs_pos) ^ (token_id as u64))
 }
 
+/// Exact KV pool slot widening rule (`crates/spark-model/src/factory/build.rs`):
+/// pure-attention models (`num_ssm_layers == 0`) or inactive prefix caches must
+/// never widen KV cache slots to `ssm_cache_slots`.
+pub const fn effective_kv_ssm_cache_slots_for_pool(
+    num_ssm_layers: usize,
+    prefix_cache_active: bool,
+    max_batch_size: usize,
+    ssm_cache_slots: usize,
+) -> usize {
+    if prefix_cache_active && num_ssm_layers > 0 && ssm_cache_slots > max_batch_size {
+        ssm_cache_slots
+    } else {
+        max_batch_size
+    }
+}
+
+/// Exact DeepSeek-V4.1 UMA headroom floor clamp (`fq15_moe.rs`):
+/// unless `ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1` is selected, UMA headroom must
+/// stay at or above `startup_ledger_floor + safety_margin + batch_seq_reserve`.
+pub const fn clamped_dsv41_uma_headroom_bytes(
+    requested_bytes: u64,
+    startup_floor_bytes: u64,
+    safety_margin_bytes: u64,
+    batch_seq_reserve_bytes: u64,
+    floor_override_selected: bool,
+) -> u64 {
+    if floor_override_selected {
+        requested_bytes
+    } else {
+        let min_safe = startup_floor_bytes
+            .saturating_add(safety_margin_bytes)
+            .saturating_add(batch_seq_reserve_bytes);
+        if requested_bytes < min_safe {
+            min_safe
+        } else {
+            requested_bytes
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum GlimmerCloseMode {
+    UserChannel,
+    SpecificToolChannel,
+    OpenAssistantNoSelf,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ToolChoiceKind {
+    NoneOrInactive,
+    AutoOrRequired,
+    Specific,
+}
+
+pub const fn select_glimmer_close_mode(
+    tools_active: bool,
+    choice: ToolChoiceKind,
+) -> GlimmerCloseMode {
+    if !tools_active {
+        return GlimmerCloseMode::UserChannel;
+    }
+    match choice {
+        ToolChoiceKind::NoneOrInactive => GlimmerCloseMode::UserChannel,
+        ToolChoiceKind::Specific => GlimmerCloseMode::SpecificToolChannel,
+        ToolChoiceKind::AutoOrRequired => GlimmerCloseMode::OpenAssistantNoSelf,
+    }
+}
+
+/// Grammar activation rule on multi-token channel-close models (Muse Glimmer):
+/// when `has_grammar` is true, natural `<|eom|>` MUST keep `inside_thinking = true`
+/// until `<|message|>` commits on the open `to=user` tail so XGrammar never masks
+/// `<|start|>assistant to=user<|message|>`.
+pub const fn glimmer_grammar_active_after_token(
+    was_inside_thinking: bool,
+    has_grammar: bool,
+    is_eom: bool,
+    is_close_message_commit: bool,
+) -> (bool, bool) {
+    if !was_inside_thinking {
+        return (false, has_grammar);
+    }
+    if is_close_message_commit {
+        return (false, has_grammar);
+    }
+    if is_eom {
+        if has_grammar {
+            // Keep thinking=true (grammar dormant) while forcing `<|start|>assistant to=user<|message|>`.
+            return (true, false);
+        }
+        return (false, false);
+    }
+    (true, false)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum KvDtype {
+    Fp8,
+    Bf16,
+    Int4,
+}
+
+pub const fn resolve_kv_cache_dtype(explicit: Option<KvDtype>, model_default: KvDtype) -> KvDtype {
+    match explicit {
+        Some(v) => v,
+        None => model_default,
+    }
+}
+
 #[cfg(kani)]
 mod proofs {
     use super::*;
@@ -182,5 +290,109 @@ mod proofs {
         let abs_pos: u64 = kani::any();
         let tok: u32 = kani::any();
         let _ = key_bits(seed, abs_pos, tok);
+    }
+
+    #[kani::proof]
+    fn prove_kv_ssm_cache_slots_no_pure_attn_bloat() {
+        let ssm_layers: usize = kani::any();
+        let prefix_active: bool = kani::any();
+        let max_batch: usize = kani::any();
+        let cache_slots: usize = kani::any();
+
+        let effective = effective_kv_ssm_cache_slots_for_pool(
+            ssm_layers,
+            prefix_active,
+            max_batch,
+            cache_slots,
+        );
+        assert!(effective >= max_batch);
+        if ssm_layers == 0 || !prefix_active {
+            assert_eq!(effective, max_batch);
+        }
+        if prefix_active && ssm_layers > 0 && cache_slots > max_batch {
+            assert_eq!(effective, cache_slots);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_dsv41_uma_headroom_floor_dominance() {
+        let req: u64 = kani::any();
+        let floor: u64 = kani::any();
+        let margin: u64 = kani::any();
+        let batch_res: u64 = kani::any();
+        let override_on: bool = kani::any();
+
+        let clamped =
+            clamped_dsv41_uma_headroom_bytes(req, floor, margin, batch_res, override_on);
+        if !override_on {
+            let expected_min = floor.saturating_add(margin).saturating_add(batch_res);
+            assert!(clamped >= expected_min);
+            assert!(clamped >= req);
+        } else {
+            assert_eq!(clamped, req);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_glimmer_grammar_and_tool_channel_close_safety() {
+        let was_thinking: bool = kani::any();
+        let has_grammar: bool = kani::any();
+        let is_eom: bool = kani::any();
+        let is_commit: bool = kani::any();
+        kani::assume(!(is_eom && is_commit));
+
+        let (still_thinking, grammar_active) =
+            glimmer_grammar_active_after_token(was_thinking, has_grammar, is_eom, is_commit);
+        // XGrammar MUST NEVER activate on bare `<|eom|>` while closing thinking.
+        if was_thinking && is_eom {
+            assert!(!grammar_active);
+            if has_grammar {
+                assert!(still_thinking);
+            }
+        }
+        // Once `<|message|>` commits on the close tail, thinking exits and grammar activates.
+        if was_thinking && is_commit {
+            assert!(!still_thinking);
+            assert_eq!(grammar_active, has_grammar);
+        }
+
+        // Request-aware tool channel close must never force `UserChannel` when tools are active.
+        let tools_active: bool = kani::any();
+        let choice_raw: u8 = kani::any();
+        kani::assume(choice_raw <= 2);
+        let choice = match choice_raw {
+            0 => ToolChoiceKind::NoneOrInactive,
+            1 => ToolChoiceKind::AutoOrRequired,
+            _ => ToolChoiceKind::Specific,
+        };
+        let mode = select_glimmer_close_mode(tools_active, choice);
+        if tools_active && !matches!(choice, ToolChoiceKind::NoneOrInactive) {
+            assert!(mode != GlimmerCloseMode::UserChannel);
+        }
+        if tools_active && matches!(choice, ToolChoiceKind::Specific) {
+            assert!(mode == GlimmerCloseMode::SpecificToolChannel);
+        }
+    }
+
+    #[kani::proof]
+    fn prove_explicit_kv_dtype_preserved() {
+        let explicit_present: bool = kani::any();
+        let exp_raw: u8 = kani::any();
+        let def_raw: u8 = kani::any();
+        kani::assume(exp_raw <= 2 && def_raw <= 2);
+        let decode = |v: u8| match v {
+            0 => KvDtype::Fp8,
+            1 => KvDtype::Bf16,
+            _ => KvDtype::Int4,
+        };
+        let exp_val = decode(exp_raw);
+        let def_val = decode(def_raw);
+        let explicit = if explicit_present { Some(exp_val) } else { None };
+        let resolved = resolve_kv_cache_dtype(explicit, def_val);
+        if explicit_present {
+            assert!(resolved == exp_val);
+        } else {
+            assert!(resolved == def_val);
+        }
     }
 }

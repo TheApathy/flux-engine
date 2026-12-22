@@ -75,6 +75,8 @@ pub(crate) enum Family {
     HybridDense,
     /// GLM-5.3-Flash (`glm5_next` FQ4 / EXL3 target-owned arena).
     Glm53Fq4,
+    /// DeepSeek-V4.1 (`deepseek_v41` standalone `V41Forward` + `Dsv41SparseCore`).
+    DeepSeekV41,
     /// Not calibrated: 27B constants, warn only.
     Other,
 }
@@ -85,6 +87,8 @@ impl Family {
             Self::Qwen4
         } else if config.model_type == "glm5_next" {
             Self::Glm53Fq4
+        } else if config.model_type == "deepseek_v41" {
+            Self::DeepSeekV41
         } else if config.num_ssm_layers() > 0 && config.num_experts == 0 {
             Self::HybridDense
         } else {
@@ -140,6 +144,8 @@ pub(crate) struct FitFacts {
     pub(crate) kv_bytes: usize,
     /// QSA side cache, E4M3 shadows, and batched-K5 verify lanes from preflight.
     pub(crate) qsa_bytes: usize,
+    /// Explicit opt-in cuBLASLt NVFP4 merged `[gate; up]` weight + swizzled scale reserve.
+    pub(crate) merged_gate_up_bytes: usize,
     pub(crate) dflash: bool,
 }
 
@@ -170,7 +176,7 @@ fn term(name: &'static str, bytes: i64, source: TermSource) -> FitTerm {
 fn store_term(f: &FitFacts) -> FitTerm {
     let (ppm, source) = match f.family {
         Family::Qwen4 => (QWEN4_STORE_OVERHEAD_PPM, TermSource::Measured),
-        Family::Glm53Fq4 => (0, TermSource::Modelled),
+        Family::Glm53Fq4 | Family::DeepSeekV41 => (0, TermSource::Modelled),
         Family::HybridDense | Family::Other => (DENSE_STORE_OVERHEAD_PPM, TermSource::Measured),
     };
     term(
@@ -182,11 +188,11 @@ fn store_term(f: &FitFacts) -> FitTerm {
 
 fn construction_term(f: &FitFacts) -> Option<FitTerm> {
     // The correction ratio is the 27B's; FN uses its measured row directly.
-    // GLM-5.3 loads directly into its native/FQ4 arena with no generic
-    // transformer construction overhead.
+    // GLM-5.3 and DeepSeek-V4.1 load directly into their dedicated arenas with
+    // no generic transformer construction overhead.
     let bytes = match f.family {
         Family::Qwen4 => QWEN4_TARGET_LAYERS_BYTES,
-        Family::Glm53Fq4 => return None,
+        Family::Glm53Fq4 | Family::DeepSeekV41 => return None,
         Family::HybridDense | Family::Other => {
             scale_ppm(f.construction_modelled_bytes, CONSTRUCTION_CORRECTION_PPM)
         }
@@ -195,13 +201,13 @@ fn construction_term(f: &FitFacts) -> Option<FitTerm> {
 }
 
 /// Qwen4 frees the checkpoint BF16 head (its NVFP4 copy is in the transient);
-/// dense keeps a BF16 dequant plus the re-quantized NVFP4 head; GLM-5.3 keeps
-/// its head inside the resident spine checkpoint.
+/// dense keeps a BF16 dequant plus the re-quantized NVFP4 head; GLM-5.3 and
+/// DeepSeek-V4.1 keep their head inside the resident checkpoint store.
 fn lm_head_term(f: &FitFacts) -> Option<FitTerm> {
     let bf16 = signed(f.lm_head_elems.saturating_mul(2));
     let bytes = match f.family {
         Family::Qwen4 => -bf16,
-        Family::Glm53Fq4 => return None,
+        Family::Glm53Fq4 | Family::DeepSeekV41 => return None,
         Family::HybridDense | Family::Other => {
             bf16.saturating_add(signed(f.lm_head_elems.saturating_mul(9) / 16))
         }
@@ -223,10 +229,13 @@ fn family_constants(f: &FitFacts) -> Vec<FitTerm> {
             .into_iter()
             .collect();
     }
+    if f.family == Family::DeepSeekV41 {
+        return Vec::new();
+    }
     let (growth, residual) = match f.family {
         Family::Qwen4 => (QWEN4_SERVE_GROWTH_BYTES, QWEN4_RESIDUAL_BYTES),
         Family::HybridDense | Family::Other => (DENSE_SERVE_GROWTH_BYTES, DENSE_RESIDUAL_BYTES),
-        Family::Glm53Fq4 => unreachable!(),
+        Family::Glm53Fq4 | Family::DeepSeekV41 => unreachable!(),
     };
     let scratch = (f.family == Family::Qwen4).then(|| {
         term(
@@ -293,7 +302,7 @@ pub(crate) fn estimate_discrete(
             QWEN4_TARGET_LAYERS_BYTES,
             TermSource::Measured,
         )),
-        Family::Glm53Fq4 => None,
+        Family::Glm53Fq4 | Family::DeepSeekV41 => None,
         Family::HybridDense | Family::Other => Some(term(
             "construction",
             signed(f.construction_modelled_bytes),
@@ -306,6 +315,7 @@ pub(crate) fn estimate_discrete(
         ("buffer-arena", f.arena_bytes),
         ("kv-cache", f.kv_bytes),
         ("qsa-caches", f.qsa_bytes),
+        ("merged-gate-up", f.merged_gate_up_bytes),
     ]
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
@@ -368,6 +378,7 @@ pub(crate) fn estimate(
         ("buffer-arena", f.arena_bytes),
         ("kv-cache", f.kv_bytes),
         ("qsa-caches", f.qsa_bytes),
+        ("merged-gate-up", f.merged_gate_up_bytes),
     ]
     .into_iter()
     .filter(|(_, bytes)| *bytes > 0)
@@ -573,10 +584,21 @@ pub(crate) fn resident_bytes(
 }
 
 /// The serving skip the loader will apply: the offloaded PLE n-gram table
-/// when `ple-offload/manifest.json` exists, plus non-local PP layers / EP experts.
+/// when `ple-offload/manifest.json` exists, unused Qwen4 `mtp.*` tensors when
+/// `skip_unused_mtp` is set (mirroring `weights.rs`), plus non-local PP layers / EP experts.
+#[cfg(test)]
 fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> bool> {
+    preload_skip_with_options(config, model_dir, false)
+}
+
+fn preload_skip_with_options(
+    config: &ModelConfig,
+    model_dir: &Path,
+    skip_unused_mtp: bool,
+) -> Box<dyn Fn(&str) -> bool> {
     let dsv41_skip = config.model_type == "deepseek_v41";
     let muse_glimmer_skip_vision = config.model_type == "muse_glimmer";
+    let qwen4_skip_unused_mtp = config.is_qwen4_exp() && skip_unused_mtp;
     let skip_dsv41_mtp_experts = super::weights::skip_dsv41_mtp_experts(config, model_dir);
     let ple_prefix = (config.is_qwen4_exp()
         && model_dir.join("ple-offload/manifest.json").is_file())
@@ -593,6 +615,9 @@ fn preload_skip(config: &ModelConfig, model_dir: &Path) -> Box<dyn Fn(&str) -> b
     let ep_skip =
         (config.ep_world_size > 1 && config.num_experts > 0).then(|| config.local_expert_range());
     Box::new(move |name| {
+        if qwen4_skip_unused_mtp && name.starts_with("mtp.") {
+            return true;
+        }
         if dsv41_skip
             && spark_model::weight_loader::deepseek_v41::skip_tensor_for_serving_with_mtp_apex(
                 name,
@@ -650,8 +675,17 @@ fn qtip_apex_dir_bytes(pack_dir: &Path) -> usize {
     total
 }
 
+#[cfg(test)]
 fn checkpoint_resident(config: &ModelConfig, model_dir: &Path) -> Result<ResidentBytes> {
-    let skip = preload_skip(config, model_dir);
+    checkpoint_resident_with_options(config, model_dir, false)
+}
+
+fn checkpoint_resident_with_options(
+    config: &ModelConfig,
+    model_dir: &Path,
+    skip_unused_mtp: bool,
+) -> Result<ResidentBytes> {
+    let skip = preload_skip_with_options(config, model_dir, skip_unused_mtp);
     let mut tensors = Vec::new();
     let mut fq4_pack_bytes = 0usize;
     let mut qtip_apex_pack_bytes = 0usize;
@@ -729,7 +763,12 @@ pub(crate) fn run_preload(
         tracing::warn!(target: "atlas_startup_budget", "{SELECTOR}=off: pre-load fit check skipped");
         return Ok(None);
     }
-    let resident = match checkpoint_resident(config, model_dir) {
+    // Mirror `weights.rs` (`skip_unused_mtp`): when native MTP speculation is off
+    // (Plain and DFlash-only launches without `--mtp-from-path`), the loader skips
+    // `mtp.*` at shard load so fit estimation must not double-count ~1.49 GiB.
+    let skip_unused_mtp =
+        config.is_qwen4_exp() && !args.speculative && args.mtp_from_path.is_none();
+    let resident = match checkpoint_resident_with_options(config, model_dir, skip_unused_mtp) {
         Ok(r) => r,
         Err(error) => {
             tracing::warn!("{SELECTOR}: checkpoint headers unreadable ({error:#}); skipped");
@@ -800,7 +839,24 @@ pub(crate) fn run_preload(
             arena_bytes: arena_bytes.saturating_add(walk_scratch_bytes),
             kv_bytes: 0,
             qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
             dflash: args.dflash,
+        }
+    } else if family == Family::DeepSeekV41 {
+        FitFacts {
+            family,
+            checkpoint_bytes: checkpoint,
+            mtp_release_bytes: 0,
+            fp8_weight_cache: false,
+            construction_modelled_bytes: 0,
+            qwen4_transient_bytes: 0,
+            lm_head_elems: 0,
+            pools_bytes: breakdown.dsv41_seq_state_bytes,
+            arena_bytes: buffer_arena_bytes,
+            kv_bytes: 0,
+            qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
+            dflash: false,
         }
     } else {
         let block = super::preflight::kv_block_bytes_all_layers_for_args(config, args)?;
@@ -864,6 +920,7 @@ pub(crate) fn run_preload(
                 .qsa_side_cache_bytes
                 .saturating_add(breakdown.qsa_fp8_shadow_bytes)
                 .saturating_add(breakdown.batched_k5_lane_bytes),
+            merged_gate_up_bytes: breakdown.merged_gate_up_bytes,
             dflash: args.dflash,
         }
     };
@@ -915,6 +972,7 @@ mod discrete_tests {
             arena_bytes: GIB,
             kv_bytes: 2 * GIB,
             qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_16 = estimate_discrete(&dense_16gb, 15_500 * MIB, 16 * GIB);
@@ -941,6 +999,7 @@ mod discrete_tests {
             arena_bytes: 2 * GIB,
             kv_bytes: 2 * GIB,
             qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_32 = estimate_discrete(&dense_32gb, 31_500 * MIB, 32 * GIB);
@@ -962,6 +1021,7 @@ mod discrete_tests {
             arena_bytes: 3 * GIB,
             kv_bytes: 4 * GIB,
             qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_72 = estimate_discrete(&model_72gb, 70 * GIB, 72 * GIB);
@@ -980,6 +1040,7 @@ mod discrete_tests {
             arena_bytes: 3 * GIB,
             kv_bytes: 3 * GIB,
             qsa_bytes: 2 * GIB,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_96 = estimate_discrete(&fn_96gb, 94 * GIB, 96 * GIB);
@@ -1011,7 +1072,7 @@ mod discrete_tests {
         args.block_size = 16;
         args.max_batch_size = 1;
         args.max_seq_len = 1_048_576;
-        args.kv_cache_dtype = "nvfp4".to_string();
+        args.kv_cache_dtype = Some("nvfp4".to_string());
         args.kv_high_precision_layers = "0".to_string();
 
         let mut cfg_1x = ModelConfig::qwen3_next_80b_nvfp4();
@@ -1022,7 +1083,7 @@ mod discrete_tests {
         let addr_nvfp4_hp0 = kv_cache_addressable_bytes(1, 1_048_576, 16, block_nvfp4_hp0).unwrap();
 
         let mut args_bf16 = args.clone();
-        args_bf16.kv_cache_dtype = "bf16".to_string();
+        args_bf16.kv_cache_dtype = Some("bf16".to_string());
         let block_bf16 = kv_block_bytes_all_layers_for_args(&cfg_1x, &args_bf16).unwrap();
         let addr_bf16 = kv_cache_addressable_bytes(1, 1_048_576, 16, block_bf16).unwrap();
 
@@ -1052,6 +1113,7 @@ mod discrete_tests {
             arena_bytes: 1_800 * MIB,
             kv_bytes: projected_1x,
             qsa_bytes: 1_650 * MIB,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_1x = estimate_discrete(&fn_1x_1m, 95 * GIB, 96 * GIB);
@@ -1095,6 +1157,7 @@ mod discrete_tests {
             arena_bytes: 5 * GIB,
             kv_bytes: 0,
             qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
             dflash: false,
         };
         let est_plain = estimate(&base, 118 * GIB, 12_288 * MIB);
@@ -1113,5 +1176,35 @@ mod discrete_tests {
         let dflash_term = est_dflash.term("dflash-drafter").expect("dflash2 row");
         assert_eq!(dflash_term.bytes, 659 * MIB as i64);
         assert_eq!(est_dflash.need_bytes(), 100 * GIB + 659 * MIB);
+    }
+
+    #[test]
+    fn deepseek_v41_family_omits_generic_construction_and_kv_terms() {
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "deepseek_v41".to_string();
+        assert_eq!(Family::of(&cfg), Family::DeepSeekV41);
+
+        let facts = FitFacts {
+            family: Family::DeepSeekV41,
+            checkpoint_bytes: 82 * GIB,
+            mtp_release_bytes: 0,
+            fp8_weight_cache: false,
+            construction_modelled_bytes: 20 * GIB,
+            qwen4_transient_bytes: 0,
+            lm_head_elems: 129_280 * 5_120,
+            pools_bytes: 564 * MIB,
+            arena_bytes: 3 * GIB,
+            kv_bytes: 0,
+            qsa_bytes: 0,
+            merged_gate_up_bytes: 0,
+            dflash: false,
+        };
+        let est = estimate(&facts, 118 * GIB, 6_656 * MIB);
+        assert!(est.term("construction").is_none());
+        assert!(est.term("lm-head").is_none());
+        assert!(est.term("serve-growth").is_none());
+        assert!(est.term("kv-cache").is_none());
+        assert_eq!(est.need_bytes(), 85 * GIB + 564 * MIB);
+        assert!(est.fits(), "{}", est.render());
     }
 }

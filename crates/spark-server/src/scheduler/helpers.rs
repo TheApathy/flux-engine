@@ -612,6 +612,43 @@ pub fn initial_thinking_state(
     honor_eos_inside_thinking: bool,
     eos_suppressed_outside_thinking: bool,
 ) -> InitialThinkingState {
+    initial_thinking_state_with_grammar(
+        enable_thinking,
+        spontaneous_think,
+        first,
+        think_end_token,
+        eos_tokens,
+        request_thinking_budget,
+        spontaneous_think_budget,
+        code_fence_token,
+        max_tokens,
+        honor_eos_inside_thinking,
+        eos_suppressed_outside_thinking,
+        false,
+    )
+}
+
+/// Grammar-aware variant of [`initial_thinking_state`].
+///
+/// On Muse Glimmer (`think_end_token == None`, multi-token channel close), when
+/// `has_grammar` is `true` and the very first sampled token is `<|eom|>`, defer
+/// exiting thinking until `<|start|>assistant to=user<|message|>` is forced so
+/// XGrammar does not mask the channel header to `-inf`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn initial_thinking_state_with_grammar(
+    enable_thinking: bool,
+    spontaneous_think: bool,
+    first: u32,
+    think_end_token: Option<u32>,
+    eos_tokens: &[u32],
+    request_thinking_budget: Option<u32>,
+    spontaneous_think_budget: u32,
+    code_fence_token: Option<u32>,
+    max_tokens: usize,
+    honor_eos_inside_thinking: bool,
+    eos_suppressed_outside_thinking: bool,
+    has_grammar: bool,
+) -> InitialThinkingState {
     // Muse Glimmer 1.5 uses multi-token `<|eom|><|start|>assistant to=user<|message|>`
     // channel transitions rather than a single `</think>` token (`think_end_token == None`).
     // When thinking is enabled (`!prefilled_user_channel`), enter `inside_thinking = true`
@@ -621,9 +658,15 @@ pub fn initial_thinking_state(
         enable_thinking && think_end_token.is_none() && crate::muse_glimmer::serving();
     let requested_inside =
         enable_thinking && (think_end_token.is_some() || muse_glimmer_channel_thinking);
+    let defer_eom_for_grammar = muse_glimmer_channel_thinking
+        && first == crate::muse_glimmer::EOM_ID
+        && has_grammar
+        && super::think_budget_nudge::has_post_eom_open_channel_tail();
     let explicit_close_on_first = requested_inside
         && (think_end_token == Some(first)
-            || (muse_glimmer_channel_thinking && first == crate::muse_glimmer::EOM_ID));
+            || (muse_glimmer_channel_thinking
+                && first == crate::muse_glimmer::EOM_ID
+                && !defer_eom_for_grammar));
     let suppressed_eos_on_first =
         requested_inside && !explicit_close_on_first && eos_tokens.contains(&first);
     let implicit_close_on_first =

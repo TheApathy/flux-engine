@@ -797,7 +797,10 @@ pub async fn kv_cache_prefetch(
     let dtype_raw = req
         .kv_dtype
         .as_deref()
-        .or_else(|| args.as_ref().map(|a| a.kv_cache_dtype.as_str()))
+        .or_else(|| {
+            args.as_ref()
+                .map(crate::cli::ServeArgs::effective_kv_cache_dtype)
+        })
         .unwrap_or("nvfp4");
     let kv_dtype = match dtype_raw.parse::<SnapshotKvDtype>() {
         Ok(dt) => dt,

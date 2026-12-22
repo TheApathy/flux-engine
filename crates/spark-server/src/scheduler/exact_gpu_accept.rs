@@ -83,6 +83,7 @@ pub(super) fn evaluate_exact_gpu_accept_eligibility(
         || a.budget_nudge.is_some()
         || super::think_nudge::forced_token(a).is_some()
         || super::think_budget_nudge::forced_token(a).is_some()
+        || super::think_budget_nudge::has_post_close_ban(a)
         || think.adaptive_sampling
         || super::decode_logits_seq::logits_fnv_requires_row()
         || super::logits_row_receipt::enabled()

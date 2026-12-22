@@ -42,6 +42,7 @@ pub(super) fn content_policy_required(a: &ActiveSeq, ctx: &ThinkSpecCtx<'_>) -> 
         || a.think_just_ended
         || a.suppress_tool_call
         || a.grammar_state.is_some()
+        || super::think_budget_nudge::has_post_close_ban(a)
 }
 
 /// Whether a non-thinking DDTree may safely use the target's per-row greedy
@@ -64,6 +65,7 @@ pub(super) fn tree_content_raw_argmax_eligible(a: &ActiveSeq, ctx: &ThinkSpecCtx
         && !a.require_tool_call
         && a.output_tokens.len() >= a.min_tokens
         && a.grammar_state.is_none()
+        && !super::think_budget_nudge::has_post_close_ban(a)
 }
 
 /// Whether a non-thinking sequence is eligible for cross-sequence batched flat
@@ -88,6 +90,7 @@ pub(super) fn batched_dflash_content_raw_argmax_eligible(
         && !a.require_tool_call
         && a.output_tokens.len() >= a.min_tokens
         && a.grammar_state.is_none()
+        && !super::think_budget_nudge::has_post_close_ban(a)
         && !super::decode_logits_seq::logits_fnv_requires_row()
         && (!a.think_ended || !logits_fp32)
 }
@@ -329,6 +332,7 @@ fn accept_row_grammar_fast_path_ok(
         && !a.inside_thinking
         && !a.suppress_tool_call
         && !a.require_tool_call
+        && !super::think_budget_nudge::has_post_close_ban(a)
         && a.grammar_state.is_some()
 }
 
@@ -345,6 +349,7 @@ fn accept_row_fast_path_ok(
         && !a.inside_thinking
         && !a.suppress_tool_call
         && !a.require_tool_call
+        && !super::think_budget_nudge::has_post_close_ban(a)
         && a.grammar_state.is_none()
 }
 
@@ -751,6 +756,7 @@ pub(super) fn batched_gumbel_seq_eligible(
             && !a.suppress_tool_call
             && !a.require_tool_call
             && !a.inside_tool_body
+            && !super::think_budget_nudge::has_post_close_ban(a)
             && a.output_tokens.len() >= a.min_tokens
     }
 }
@@ -1002,6 +1008,7 @@ pub(super) fn presampled_content_row_ok(
     }
     if super::think_nudge::forced_token(a).is_some()
         || super::think_budget_nudge::forced_token(a).is_some()
+        || super::think_budget_nudge::has_post_close_ban(a)
     {
         return false;
     }
@@ -1310,6 +1317,7 @@ pub(super) fn batched_rejection_seq_eligible(
             && !a.suppress_tool_call
             && !a.require_tool_call
             && !a.inside_tool_body
+            && !super::think_budget_nudge::has_post_close_ban(a)
             && a.output_tokens.len() >= a.min_tokens
     }
 }

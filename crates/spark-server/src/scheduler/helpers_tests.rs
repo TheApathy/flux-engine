@@ -619,3 +619,49 @@ fn muse_glimmer_initial_thinking_state_tracks_channel_when_enabled_and_stays_off
     assert!(!disabled.think_ended);
     assert_eq!(disabled.remaining, 4095);
 }
+
+#[test]
+fn muse_glimmer_prefill_first_token_grammar_and_eom_deferral() {
+    use crate::muse_glimmer::{EOM_ID, EOT_ID, MESSAGE_ID, START_ID, TestServingGuard};
+    use crate::scheduler::prefill_a_step::prefill_first_token_applies_grammar;
+    use crate::scheduler::think_budget_nudge::{set_test_channel_close, set_test_tokens};
+    use std::sync::Arc;
+
+    // Non-Muse-Glimmer models without `</think>` still apply grammar on token 0.
+    {
+        let _off = TestServingGuard::new(false);
+        assert!(prefill_first_token_applies_grammar(true, None));
+        assert!(!prefill_first_token_applies_grammar(true, Some(99)));
+    }
+
+    // Muse Glimmer opens `to=self` when `enable_thinking=true` despite
+    // `think_end_token == None`: token 0 MUST keep grammar dormant.
+    let _on = TestServingGuard::new(true);
+    assert!(!prefill_first_token_applies_grammar(true, None));
+    assert!(prefill_first_token_applies_grammar(false, None));
+
+    // When a content grammar is active and token 0 is `<|eom|>`, defer exiting
+    // thinking until `<|start|>assistant to=user<|message|>` is forced.
+    set_test_channel_close(None, Arc::from(vec![EOM_ID, START_ID, 52, MESSAGE_ID]));
+    let deferred = initial_thinking_state_with_grammar(
+        true,
+        false,
+        EOM_ID,
+        None,
+        &[EOT_ID],
+        Some(128),
+        0,
+        None,
+        256,
+        false,
+        false,
+        true,
+    );
+    set_test_tokens(None);
+    assert!(
+        deferred.inside_thinking,
+        "grammar-constrained first-token <|eom|> must keep grammar dormant until <|message|>"
+    );
+    assert!(!deferred.closed_on_first);
+    assert!(!deferred.think_ended);
+}

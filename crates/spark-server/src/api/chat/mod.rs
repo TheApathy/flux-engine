@@ -29,7 +29,9 @@ mod sampling_setup;
 mod template;
 mod thinking;
 
-pub(crate) use thinking::{effective_spontaneous_think_budget, set_server_thinking_controls};
+pub(crate) use thinking::{
+    effective_spontaneous_think_budget, effective_thinking_off_budget, set_server_thinking_controls,
+};
 
 use crate::main_modules::model_host::CurrentModel;
 use axum::extract::State;

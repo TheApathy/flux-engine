@@ -132,6 +132,7 @@ pub(super) fn process_seq_sparse_row(
         a.consecutive_confident = run;
         if force_end {
             a.force_end_thinking = true;
+            super::think_budget_nudge::ensure_channel_close_armed(a);
             tracing::info!(
                 "Confidence early stop armed: top-1 prob >= 0.95 for {} tokens (after {} thinking tokens){}",
                 crate::scheduler::helpers::watchdog_params().confidence_run_length,
@@ -151,6 +152,9 @@ pub(super) fn process_seq_sparse_row(
         }
         if let Some(start_tok) = a.think_start_token {
             sparse.set_neg_inf(start_tok);
+        }
+        for banned in super::think_budget_nudge::post_close_banned_tokens(a) {
+            sparse.set_neg_inf(banned);
         }
     }
 
@@ -177,8 +181,12 @@ pub(super) fn process_seq_sparse_row(
                 a.in_code_fence,
                 post_f2_hard_override,
             ));
-    if post_f2_close_allowed && let Some(end_tok) = think_end_token {
-        sparse.pin_token(end_tok, 0.0);
+    if post_f2_close_allowed {
+        if let Some(end_tok) = think_end_token {
+            sparse.pin_token(end_tok, 0.0);
+        } else if let Some(forced) = super::think_budget_nudge::forced_token(a) {
+            return (forced, None);
+        }
     }
 
     if a.think_just_ended
@@ -405,5 +413,40 @@ mod sparse_spec_parity_tests {
             assert!(got.1.is_none() && want.1.is_none());
             assert_eq!(got.0, 6);
         }
+    }
+
+    #[test]
+    fn sparse_row_f2_immediately_arms_and_emits_channel_close_when_think_end_is_none() {
+        use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+        use crate::scheduler::think_budget_nudge::{set_test_channel_close, set_test_tokens};
+
+        const VOCAB: usize = 128;
+        let _serving = TestServingGuard::new(true);
+        let bare_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, 52, MESSAGE_ID]);
+        let full_close: Arc<[u32]> = Arc::from(vec![49, 50, EOM_ID, START_ID, 52, MESSAGE_ID]);
+        set_test_channel_close(Some(Arc::clone(&full_close)), Arc::clone(&bare_close));
+
+        let mut a = make_seq(true, 505);
+        a.think_end_token = None;
+        a.think_start_token = None;
+        a.thinking_budget = None;
+        a.thinking_tokens = super::super::confidence::CONFIDENCE_EARLY_STOP_MIN_THINKING;
+        a.consecutive_confident =
+            crate::scheduler::helpers::watchdog_params().confidence_run_length - 1;
+        a.output_tokens.clear();
+        a.max_output_tokens = 2048;
+
+        let candidates = [(17u32, 12.0f32), (23, -4.0), (31, -6.0)];
+        let sparse_row = SparseLogitRow::from_candidates(VOCAB, &candidates).unwrap();
+        let (tok, lp) = process_seq_sparse_row(&mut a, sparse_row, Some(true), None, None, &[]);
+        set_test_tokens(None);
+
+        assert!(lp.is_none());
+        assert!(a.force_end_thinking);
+        assert!(a.budget_nudge.is_some());
+        assert_eq!(
+            tok, 49,
+            "sparse F2 firing with think_end_token == None must immediately emit forced_token"
+        );
     }
 }

@@ -65,7 +65,7 @@ fn validation_refuses_a_bad_enum_and_names_every_problem_not_just_the_first() {
     // TWO bad values: both reported. An operator who fixes one and hits the
     // same wall again learned nothing the first message could not have said.
     let mut worse = bad.clone();
-    worse.kv_cache_dtype = "not-a-dtype".into();
+    worse.kv_cache_dtype = Some("not-a-dtype".into());
     let e2 = crate::cli::validate_serve_args(&worse).expect_err("refused");
     assert!(e2.contains("scheduling-policy"), "{e2}");
     assert!(e2.contains("kv-cache-dtype"), "{e2}");

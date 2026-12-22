@@ -79,6 +79,8 @@ fn qwen4_w4a4_prerequisites_met(existing_env: &BTreeMap<String, String>) -> bool
 /// SM120 coalesced M=16 single-stream verify, and batched K=8 (gamma=7)
 /// cuBLASLt NVFP4 verify CUDA graphs scaling C=1..16 without manual env vars.
 const MUSE_GLIMMER_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
+    ("FLUX_MEM_FLOOR_MIB", "6144"),
+    ("ATLAS_MEM_FLOOR_MIB", "6144"),
     ("ATLAS_BOUNDED_HOST_COPY", "1"),
     ("ATLAS_H2D_LEGACY_DRAIN", "0"),
     ("ATLAS_DFLASH_METHOD", "flat"),
@@ -134,7 +136,6 @@ const MUSE_GLIMMER_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_SM120_COALESCED_M16", "1"),
     ("ATLAS_FFN_KGAMMA_CUBLASLT", "1"),
     ("ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M", "17"),
-    ("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP", "1"),
     ("ATLAS_FLASH_ATTN_KGAMMA_SPLITK", "1"),
     ("ATLAS_FA2_KGAMMA", "1"),
     ("ATLAS_PAGED_DECODE_RAGGED_GQA", "1"),
@@ -172,6 +173,17 @@ const DEEPSEEK_V41_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
 const DEEPSEEK_V41_MTP_APEX_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_DSV41_DSPARK", "1"),
     ("ATLAS_DSV41_DSPARK_ADAPTIVE", "0"),
+];
+
+/// Proven zero-config defaults for GLM-5.3-Flash (`glm5_next`) on Blackwell
+/// (`sm_arch >= 120`, DGX Spark GB10 128 GiB UMA): aligns the UMA watch floor
+/// (`4096 MiB`) for ~90-94 GiB resident FQ4 checkpoints, uses exact BF16 KV
+/// cache (no calibrated FP8 KV scales), and disables legacy H2D stream drain.
+const GLM53_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
+    ("ATLAS_H2D_LEGACY_DRAIN", "0"),
+    ("ATLAS_MEM_FLOOR_MIB", "4096"),
+    ("FLUX_MEM_FLOOR_MIB", "4096"),
+    ("ATLAS_KV_DTYPE", "bf16"),
 ];
 
 /// Deterministic plan produced by [`compute_auto_profile_defaults`].
@@ -290,6 +302,8 @@ pub(crate) fn compute_auto_profile_defaults_for_checkpoint(
             DEEPSEEK_V41_BLACKWELL_DEFAULTS,
             extra,
         ))
+    } else if model_type == "glm5_next" {
+        Some(("glm5_next_blackwell", GLM53_BLACKWELL_DEFAULTS, &[]))
     } else {
         None
     };
@@ -530,13 +544,13 @@ fn sync_cli_args_from_report(
     report: &AutoProfileReport,
     env_kv_dtype: Option<&str>,
 ) {
-    if args.kv_cache_dtype == "fp8" {
+    if args.kv_cache_dtype.is_none() {
         if let Some(env_val) = env_kv_dtype.map(str::trim).filter(|s| !s.is_empty()) {
-            args.kv_cache_dtype = env_val.to_ascii_lowercase();
+            args.kv_cache_dtype = Some(env_val.to_ascii_lowercase());
         } else if let Some(&(_, value)) =
             report.applied.iter().find(|&&(k, _)| k == "ATLAS_KV_DTYPE")
         {
-            args.kv_cache_dtype = value.to_owned();
+            args.kv_cache_dtype = Some(value.to_owned());
         }
     }
     if !args.dflash {
@@ -566,7 +580,7 @@ fn sync_cli_args_from_report(
 /// already chose a non-default value (avoids authoritative CLI-vs-env mismatch).
 fn cli_protected_env_keys(args: &crate::cli::ServeArgs) -> Vec<&'static str> {
     let mut keys = Vec::new();
-    if args.kv_cache_dtype != "fp8" {
+    if args.kv_cache_dtype.is_some() {
         keys.push("ATLAS_KV_DTYPE");
     }
     if args.dflash {
@@ -1071,6 +1085,12 @@ mod tests {
         assert!(plan.skipped_existing.is_empty());
 
         let applied: BTreeMap<&str, &str> = plan.to_apply.iter().copied().collect();
+        assert_eq!(applied.get("FLUX_MEM_FLOOR_MIB"), Some(&"6144"));
+        assert_eq!(applied.get("ATLAS_MEM_FLOOR_MIB"), Some(&"6144"));
+        assert!(
+            !applied.contains_key("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP"),
+            "Muse Glimmer auto-profile must not force unmodeled ~7.7 GiB merged gate/up copies"
+        );
         assert_eq!(applied.get("ATLAS_CUBLAS_GEMM"), Some(&"1"));
         assert_eq!(applied.get("ATLAS_27B_PROJ_CUBLASLT_NVFP4"), Some(&"0"));
         assert_eq!(
@@ -1210,11 +1230,13 @@ mod tests {
         // Zero-flag `--dflash`: untouched CLI defaults align with auto-profile (including BF16 KV)
         // and pass validation.
         let mut args = crate::cli::ServeArgs::parse_from(["spark", "org/glimmer", "--dflash"]);
+        assert_eq!(args.kv_cache_dtype, None);
         let env = BTreeMap::new();
         let report = apply_auto_profile_defaults_with("muse_glimmer", false, 121, &env, |_, _| {})
             .expect("profile applies");
         sync_cli_args_from_report(&mut args, &report, None);
-        assert_eq!(args.kv_cache_dtype, "bf16");
+        assert_eq!(args.kv_cache_dtype.as_deref(), Some("bf16"));
+        assert_eq!(args.effective_kv_cache_dtype(), "bf16");
         assert_eq!(args.dflash_gamma, Some(15));
         assert_eq!(args.dflash_window_size, 2048);
         assert_eq!(args.dflash_quantization, "nvfp4");
@@ -1240,7 +1262,7 @@ mod tests {
                 .contains(&"ATLAS_27B_PROJ_CUBLASLT_NVFP4")
         );
         sync_cli_args_from_report(&mut env_args, &env_report, Some("nvfp4"));
-        assert_eq!(env_args.kv_cache_dtype, "nvfp4");
+        assert_eq!(env_args.kv_cache_dtype.as_deref(), Some("nvfp4"));
 
         // Explicit `--dflash-gamma 8` and `--kv-cache-dtype nvfp4`: protected from auto-profile
         // env injection and preserved.
@@ -1257,7 +1279,21 @@ mod tests {
         assert!(protected.contains(&"ATLAS_DFLASH_DRAFT_CAP"));
         assert!(protected.contains(&"ATLAS_KV_DTYPE"));
         sync_cli_args_from_report(&mut explicit, &report, None);
-        assert_eq!(explicit.kv_cache_dtype, "nvfp4");
+        assert_eq!(explicit.kv_cache_dtype.as_deref(), Some("nvfp4"));
+
+        // Explicit `--kv-cache-dtype fp8` MUST be protected from auto-profile BF16 substitution
+        // and from `ATLAS_KV_DTYPE=bf16` env overrides.
+        let mut explicit_fp8 = crate::cli::ServeArgs::parse_from([
+            "spark",
+            "org/glimmer",
+            "--dflash",
+            "--kv-cache-dtype",
+            "fp8",
+        ]);
+        assert!(cli_protected_env_keys(&explicit_fp8).contains(&"ATLAS_KV_DTYPE"));
+        sync_cli_args_from_report(&mut explicit_fp8, &report, Some("bf16"));
+        assert_eq!(explicit_fp8.kv_cache_dtype.as_deref(), Some("fp8"));
+        assert_eq!(explicit_fp8.effective_kv_cache_dtype(), "fp8");
     }
 
     #[test]

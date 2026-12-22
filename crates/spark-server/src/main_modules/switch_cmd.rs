@@ -1209,7 +1209,7 @@ mod tests {
         let crate::cli::Command::Serve(serve_args) = parsed.command;
         assert!(serve_args.dflash);
         assert_eq!(serve_args.port, 8899);
-        assert_eq!(serve_args.kv_cache_dtype, "bf16");
+        assert_eq!(serve_args.effective_kv_cache_dtype(), "bf16");
 
         // Overriding --max-batch-size on a Qwen4 model with a paired drafter replaces the
         // family default instead of duplicating the flag.
@@ -1252,7 +1252,7 @@ mod tests {
         let crate::cli::Command::Serve(q4_serve) = parsed_q4.command;
         assert!(q4_serve.qwen4_qsa);
         assert_eq!(q4_serve.max_batch_size, 4);
-        assert_eq!(q4_serve.kv_cache_dtype, "nvfp4");
+        assert_eq!(q4_serve.effective_kv_cache_dtype(), "nvfp4");
 
         // Passing --max-seq-len 2048 on Qwen4 omits --qwen4-qsa uniformly with build_switch_argv.
         let EntryCommand::Switch(q4_short) =

@@ -486,7 +486,7 @@ fn quick_launch_prepares_zero_flag_argv_without_a_recipe_for_local_ready_model()
         args.model.as_deref(),
         Some(model_dir.to_string_lossy().as_ref())
     );
-    assert_eq!(args.kv_cache_dtype, "bf16");
+    assert_eq!(args.effective_kv_cache_dtype(), "bf16");
 
     // Refuses when weights are absent.
     let mut no_weights = ready.clone();

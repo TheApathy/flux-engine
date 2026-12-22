@@ -80,6 +80,7 @@ fn build_lanes(
     model_dir: &std::path::Path,
     max_seq: usize,
     max_chunk: usize,
+    max_batch_size: usize,
     shared_lut: Option<std::sync::Arc<crate::weight_loader::deepseek_v41::fq15_moe::SharedQtipLut>>,
 ) -> Result<V41Lanes> {
     use crate::layers::deepseek_v41_attn::core::Dsv41SparseCore;
@@ -116,6 +117,7 @@ fn build_lanes(
             MOE_SWIGLU_LIMIT,
             MOE_ROUTE_SCALE,
             shared_lut,
+            max_batch_size,
         )?;
         let graph_compatible = moe.is_graph_compatible();
         return Ok(V41Lanes {
@@ -589,6 +591,7 @@ impl Dsv41Model {
                 model_dir,
                 max_seq,
                 max_chunk,
+                max_batch_size,
                 backbone_shared_lut,
             )?
         };

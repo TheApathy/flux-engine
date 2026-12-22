@@ -210,10 +210,18 @@ pub(super) fn on_done(
                 );
             }
         } else if reason == "tool_calls" {
-            reason = base_reason;
+            reason = if st.is_stopped() {
+                "stop".to_string()
+            } else {
+                base_reason
+            };
         }
     } else if reason == "tool_calls" {
-        reason = base_reason;
+        reason = if st.is_stopped() {
+            "stop".to_string()
+        } else {
+            base_reason
+        };
     }
 
     let tps = if decode_time_ms > 0.0 {
@@ -442,5 +450,31 @@ mod tests {
         let ok = validate_tool_calls(allowed, &narrowed);
         assert_eq!(ok.valid.len(), 1);
         assert!(ok.errors.is_empty());
+    }
+
+    #[test]
+    fn muse_glimmer_stream_state_exposes_stop_status_for_rejected_tool_fallback() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut st = crate::muse_glimmer::MuseGlimmerStreamState::new_with_eos(
+            false,
+            false,
+            vec!["STOP_NOW".to_string()],
+            true,
+            crate::muse_glimmer::END_OF_TEXT_ID,
+            cancel,
+        );
+        let text = concat!(
+            " to=user<|message|>```json\n{\"k\":1}\n```",
+            "<atem:function_calls><atem:invoke name=\"disallowed\"></atem:invoke></atem:function_calls>",
+            "STOP_NOW trailing",
+        );
+        let _ = st.feed_text(text);
+        assert!(
+            st.is_stopped(),
+            "MuseGlimmerStreamState must report is_stopped() when a stop string fired"
+        );
     }
 }

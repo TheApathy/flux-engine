@@ -136,6 +136,16 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
     let mut total_think_nudges = 0u32;
 
     let cache_salt = spark_runtime::prefix_cache::hash_cache_salt(req.cache_salt.as_deref());
+    let muse_close_policy = state
+        .muse_glimmer
+        .then(|| {
+            crate::scheduler::think_budget_nudge::resolve_muse_glimmer_close_policy(
+                &state.tokenizer,
+                tools_active,
+                req.tool_choice.as_ref(),
+            )
+        })
+        .flatten();
     for choice_idx in 0..n {
         let (tx, rx) = tokio::sync::oneshot::channel();
         let request = InferenceRequest::Blocking {
@@ -180,7 +190,16 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
             response_tx: tx,
         };
 
+        let registered_close_key = muse_close_policy.as_ref().map(|policy| {
+            crate::scheduler::think_budget_nudge::register_request_channel_close(
+                &request,
+                policy.clone(),
+            )
+        });
         if let Err((status, message)) = try_admit_scheduler(&state.request_tx, request) {
+            if let Some(key) = registered_close_key {
+                crate::scheduler::think_budget_nudge::discard_request_channel_close_key(key);
+            }
             return openai_error_response(status, message);
         }
 
@@ -276,89 +295,15 @@ pub(super) async fn run_blocking_path(args: BlockingPathArgs) -> Response {
                 tools_active,
                 response.finish_reason.as_str(),
             );
-            let reasoning = routed.reasoning.filter(|r| !r.trim().is_empty());
-            let mut content = strip_stop_sequences(routed.content, &req.stop);
-            if routed.tool_calls.is_empty() {
-                content = super::chat::repair_json::strip_json_markdown_fence(&req, content);
-                content = repair_json_object_prefix_with_audit(
-                    &req,
-                    content,
-                    intervention_ledger.as_ref(),
-                );
-            }
-            let mut finish_reason_i = if routed.stopped {
-                "stop".to_string()
-            } else {
-                response.finish_reason.clone()
-            };
-            let mut validated_calls: Option<Vec<tool_parser::ToolCall>> = None;
-            if tools_active && !routed.tool_calls.is_empty() {
-                let validation_tools = crate::muse_glimmer::filter_tools_for_choice(
-                    tools_ref,
-                    req.tool_choice.as_ref(),
-                );
-                let (allowed_calls, choice_errors) = crate::muse_glimmer::filter_calls_for_choice(
-                    routed.tool_calls,
-                    req.tool_choice.as_ref(),
-                );
-                let mut validated = validate_parsed_tool_calls(
-                    false,
-                    allowed_calls,
-                    &validation_tools,
-                    req.tool_choice.as_ref(),
-                    cwd_hint.as_deref(),
-                    intervention_ledger.as_ref(),
-                );
-                validated.errors.extend(choice_errors);
-                if !validated.errors.is_empty() {
-                    for err in &validated.errors {
-                        tracing::warn!("Tool call validation error: {err}");
-                        crate::openai::record_shared_intervention(
-                            intervention_ledger.as_ref(),
-                            "tool_output_policy",
-                            "reject_invalid_tool_call",
-                        );
-                    }
-                }
-                if enforce_parallel_tool_call_policy(
-                    &mut validated.valid,
-                    req.parallel_tool_calls.unwrap_or(true),
-                ) {
-                    crate::openai::record_shared_intervention(
-                        intervention_ledger.as_ref(),
-                        "tool_output_policy",
-                        "truncate_parallel_calls",
-                    );
-                }
-                if !validated.valid.is_empty() {
-                    for tc in &validated.valid {
-                        let p: String = tc.function.arguments.chars().take(120).collect();
-                        let s = ["", "…"][usize::from(tc.function.arguments.len() > p.len())];
-                        tracing::info!("Tool call: {}({p}{s})", tc.function.name);
-                        crate::metrics::TOOL_CALLS_TOTAL.inc();
-                    }
-                    validated_calls = Some(validated.valid);
-                    finish_reason_i = "tool_calls".to_string();
-                }
-            }
-
-            let msg_content = if validated_calls.is_some() {
-                (!content.is_empty()).then_some(content)
-            } else {
-                Some(content)
-            };
-            let annotations = msg_content
-                .as_deref()
-                .and_then(crate::citation::merged_annotations);
-            let message = crate::openai::ChatMessage {
-                role: "assistant".to_string(),
-                reasoning_content: reasoning.clone(),
-                reasoning,
-                annotations,
-                refusal: None,
-                content: msg_content,
-                tool_calls: validated_calls,
-            };
+            let (message, finish_reason_i) = finalize_muse_glimmer_blocking_message(
+                &req,
+                routed,
+                tools_ref,
+                tools_active,
+                cwd_hint.as_deref(),
+                response.finish_reason.as_str(),
+                intervention_ledger.as_ref(),
+            );
             let flux_stop_reason = guard_stop_reason(&finish_reason_i, &response);
             all_choices.push(crate::openai::ChatChoice {
                 index: choice_idx,
@@ -542,6 +487,103 @@ fn split_response_token_phases(
         return (Some(&output_tokens[..pos]), &output_tokens[pos..]);
     }
     (None, output_tokens)
+}
+
+/// Finalize a routed Muse Glimmer blocking response into an OpenAI `ChatMessage`
+/// and `finish_reason`.
+///
+/// Tool-call validation runs *before* JSON fence stripping / prefix repair so
+/// responses whose raw tool calls were disabled (`!tools_active`) or rejected
+/// by validation / `ToolChoice` still unwrap markdown JSON fences and repair
+/// malformed `{"{...}` prefixes (matching streaming `JsonFenceStripper` parity).
+fn finalize_muse_glimmer_blocking_message(
+    req: &ChatCompletionRequest,
+    routed: crate::muse_glimmer::MuseGlimmerOutput,
+    tools_ref: &[tool_parser::ToolDefinition],
+    tools_active: bool,
+    cwd_hint: Option<&str>,
+    base_finish_reason: &str,
+    intervention_ledger: Option<&crate::openai::SharedInterventionLedger>,
+) -> (crate::openai::ChatMessage, String) {
+    let reasoning = routed.reasoning.filter(|r| !r.trim().is_empty());
+    let mut content = strip_stop_sequences(routed.content, &req.stop);
+    let mut finish_reason_i = if routed.stopped {
+        "stop".to_string()
+    } else {
+        base_finish_reason.to_string()
+    };
+    let mut validated_calls: Option<Vec<tool_parser::ToolCall>> = None;
+    if tools_active && !routed.tool_calls.is_empty() {
+        let validation_tools =
+            crate::muse_glimmer::filter_tools_for_choice(tools_ref, req.tool_choice.as_ref());
+        let (allowed_calls, choice_errors) = crate::muse_glimmer::filter_calls_for_choice(
+            routed.tool_calls,
+            req.tool_choice.as_ref(),
+        );
+        let mut validated = validate_parsed_tool_calls(
+            false,
+            allowed_calls,
+            &validation_tools,
+            req.tool_choice.as_ref(),
+            cwd_hint,
+            intervention_ledger,
+        );
+        validated.errors.extend(choice_errors);
+        if !validated.errors.is_empty() {
+            for err in &validated.errors {
+                tracing::warn!("Tool call validation error: {err}");
+                crate::openai::record_shared_intervention(
+                    intervention_ledger,
+                    "tool_output_policy",
+                    "reject_invalid_tool_call",
+                );
+            }
+        }
+        if enforce_parallel_tool_call_policy(
+            &mut validated.valid,
+            req.parallel_tool_calls.unwrap_or(true),
+        ) {
+            crate::openai::record_shared_intervention(
+                intervention_ledger,
+                "tool_output_policy",
+                "truncate_parallel_calls",
+            );
+        }
+        if !validated.valid.is_empty() {
+            for tc in &validated.valid {
+                let p: String = tc.function.arguments.chars().take(120).collect();
+                let s = ["", "…"][usize::from(tc.function.arguments.len() > p.len())];
+                tracing::info!("Tool call: {}({p}{s})", tc.function.name);
+                crate::metrics::TOOL_CALLS_TOTAL.inc();
+            }
+            validated_calls = Some(validated.valid);
+            finish_reason_i = "tool_calls".to_string();
+        }
+    }
+
+    if validated_calls.is_none() {
+        content = super::chat::repair_json::strip_json_markdown_fence(req, content);
+        content = repair_json_object_prefix_with_audit(req, content, intervention_ledger);
+    }
+
+    let msg_content = if validated_calls.is_some() {
+        (!content.is_empty()).then_some(content)
+    } else {
+        Some(content)
+    };
+    let annotations = msg_content
+        .as_deref()
+        .and_then(crate::citation::merged_annotations);
+    let message = crate::openai::ChatMessage {
+        role: "assistant".to_string(),
+        reasoning_content: reasoning.clone(),
+        reasoning,
+        annotations,
+        refusal: None,
+        content: msg_content,
+        tool_calls: validated_calls,
+    };
+    (message, finish_reason_i)
 }
 
 #[cfg(test)]
@@ -1505,5 +1547,157 @@ mod active_guard_tests {
             !prod.contains("REQUESTS_ACTIVE.dec()"),
             "manual REQUESTS_ACTIVE.dec() calls in chat_blocking.rs would double-decrement against BlockingActiveGuard"
         );
+    }
+}
+
+#[cfg(test)]
+mod muse_glimmer_json_parity_tests {
+    use super::finalize_muse_glimmer_blocking_message;
+    use crate::muse_glimmer::MuseGlimmerOutput;
+    use crate::openai::ChatCompletionRequest;
+    use crate::tool_parser::{
+        FunctionCall, FunctionDefinition, ToolCall, ToolChoice, ToolChoiceFunction, ToolDefinition,
+    };
+    use serde_json::json;
+
+    fn weather_tool() -> ToolDefinition {
+        ToolDefinition {
+            tool_type: "function".to_string(),
+            function: FunctionDefinition {
+                name: "get_weather".to_string(),
+                description: None,
+                parameters: Some(json!({
+                    "type": "object",
+                    "properties": {"city": {"type": "string"}},
+                    "required": ["city"]
+                })),
+            },
+        }
+    }
+
+    fn json_req(
+        response_format: serde_json::Value,
+        tool_choice: Option<ToolChoice>,
+    ) -> ChatCompletionRequest {
+        let mut req: ChatCompletionRequest = serde_json::from_value(json!({
+            "model": "muse-glimmer-1.5-30b",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": response_format,
+        }))
+        .expect("deserialize ChatCompletionRequest");
+        req.tool_choice = tool_choice;
+        req
+    }
+
+    fn raw_call(name: &str, args: &str) -> ToolCall {
+        ToolCall {
+            id: "call_1".to_string(),
+            call_type: "function".to_string(),
+            function: FunctionCall {
+                name: name.to_string(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    #[test]
+    fn muse_glimmer_blocking_strips_json_fence_and_repairs_prefix_when_tool_calls_rejected_or_inactive()
+     {
+        let tools = vec![weather_tool()];
+
+        // 1. Disallowed tool call rejected by ToolChoice::Specific -> validated_calls is None,
+        //    so fenced JSON content MUST be unwrapped (matching streaming JsonFenceStripper).
+        let req_specific = json_req(
+            json!({"type": "json_object"}),
+            Some(ToolChoice::Specific {
+                function: ToolChoiceFunction {
+                    name: "get_weather".to_string(),
+                },
+            }),
+        );
+        let routed_rejected = MuseGlimmerOutput {
+            reasoning: Some("checked".to_string()),
+            content: "```json\n{\"ok\":true}\n```".to_string(),
+            tool_calls: vec![raw_call("run_calculator", r#"{"expr":"1+1"}"#)],
+            stopped: false,
+            finish_reason: "tool_calls".to_string(),
+        };
+        let (msg, reason) = finalize_muse_glimmer_blocking_message(
+            &req_specific,
+            routed_rejected,
+            &tools,
+            true,
+            None,
+            "stop",
+            None,
+        );
+        assert!(msg.tool_calls.is_none());
+        assert_eq!(msg.content.as_deref(), Some(r#"{"ok":true}"#));
+        assert_eq!(reason, "stop");
+
+        // 2. Rejected tool call (invalid JSON arguments) with malformed BPE
+        //    `{"{...}` json_object prefix -> validated_calls is None, prefix repaired!
+        let req_auto = json_req(json!({"type": "json_object"}), None);
+        let routed_prefix = MuseGlimmerOutput {
+            reasoning: None,
+            content: "{\"{\"score\":42}".to_string(),
+            tool_calls: vec![raw_call("get_weather", "not-valid-json")],
+            stopped: false,
+            finish_reason: "tool_calls".to_string(),
+        };
+        let (msg, reason) = finalize_muse_glimmer_blocking_message(
+            &req_auto,
+            routed_prefix,
+            &tools,
+            true,
+            None,
+            "stop",
+            None,
+        );
+        assert!(msg.tool_calls.is_none());
+        assert_eq!(msg.content.as_deref(), Some(r#"{"score":42}"#));
+        assert_eq!(reason, "stop");
+
+        // 3. `tools_active == false` with parsed raw ATEM call + fenced JSON -> fence stripped!
+        let routed_inactive = MuseGlimmerOutput {
+            reasoning: None,
+            content: "```json\n{\"a\":1}\n```".to_string(),
+            tool_calls: vec![raw_call("get_weather", r#"{"city":"Paris"}"#)],
+            stopped: false,
+            finish_reason: "stop".to_string(),
+        };
+        let (msg, reason) = finalize_muse_glimmer_blocking_message(
+            &req_auto,
+            routed_inactive,
+            &tools,
+            false,
+            None,
+            "stop",
+            None,
+        );
+        assert!(msg.tool_calls.is_none());
+        assert_eq!(msg.content.as_deref(), Some(r#"{"a":1}"#));
+        assert_eq!(reason, "stop");
+
+        // 4. Valid tool call + commentary -> tool_calls emitted, commentary left intact.
+        let routed_valid = MuseGlimmerOutput {
+            reasoning: None,
+            content: "```json\n{\"note\":1}\n```".to_string(),
+            tool_calls: vec![raw_call("get_weather", r#"{"city":"Paris"}"#)],
+            stopped: false,
+            finish_reason: "tool_calls".to_string(),
+        };
+        let (msg, reason) = finalize_muse_glimmer_blocking_message(
+            &req_auto,
+            routed_valid,
+            &tools,
+            true,
+            None,
+            "stop",
+            None,
+        );
+        assert_eq!(msg.tool_calls.as_ref().map(Vec::len), Some(1));
+        assert_eq!(msg.content.as_deref(), Some("```json\n{\"note\":1}\n```"));
+        assert_eq!(reason, "tool_calls");
     }
 }

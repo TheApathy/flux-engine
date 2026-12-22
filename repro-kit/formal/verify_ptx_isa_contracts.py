@@ -535,6 +535,13 @@ CRITICAL_KERNELS: tuple[tuple[str, bool, bool, bool, bool, tuple[str, ...]], ...
             "qwen4_lm_head_bf16_refine_masked_k",
         ),
     ),
+    # Muse Glimmer 1.5 30B NVFP4 sm_121a kernels (0 stack/spills, 0 illegal odd desc[UR])
+    ("kernels/gb10/muse-glimmer-1.5-30b/nvfp4/logit_softcap.cu", False, False, True, False, ()),
+    ("kernels/gb10/muse-glimmer-1.5-30b/nvfp4/muse_glimmer_ops.cu", False, False, True, False, ()),
+    ("kernels/gb10/muse-glimmer-1.5-30b/nvfp4/w4a16_gemm.cu", False, False, True, False, ()),
+    # DeepSeek-V4.1 QTIP-APEX / DSpark sm_121a decode kernels (0 stack/spills, 0 illegal odd desc[UR])
+    ("kernels/gb10/deepseek-v4.1/cb3/dspark_decode.cu", False, False, True, False, ()),
+    ("kernels/gb10/deepseek-v4.1/cb3/dsv41_decode.cu", False, False, True, False, ()),
 )
 
 PLAIN_FP8_MMA_RE = re.compile(

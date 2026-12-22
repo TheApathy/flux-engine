@@ -291,6 +291,7 @@ fn process_seq_f32_logits(
         a.consecutive_confident = run;
         if force_end {
             a.force_end_thinking = true;
+            super::think_budget_nudge::ensure_channel_close_armed(a);
             tracing::info!(
                 "Confidence early stop armed: top-1 prob >= 0.95 for {} tokens (after {} thinking tokens){}",
                 crate::scheduler::helpers::watchdog_params().confidence_run_length,
@@ -332,6 +333,15 @@ fn process_seq_f32_logits(
             let start_idx = start_tok as usize;
             if start_idx < f32_logits.len() {
                 f32_logits[start_idx] = f32::NEG_INFINITY;
+            }
+        }
+        // Muse Glimmer tool-open forced close (`<|eom|><|start|>assistant to`):
+        // ban immediate `=self` / `self` / `thought` header tokens so the model
+        // cannot reopen a reasoning turn right after a forced close.
+        for banned in super::think_budget_nudge::post_close_banned_tokens(a) {
+            let banned_idx = banned as usize;
+            if banned_idx < f32_logits.len() {
+                f32_logits[banned_idx] = f32::NEG_INFINITY;
             }
         }
     }
@@ -383,13 +393,21 @@ fn process_seq_f32_logits(
                 a.in_code_fence,
                 post_f2_hard_override,
             ));
-    if post_f2_close_allowed && let Some(end_tok) = think_end_token {
-        let end_idx = end_tok as usize;
-        if end_idx < f32_logits.len() {
-            for logit in f32_logits.iter_mut() {
-                *logit = f32::NEG_INFINITY;
+    if post_f2_close_allowed {
+        if let Some(end_tok) = think_end_token {
+            let end_idx = end_tok as usize;
+            if end_idx < f32_logits.len() {
+                for logit in f32_logits.iter_mut() {
+                    *logit = f32::NEG_INFINITY;
+                }
+                f32_logits[end_idx] = 0.0;
             }
-            f32_logits[end_idx] = 0.0;
+        } else if let Some(forced) = super::think_budget_nudge::forced_token(a) {
+            log_logits_selection(a, raw_diagnostic.as_ref(), forced, None, false);
+            let logprobs = a
+                .top_logprobs
+                .map(|k| extract_logprobs_from_f32(&f32_logits, forced, k as usize));
+            return (forced, logprobs);
         }
     }
 

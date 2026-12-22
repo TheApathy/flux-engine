@@ -160,7 +160,11 @@ pub fn badges(a: &crate::cli::ServeArgs, awaiting_model: bool) -> Vec<Badge> {
         tint: BadgeTint::Model,
     });
     out.push(Badge {
-        text: format!("kv {} · mtp {}", a.kv_cache_dtype, a.mtp_quantization),
+        text: format!(
+            "kv {} · mtp {}",
+            a.effective_kv_cache_dtype(),
+            a.mtp_quantization
+        ),
         tint: BadgeTint::Quant,
     });
     if a.dflash {

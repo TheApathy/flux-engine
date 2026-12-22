@@ -19,7 +19,7 @@ pub(crate) mod dflash_lookup;
 pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
     let checks: [(&str, &str); 4] = [
         ("scheduling-policy", args.scheduling_policy.as_str()),
-        ("kv-cache-dtype", args.kv_cache_dtype.as_str()),
+        ("kv-cache-dtype", args.effective_kv_cache_dtype()),
         (
             "dflash-draft-sample-method",
             args.dflash_draft_sample_method.as_str(),
@@ -116,7 +116,7 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
         ));
     }
     if let Ok(parsed_kv_dtype) = args
-        .kv_cache_dtype
+        .effective_kv_cache_dtype()
         .parse::<spark_runtime::kv_cache::KvCacheDtype>()
     {
         if let Err(err) = spark_runtime::kv_cache_subspace::validate_subspace_rank(
@@ -538,10 +538,10 @@ pub struct ServeArgs {
     pub block_size: usize,
 
     /// KV cache dtype (fp8, bf16, or nvfp4).
-    /// Default: fp8. NVFP4 uses less memory but may lose coherence at long context
-    /// without --kv-high-precision-layers. FP8 is the safe default.
-    #[arg(long, default_value = "fp8")]
-    pub kv_cache_dtype: String,
+    /// When omitted, model/auto-profile defaults apply (falling back to `"fp8"`).
+    /// Explicit `--kv-cache-dtype <dtype>` (including `fp8`) is always preserved.
+    #[arg(long)]
+    pub kv_cache_dtype: Option<String>,
 
     /// Randomized-SVD KV subspace protection rank (Theorem #17: 0 disables, 4/8/16 enabled).
     #[arg(long, default_value_t = 0)]
@@ -1247,6 +1247,15 @@ pub struct ServeArgs {
     pub auth_token: Option<String>,
 }
 
+impl ServeArgs {
+    /// Effective KV cache dtype string, falling back to `"fp8"` when
+    /// `--kv-cache-dtype` was omitted on the CLI.
+    #[must_use]
+    pub(crate) fn effective_kv_cache_dtype(&self) -> &str {
+        self.kv_cache_dtype.as_deref().unwrap_or("fp8")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
@@ -1293,6 +1302,22 @@ mod tests {
         let explicit =
             ServeArgs::parse_from(["spark", "org/model", "--dflash", "--dflash-gamma", "7"]);
         assert_eq!(explicit.dflash_gamma, Some(7));
+    }
+
+    #[test]
+    fn kv_cache_dtype_distinguishes_omitted_from_explicit_fp8() {
+        let omitted = ServeArgs::parse_from(["spark", "org/model"]);
+        assert_eq!(omitted.kv_cache_dtype, None);
+        assert_eq!(omitted.effective_kv_cache_dtype(), "fp8");
+
+        let explicit_fp8 = ServeArgs::parse_from(["spark", "org/model", "--kv-cache-dtype", "fp8"]);
+        assert_eq!(explicit_fp8.kv_cache_dtype.as_deref(), Some("fp8"));
+        assert_eq!(explicit_fp8.effective_kv_cache_dtype(), "fp8");
+
+        let explicit_bf16 =
+            ServeArgs::parse_from(["spark", "org/model", "--kv-cache-dtype", "bf16"]);
+        assert_eq!(explicit_bf16.kv_cache_dtype.as_deref(), Some("bf16"));
+        assert_eq!(explicit_bf16.effective_kv_cache_dtype(), "bf16");
     }
 
     #[test]

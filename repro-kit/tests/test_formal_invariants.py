@@ -15,6 +15,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 FORMAL_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_nextgen_invariants.py"
+KRAKEN_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_kraken_build_invariants.py"
+SOUNDNESS_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_spec_soundness.py"
 PTX_ISA_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_ptx_isa_contracts.py"
 TLA_MODEL_SCRIPT = ROOT / "repro-kit" / "formal" / "verify_scheduler_tla_model.py"
 KANI_SCRIPT = ROOT / "repro-kit" / "formal" / "run_kani.sh"
@@ -60,9 +62,44 @@ class FormalInvariantSuiteTests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, f"Kani failed:\n{proc.stdout}\n{proc.stderr}")
         self.assertIn(
-            "Complete - 5 successfully verified harnesses, 0 failures, 5 total.",
+            "Complete - 9 successfully verified harnesses, 0 failures, 9 total.",
             proc.stdout,
         )
+
+    def test_kraken_source_coupled_build_invariants_and_soundness_hold(self) -> None:
+        proc_k = subprocess.run(
+            [sys.executable, "-B", str(KRAKEN_SCRIPT)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            proc_k.returncode,
+            0,
+            f"Kraken build invariants failed:\n{proc_k.stdout}\n{proc_k.stderr}",
+        )
+        k_payload = json.loads(proc_k.stdout)
+        self.assertGreaterEqual(int(k_payload["proved_count"]), 6)
+        for r in k_payload["proofs"]:
+            self.assertTrue(r["status"].startswith("PROVED"), f"Theorem {r['name']} failed: {r}")
+
+        proc_s = subprocess.run(
+            [sys.executable, "-B", str(SOUNDNESS_SCRIPT)],
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=False,
+        )
+        self.assertEqual(
+            proc_s.returncode,
+            0,
+            f"Kraken spec soundness audit failed:\n{proc_s.stdout}\n{proc_s.stderr}",
+        )
+        s_payload = json.loads(proc_s.stdout)
+        self.assertTrue(s_payload["all_non_vacuous"])
+        self.assertTrue(s_payload["all_mutations_caught"])
+        self.assertGreaterEqual(int(s_payload["theorems_audited"]), 5)
 
     def test_tla_scheduler_explicit_state_model_checker_holds(self) -> None:
         mod = _load_module("verify_scheduler_tla_model", TLA_MODEL_SCRIPT)
@@ -74,7 +111,7 @@ class FormalInvariantSuiteTests(unittest.TestCase):
     def test_sm121a_compiled_ptx_and_sass_isa_contracts_hold(self) -> None:
         mod = _load_module("verify_ptx_isa_contracts", PTX_ISA_SCRIPT)
         proofs = mod.verify_all_ptx_isa()
-        self.assertGreaterEqual(len(proofs), 21)
+        self.assertGreaterEqual(len(proofs), 43)
         for p in proofs:
             self.assertEqual(p.max_stack_bytes, 0)
             self.assertEqual(p.max_spill_stores, 0)

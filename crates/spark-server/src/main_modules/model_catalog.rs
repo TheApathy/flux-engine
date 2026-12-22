@@ -786,6 +786,18 @@ fn pair_drafter(
     entry: &CatalogEntry,
     drafters: &[DrafterEntry],
 ) -> (Option<PathBuf>, Option<String>) {
+    let glm53_spec_admitted = spark_model::model::glm53::Glm53Model::admit(
+        spark_model::model::glm53::Glm53AdmissionScope::Speculative,
+    )
+    .is_ok();
+    pair_drafter_with(entry, drafters, glm53_spec_admitted)
+}
+
+fn pair_drafter_with(
+    entry: &CatalogEntry,
+    drafters: &[DrafterEntry],
+    glm53_spec_admitted: bool,
+) -> (Option<PathBuf>, Option<String>) {
     if entry.model_type == "deepseek_v41" {
         if entry.path.join("fq15-k384/mtp").is_dir() {
             return (None, Some("DSpark MTP-QTIP-APEX (built-in)".to_string()));
@@ -824,6 +836,9 @@ fn pair_drafter(
             })
         }
         "glm5_next" if entry.hidden_size == 4096 => {
+            if !glm53_spec_admitted {
+                return (None, None);
+            }
             let candidates: Vec<&DrafterEntry> = usable
                 .into_iter()
                 .filter(|d| d.hidden_size == 4096 && d.name.to_ascii_lowercase().contains("glm"))
@@ -1143,16 +1158,23 @@ pub(crate) fn build_model_serve_argv(
         argv.push("--max-seq-len".to_string());
         argv.push(max_seq.to_string());
     }
-    let effective_max_batch = overrides
-        .max_batch_size
-        .or_else(|| (qwen4_family && drafter_path.is_some()).then_some(1));
+    let effective_max_batch = overrides.max_batch_size.or_else(|| {
+        if (qwen4_family && drafter_path.is_some()) || model_type == "glm5_next" {
+            Some(1)
+        } else if model_type == "deepseek_v41" {
+            Some(2)
+        } else {
+            None
+        }
+    });
     if let Some(max_batch) = effective_max_batch {
         argv.push("--max-batch-size".to_string());
         argv.push(max_batch.to_string());
     }
-    let effective_kv_dtype = overrides
-        .kv_cache_dtype
-        .or_else(|| (model_type == "muse_glimmer" || qwen4_family).then_some("bf16"));
+    let effective_kv_dtype = overrides.kv_cache_dtype.or_else(|| {
+        (model_type == "muse_glimmer" || model_type == "glm5_next" || qwen4_family)
+            .then_some("bf16")
+    });
     if let Some(kv) = effective_kv_dtype {
         argv.push("--kv-cache-dtype".to_string());
         argv.push(kv.to_string());
@@ -1422,9 +1444,26 @@ mod tests {
         assert_eq!(ds_entry.quant, "qtip-apex 1.30bpw");
         let ds_argv = build_local_launch_argv(ds_entry, &DrafterSelection::Auto);
         assert!(!ds_argv.iter().any(|a| a == "--dflash"));
+        let batch_pos = ds_argv
+            .iter()
+            .position(|a| a == "--max-batch-size")
+            .expect("deepseek_v41 default switch argv must cap --max-batch-size");
+        assert_eq!(ds_argv.get(batch_pos + 1).map(String::as_str), Some("2"));
 
         let glm_entry = find_model("GLM-5.3-Flash-FQ4");
-        assert_eq!(glm_entry.drafter_path.as_deref(), Some(glm_draft.as_path()));
+        // Without speculative admission (e.g. ATLAS_GLM53_UNVALIDATED_BRINGUP=1),
+        // default switch must stay target-only rather than pairing an un-admitted drafter.
+        assert_eq!(
+            pair_drafter_with(glm_entry, &snap.drafters, false),
+            (None, None)
+        );
+        assert_eq!(
+            pair_drafter_with(glm_entry, &snap.drafters, true),
+            (
+                Some(glm_draft.clone()),
+                Some("GLM-5.3-Flash-DFlash2-bf582e4".to_string())
+            )
+        );
         assert_eq!(glm_entry.quant, "fq4");
 
         let q38_entry = find_model("Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid");

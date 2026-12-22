@@ -174,6 +174,7 @@ fn pack_swapped_seq(
         difficulty_probe: a.difficulty_probe,
         think_nudge: a.think_nudge,
         budget_nudge: a.budget_nudge,
+        channel_close: a.channel_close,
     }
 }
 
@@ -395,6 +396,7 @@ fn restore_swapped_seq(
         difficulty_probe: s.difficulty_probe,
         think_nudge: s.think_nudge,
         budget_nudge: s.budget_nudge,
+        channel_close: s.channel_close,
     }
 }
 

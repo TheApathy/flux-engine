@@ -161,6 +161,11 @@ pub(super) fn active_seq(committed_probe: bool) -> Fixture {
             difficulty_probe,
             think_nudge: None,
             budget_nudge: None,
+            channel_close: crate::scheduler::think_budget_nudge::ChannelCloseState {
+                policy: crate::scheduler::think_budget_nudge::ChannelClosePolicy::ToolOpen,
+                post_close_guard:
+                    crate::scheduler::think_budget_nudge::PostCloseHeaderGuard::AfterTo,
+            },
         },
         cancel,
         rx,
@@ -201,6 +206,14 @@ fn round_trip_preserves_live_policy_and_resets_gpu_transients() {
     assert_eq!(resumed.spontaneous_think_budget, 511);
     assert_eq!(resumed.thinking_tokens, 37);
     assert!(resumed.force_end_thinking);
+    assert_eq!(
+        resumed.channel_close.policy,
+        crate::scheduler::think_budget_nudge::ChannelClosePolicy::ToolOpen
+    );
+    assert_eq!(
+        resumed.channel_close.post_close_guard,
+        crate::scheduler::think_budget_nudge::PostCloseHeaderGuard::AfterTo
+    );
     assert_eq!(resumed.repetition_penalty_window, 19);
     assert_eq!(resumed.lz_penalty.to_bits(), 0.42_f32.to_bits());
     assert!(resumed.content_started);

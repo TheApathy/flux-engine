@@ -760,44 +760,44 @@ pub(crate) struct KvCacheConfig {
     pub(crate) subspace_rank: usize,
 }
 
-pub(crate) fn resolve_kv_cache_config(
-    args: &cli::ServeArgs,
-    config: &ModelConfig,
+/// Resolve the effective KV cache dtype string according to precedence:
+/// 1. Explicit `--kv-cache-dtype <dt>` (including `"fp8"`) -> honor operator choice
+///    (logging a warning if it differs from the model's recommended default).
+/// 2. Explicit `ATLAS_KV_DTYPE` env var -> honor operator env override.
+/// 3. Model recommended default (`"bf16"` for `muse_glimmer`, else `MODEL.toml`).
+/// 4. Fallback `"fp8"`.
+#[must_use]
+fn resolve_effective_kv_dtype_str(
+    explicit_cli: Option<&str>,
+    env_kv_dtype: Option<&str>,
+    model_type: &str,
     behavior_default_kv_dtype: &str,
-) -> Result<KvCacheConfig> {
-    // Resolution rules:
-    //   1. Explicit non-default CLI flag (`!= "fp8"`) → respect user (warn if mismatched).
-    //   2. Explicit `ATLAS_KV_DTYPE` env var          → respect operator env override.
-    //   3. Model recommended default (`bf16` QAT-exact for `muse_glimmer`, else MODEL.toml)
-    //                                                 → apply + info log.
-    //   4. Otherwise                                  → use CLI default `"fp8"`.
-    // Rule 1 warning catches the gemma/mistral collapse (NVFP4 KV → `<unused>` /
-    // `后汉书` token loop) and FP8 KV mismatch on bf16-required attention paths.
-    let effective_behavior_default = if config.model_type == "muse_glimmer" {
+) -> String {
+    let effective_behavior_default = if model_type == "muse_glimmer" {
         "bf16"
     } else {
         behavior_default_kv_dtype
     };
-    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE")
-        .ok()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-    let effective_kv_dtype_str: String = if args.kv_cache_dtype != "fp8" {
+    let normalized_env = env_kv_dtype
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    if let Some(cli_dt) = explicit_cli {
         if !effective_behavior_default.is_empty()
-            && args.kv_cache_dtype != effective_behavior_default
+            && !cli_dt.eq_ignore_ascii_case(effective_behavior_default)
         {
             tracing::warn!(
                 "KV cache dtype: {} (user override). Recommended default is '{}' for this \
                  model — mismatched KV dtype is a known cause of decode-path corruption \
                  (e.g. gemma `<unused>` collapse, mistral character-token loops on NVFP4 KV). \
                  Pass --kv-cache-dtype {} to use the recommended value.",
-                args.kv_cache_dtype,
+                cli_dt,
                 effective_behavior_default,
                 effective_behavior_default,
             );
         }
-        args.kv_cache_dtype.clone()
-    } else if let Some(env_dt) = env_kv_dtype {
+        cli_dt.to_string()
+    } else if let Some(env_dt) = normalized_env {
         tracing::info!(
             "KV cache dtype: {} (from ATLAS_KV_DTYPE, override with --kv-cache-dtype)",
             env_dt,
@@ -810,8 +810,22 @@ pub(crate) fn resolve_kv_cache_config(
         );
         effective_behavior_default.to_string()
     } else {
-        args.kv_cache_dtype.clone()
-    };
+        "fp8".to_string()
+    }
+}
+
+pub(crate) fn resolve_kv_cache_config(
+    args: &cli::ServeArgs,
+    config: &ModelConfig,
+    behavior_default_kv_dtype: &str,
+) -> Result<KvCacheConfig> {
+    let env_kv_dtype = std::env::var("ATLAS_KV_DTYPE").ok();
+    let effective_kv_dtype_str = resolve_effective_kv_dtype_str(
+        args.kv_cache_dtype.as_deref(),
+        env_kv_dtype.as_deref(),
+        &config.model_type,
+        behavior_default_kv_dtype,
+    );
     let kv_dtype: spark_runtime::kv_cache::KvCacheDtype = effective_kv_dtype_str.parse()?;
     let hp_dtype = crate::main_modules::resolve_kv_high_precision_dtype_from_env()?;
     if matches!(
@@ -971,4 +985,34 @@ pub(crate) fn resolve_kv_cache_config(
         hss_cache_blocks_per_seq,
         subspace_rank,
     })
+}
+
+#[cfg(test)]
+mod kv_dtype_resolution_tests {
+    use super::resolve_effective_kv_dtype_str;
+
+    #[test]
+    fn omitted_kv_cache_dtype_uses_muse_glimmer_bf16_default_and_explicit_fp8_is_preserved() {
+        // Omitted CLI flag on Muse Glimmer selects recommended `"bf16"`.
+        assert_eq!(
+            resolve_effective_kv_dtype_str(None, None, "muse_glimmer", ""),
+            "bf16"
+        );
+        // Explicit `--kv-cache-dtype fp8` is preserved even on Muse Glimmer and even if
+        // `ATLAS_KV_DTYPE=bf16` is present in the environment.
+        assert_eq!(
+            resolve_effective_kv_dtype_str(Some("fp8"), Some("bf16"), "muse_glimmer", "bf16"),
+            "fp8"
+        );
+        // Omitted CLI flag with explicit `ATLAS_KV_DTYPE=nvfp4` honors env over model default.
+        assert_eq!(
+            resolve_effective_kv_dtype_str(None, Some("NVFP4"), "muse_glimmer", "bf16"),
+            "nvfp4"
+        );
+        // Omitted CLI flag with no env and no model default falls back to `"fp8"`.
+        assert_eq!(
+            resolve_effective_kv_dtype_str(None, None, "qwen3_next", ""),
+            "fp8"
+        );
+    }
 }

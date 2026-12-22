@@ -37,6 +37,8 @@ atlas:
   headroom_gb: 8
   run_alone: true
   env:
+    FLUX_MEM_FLOOR_MIB: "4096"
+    ATLAS_MEM_FLOOR_MIB: "4096"
     ATLAS_FQ4_RESIDENT_EXPERTS: "288"
     ATLAS_FQ4_WIDTH_PROFILE: "auto"
     ATLAS_THINK_SPEC: "1"

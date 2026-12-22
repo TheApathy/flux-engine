@@ -19,9 +19,15 @@
 //! The in-fence deferral of the forced `</think>` ([`should_inject_think_end`])
 //! gates the nudge too, so it never lands mid code statement.
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, OnceLock, RwLock};
+use std::time::Instant;
 
 use anyhow::{Result, bail};
+use parking_lot::Mutex;
+
+use crate::api::InferenceRequest;
+use crate::tokenizer::ChatTokenizer;
 
 use super::ActiveSeq;
 use super::confidence::{compute_think_defer_hard_override, should_inject_think_end};
@@ -32,6 +38,13 @@ use super::confidence::{compute_think_defer_hard_override, should_inject_think_e
 pub const BUDGET_NUDGE_TEXT: &str = "\n\nConsidering the limited time by the user, I have to \
 give the solution based on the thinking directly now.\n";
 
+/// Default thinking-token cap when Muse Glimmer spontaneously opens `to=self`
+/// on an `enable_thinking=false` + `tools_active=true` turn and the operator
+/// did not configure `--thinking-off-budget` / `FLUX_THINKING_OFF_BUDGET`.
+/// Keeps spontaneous reasoning tightly bounded so the tool-safe forced close
+/// transitions promptly without burning `max_tokens`.
+pub(super) const DEFAULT_MUSE_GLIMMER_THINKING_OFF_BUDGET: u32 = 128;
+
 /// Process-wide installed budget-close strategy.
 #[derive(Debug, Clone)]
 enum InstalledBudgetClose {
@@ -39,15 +52,184 @@ enum InstalledBudgetClose {
     /// `ActiveSeq::think_end_token`.
     NudgeBeforeThinkEnd(Arc<[u32]>),
     /// Multi-token channel-closing model (Muse Glimmer 1.5):
-    /// `full` = `BUDGET_NUDGE_TEXT` + channel close tail (`<|eom|><|start|>assistant to=user<|message|>`),
-    /// `bare_close` = channel close tail alone (fallback when nudge disabled or room is tight).
+    /// - `nudge_prefix`: optional `BUDGET_NUDGE_TEXT` prefix (enabled when
+    ///   `FLUX_THINK_BUDGET_NUDGE` is on)
+    /// - `user_close`: `<|eom|><|start|>assistant to=user<|message|>` (`!tools_active`)
+    /// - `tool_open_close`: `<|eom|><|start|>assistant to` (`tools_active` Auto/Required)
     MultiTokenChannelClose {
-        full: Option<Arc<[u32]>>,
-        bare_close: Arc<[u32]>,
+        nudge_prefix: Option<Arc<[u32]>>,
+        user_close: Arc<[u32]>,
+        tool_open_close: Option<Arc<[u32]>>,
     },
 }
 
+/// Per-request channel-close target for multi-token channel models (Muse Glimmer).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum ChannelClosePolicy {
+    /// Default (`!tools_active`): `<|eom|><|start|>assistant to=user<|message|>`.
+    #[default]
+    User,
+    /// `tools_active` (`auto` / `required` without a specific function):
+    /// `<|eom|><|start|>assistant to` followed by a post-close header guard
+    /// banning immediate `to=self` / `to=thought` re-entry.
+    ToolOpen,
+    /// `tools_active` with `ToolChoice::Specific { function }`: pre-tokenized
+    /// `<|eom|><|start|>assistant to=<function><|message|>`.
+    SpecificTool(Arc<[u32]>),
+}
+
+/// One-to-two-step post-close header guard preventing immediate reopening of
+/// `to=self` / `to=thought` after a [`ChannelClosePolicy::ToolOpen`] close.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PostCloseHeaderGuard {
+    #[default]
+    Inactive,
+    /// Just committed `<|eom|><|start|>assistant to`: ban `after_to` (`=self`).
+    /// Transitions to [`Self::AfterEq`] on standalone `=`, else [`Self::Inactive`].
+    AfterTo,
+    /// Committed `<|eom|><|start|>assistant to=`: ban `after_eq` (`self`, `thought`),
+    /// then transition to [`Self::Inactive`].
+    AfterEq,
+}
+
+/// Per-sequence multi-token channel-close configuration and post-close header guard.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ChannelCloseState {
+    pub policy: ChannelClosePolicy,
+    pub post_close_guard: PostCloseHeaderGuard,
+}
+
+/// Sidecar key linking an enqueued [`InferenceRequest`] to its per-request
+/// Muse Glimmer channel-close policy without altering `InferenceRequest`'s layout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct RequestCloseKey {
+    prompt_ptr: usize,
+    prompt_len: usize,
+    session_hash: u64,
+    cancel_ptr: usize,
+}
+
+fn request_close_key(req: &InferenceRequest) -> RequestCloseKey {
+    match req {
+        InferenceRequest::Blocking {
+            prompt_tokens,
+            session_hash,
+            ..
+        } => RequestCloseKey {
+            prompt_ptr: prompt_tokens.as_ptr() as usize,
+            prompt_len: prompt_tokens.len(),
+            session_hash: *session_hash,
+            cancel_ptr: 0,
+        },
+        InferenceRequest::Streaming {
+            prompt_tokens,
+            session_hash,
+            cancel_flag,
+            ..
+        } => RequestCloseKey {
+            prompt_ptr: prompt_tokens.as_ptr() as usize,
+            prompt_len: prompt_tokens.len(),
+            session_hash: *session_hash,
+            cancel_ptr: Arc::as_ptr(cancel_flag) as usize,
+        },
+    }
+}
+
+const REQUEST_CHANNEL_CLOSE_CAP: usize = 8_192;
+
+fn request_channel_close_registry()
+-> &'static Mutex<HashMap<RequestCloseKey, (ChannelClosePolicy, Instant)>> {
+    static REGISTRY: OnceLock<Mutex<HashMap<RequestCloseKey, (ChannelClosePolicy, Instant)>>> =
+        OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Resolve the Muse Glimmer forced channel-close policy for one HTTP request.
+///
+/// Returns `None` when the default [`ChannelClosePolicy::User`] applies
+/// (`!tools_active`), avoiding any registry overhead on non-tool turns.
+#[must_use]
+pub(crate) fn resolve_muse_glimmer_close_policy(
+    tokenizer: &ChatTokenizer,
+    tools_active: bool,
+    tool_choice: Option<&crate::tool_parser::ToolChoice>,
+) -> Option<ChannelClosePolicy> {
+    if !tools_active {
+        return None;
+    }
+    if let Some(crate::tool_parser::ToolChoice::Specific { function }) = tool_choice {
+        match crate::muse_glimmer::build_specific_tool_channel_close_tail(tokenizer, &function.name)
+        {
+            Ok(tail) => return Some(ChannelClosePolicy::SpecificTool(Arc::from(tail))),
+            Err(err) => {
+                tracing::warn!(
+                    function = %function.name,
+                    "Failed to build specific-tool channel-close tail ({err:#}); falling back to open tool header"
+                );
+            }
+        }
+    }
+    Some(ChannelClosePolicy::ToolOpen)
+}
+
+/// Register a per-request [`ChannelClosePolicy`] before handing `req` to the
+/// scheduler channel. Pair with [`discard_request_channel_close_key`] if
+/// admission fails before the scheduler receives `req`.
+pub(crate) fn register_request_channel_close(
+    req: &InferenceRequest,
+    policy: ChannelClosePolicy,
+) -> RequestCloseKey {
+    let key = request_close_key(req);
+    let mut map = request_channel_close_registry().lock();
+    if map.len() >= REQUEST_CHANNEL_CLOSE_CAP && !map.contains_key(&key) {
+        let mut entries: Vec<(RequestCloseKey, Instant)> =
+            map.iter().map(|(&k, &(_, ts))| (k, ts)).collect();
+        entries.sort_unstable_by_key(|&(_, ts)| ts);
+        for (stale_key, _) in entries.into_iter().take(map.len() / 2) {
+            map.remove(&stale_key);
+        }
+    }
+    map.insert(key, (policy, Instant::now()));
+    key
+}
+
+/// Discard a previously registered policy key when request submission fails.
+pub(crate) fn discard_request_channel_close_key(key: RequestCloseKey) {
+    request_channel_close_registry().lock().remove(&key);
+}
+
+/// Discard any registered policy for a pruned pending request.
+pub(super) fn discard_request_channel_close(req: &InferenceRequest) {
+    let key = request_close_key(req);
+    request_channel_close_registry().lock().remove(&key);
+}
+
+/// Consume the per-request [`ChannelCloseState`] when prefill starts.
+pub(super) fn take_request_channel_close(req: &InferenceRequest) -> ChannelCloseState {
+    let key = request_close_key(req);
+    let policy = request_channel_close_registry()
+        .lock()
+        .remove(&key)
+        .map(|(policy, _)| policy)
+        .unwrap_or_default();
+    ChannelCloseState {
+        policy,
+        post_close_guard: PostCloseHeaderGuard::Inactive,
+    }
+}
+
 static INSTALLED_CLOSE: RwLock<Option<InstalledBudgetClose>> = RwLock::new(None);
+
+fn extract_nudge_prefix(full: Option<Arc<[u32]>>, bare_close: &[u32]) -> Option<Arc<[u32]>> {
+    let full = full?;
+    if full.len() > bare_close.len() && full.ends_with(bare_close) {
+        Some(Arc::from(&full[..full.len() - bare_close.len()]))
+    } else if !full.is_empty() && full.as_ref() != bare_close {
+        Some(full)
+    } else {
+        None
+    }
+}
 
 /// `FLUX_THINK_BUDGET_NUDGE`: unset/empty/on = on, `0`/`off`/`false` = off.
 pub fn parse_enabled(raw: Option<&str>) -> Result<bool> {
@@ -80,8 +262,26 @@ pub fn install(tokens: Option<Arc<[u32]>>) {
 /// Glimmer `<|eom|><|start|>assistant to=user<|message|>`), optionally preceded
 /// by `BUDGET_NUDGE_TEXT` in `full`.
 pub fn install_channel_close(full: Option<Arc<[u32]>>, bare_close: Arc<[u32]>) {
+    let nudge_prefix = extract_nudge_prefix(full, &bare_close);
+    install_channel_close_with_tool_open(nudge_prefix, bare_close, None);
+}
+
+/// Install a request-aware multi-token channel-close configuration for Muse
+/// Glimmer, supplying both the `!tools_active` user-channel close tail
+/// (`<|eom|><|start|>assistant to=user<|message|>`) and the `tools_active`
+/// open-header close tail (`<|eom|><|start|>assistant to`), plus an optional
+/// `BUDGET_NUDGE_TEXT` prefix.
+pub fn install_channel_close_with_tool_open(
+    nudge_prefix: Option<Arc<[u32]>>,
+    user_close: Arc<[u32]>,
+    tool_open_close: Option<Arc<[u32]>>,
+) {
     *INSTALLED_CLOSE.write().unwrap_or_else(|e| e.into_inner()) =
-        Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close });
+        Some(InstalledBudgetClose::MultiTokenChannelClose {
+            nudge_prefix,
+            user_close,
+            tool_open_close,
+        });
 }
 
 #[cfg(not(test))]
@@ -112,8 +312,22 @@ pub(super) fn set_test_tokens(tokens: Option<Arc<[u32]>>) {
 
 #[cfg(test)]
 pub(super) fn set_test_channel_close(full: Option<Arc<[u32]>>, bare_close: Arc<[u32]>) {
+    let nudge_prefix = extract_nudge_prefix(full, &bare_close);
+    set_test_channel_close_with_tool_open(nudge_prefix, bare_close, None);
+}
+
+#[cfg(test)]
+pub(super) fn set_test_channel_close_with_tool_open(
+    nudge_prefix: Option<Arc<[u32]>>,
+    user_close: Arc<[u32]>,
+    tool_open_close: Option<Arc<[u32]>>,
+) {
     TEST_CLOSE.with(|t| {
-        *t.borrow_mut() = Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close });
+        *t.borrow_mut() = Some(InstalledBudgetClose::MultiTokenChannelClose {
+            nudge_prefix,
+            user_close,
+            tool_open_close,
+        });
     });
 }
 
@@ -123,6 +337,7 @@ pub struct BudgetNudge {
     tokens: Arc<[u32]>,
     next: usize,
     closes_thinking: bool,
+    arm_post_close_guard: bool,
 }
 
 impl BudgetNudge {
@@ -139,6 +354,7 @@ impl BudgetNudge {
             tokens,
             next: 0,
             closes_thinking: false,
+            arm_post_close_guard: false,
         })
     }
 
@@ -151,6 +367,16 @@ impl BudgetNudge {
         output_len: usize,
         max_output_tokens: usize,
     ) -> Option<Self> {
+        Self::plan_closing_with_guard(full, bare_close, output_len, max_output_tokens, false)
+    }
+
+    fn plan_closing_with_guard(
+        full: Option<Arc<[u32]>>,
+        bare_close: Option<Arc<[u32]>>,
+        output_len: usize,
+        max_output_tokens: usize,
+        arm_post_close_guard: bool,
+    ) -> Option<Self> {
         let room = max_output_tokens.saturating_sub(output_len);
         if let Some(tokens) = full
             && !tokens.is_empty()
@@ -160,6 +386,7 @@ impl BudgetNudge {
                 tokens,
                 next: 0,
                 closes_thinking: true,
+                arm_post_close_guard,
             });
         }
         if let Some(tokens) = bare_close
@@ -170,9 +397,22 @@ impl BudgetNudge {
                 tokens,
                 next: 0,
                 closes_thinking: true,
+                arm_post_close_guard,
             });
         }
         None
+    }
+
+    /// Force a self-closing tail unconditionally (used after natural `<|eom|>`
+    /// when a content grammar is active so the open-channel header always
+    /// precedes grammar activation, bounded by `max_output_tokens`).
+    fn force_closing(tokens: Arc<[u32]>) -> Self {
+        Self {
+            tokens,
+            next: 0,
+            closes_thinking: true,
+            arm_post_close_guard: false,
+        }
     }
 
     pub fn pending_token(&self) -> Option<u32> {
@@ -214,6 +454,7 @@ impl BudgetNudge {
             tokens: Arc::clone(&self.tokens),
             next,
             closes_thinking: self.closes_thinking,
+            arm_post_close_guard: self.arm_post_close_guard,
         })
     }
 
@@ -229,15 +470,117 @@ impl BudgetNudge {
 
 // ── Scheduler hooks ──────────────────────────────────────────────────────────
 
-fn plan_from_installed(output_len: usize, max_output_tokens: usize) -> Option<BudgetNudge> {
+fn plan_for_seq(a: &ActiveSeq, output_len: usize) -> Option<BudgetNudge> {
     match installed_close()? {
         InstalledBudgetClose::NudgeBeforeThinkEnd(tokens) => {
-            BudgetNudge::plan(Some(tokens), output_len, max_output_tokens)
+            BudgetNudge::plan(Some(tokens), output_len, a.max_output_tokens)
         }
-        InstalledBudgetClose::MultiTokenChannelClose { full, bare_close } => {
-            BudgetNudge::plan_closing(full, Some(bare_close), output_len, max_output_tokens)
+        InstalledBudgetClose::MultiTokenChannelClose {
+            nudge_prefix,
+            user_close,
+            tool_open_close,
+        } => {
+            let (bare_close, arm_guard) = match &a.channel_close.policy {
+                ChannelClosePolicy::User => (user_close, false),
+                ChannelClosePolicy::SpecificTool(tail) if !tail.is_empty() => {
+                    (Arc::clone(tail), false)
+                }
+                ChannelClosePolicy::ToolOpen | ChannelClosePolicy::SpecificTool(_) => {
+                    match tool_open_close {
+                        Some(open) if !open.is_empty() => (open, true),
+                        _ => (user_close, false),
+                    }
+                }
+            };
+            // Only prepend the English budget-nudge sentence when the client
+            // requested thinking (`enable_thinking=true`). Spontaneous `to=self`
+            // under `enable_thinking=false` closes bare to avoid wasting tokens
+            // in a dropped reasoning channel.
+            let full = if a.enable_thinking
+                && let Some(prefix) = nudge_prefix
+                && !prefix.is_empty()
+            {
+                let mut combined = Vec::with_capacity(prefix.len() + bare_close.len());
+                combined.extend_from_slice(&prefix);
+                combined.extend_from_slice(&bare_close);
+                Some(Arc::from(combined))
+            } else {
+                None
+            };
+            BudgetNudge::plan_closing_with_guard(
+                full,
+                Some(bare_close),
+                output_len,
+                a.max_output_tokens,
+                arm_guard,
+            )
         }
     }
+}
+
+/// Post-`<|eom|>` open-channel tail (`<|start|>assistant to=user<|message|>`)
+/// sliced from the installed multi-token channel-close sequence.
+fn post_eom_open_channel_tail() -> Option<Arc<[u32]>> {
+    let InstalledBudgetClose::MultiTokenChannelClose { user_close, .. } = installed_close()? else {
+        return None;
+    };
+    if user_close.len() >= 2
+        && user_close[0] == crate::muse_glimmer::EOM_ID
+        && user_close.last() == Some(&crate::muse_glimmer::MESSAGE_ID)
+    {
+        Some(Arc::from(&user_close[1..]))
+    } else {
+        None
+    }
+}
+
+/// Whether an installed multi-token channel-close tail provides a post-`<|eom|>`
+/// `<|start|>...<|message|>` suffix for grammar-constrained turns.
+#[must_use]
+pub(super) fn has_post_eom_open_channel_tail() -> bool {
+    post_eom_open_channel_tail().is_some()
+}
+
+/// Whether committing `<|eom|>` on `a` must keep `a.inside_thinking = true`
+/// (grammar dormant) so `<|start|>assistant to=user<|message|>` can be forced
+/// before XGrammar activates on the first token of the `to=user` body.
+#[must_use]
+pub(super) fn should_defer_eom_for_grammar(a: &ActiveSeq, tok: u32) -> bool {
+    a.inside_thinking
+        && a.think_end_token.is_none()
+        && a.grammar_state.is_some()
+        && tok == crate::muse_glimmer::EOM_ID
+        && crate::muse_glimmer::serving()
+        && post_eom_open_channel_tail().is_some()
+}
+
+/// Arm the post-`<|eom|>` open-channel tail (`<|start|>assistant to=user<|message|>`)
+/// when a grammar-constrained Muse Glimmer sequence naturally emits `<|eom|>`
+/// inside `to=self`.
+///
+/// Returns `true` when this call newly armed the tail on this step (so callers
+/// must neither overwrite it with `arm_budget_close` nor advance `budget_nudge`
+/// on the `<|eom|>` token itself).
+pub(super) fn arm_post_eom_channel_open_if_needed(a: &mut ActiveSeq, tok: u32) -> bool {
+    if !should_defer_eom_for_grammar(a, tok) {
+        return false;
+    }
+    let nudge_consuming_eom = a.budget_nudge.as_ref().is_some_and(|n| {
+        n.closes_thinking()
+            && close_allowed(a)
+            && n.pending_token() == Some(crate::muse_glimmer::EOM_ID)
+            && n.tokens.last() == Some(&crate::muse_glimmer::MESSAGE_ID)
+    });
+    if nudge_consuming_eom {
+        return false;
+    }
+    let Some(tail) = post_eom_open_channel_tail() else {
+        return false;
+    };
+    a.force_end_thinking = true;
+    a.in_code_fence = false;
+    a.budget_nudge = Some(BudgetNudge::force_closing(tail));
+    true
 }
 
 /// Every "thinking budget exhausted" site calls this: arms the forced close,
@@ -247,7 +590,7 @@ fn plan_from_installed(output_len: usize, max_output_tokens: usize) -> Option<Bu
 pub(super) fn arm_budget_close(a: &mut ActiveSeq, budget: u32, unpushed: usize) {
     a.force_end_thinking = true;
     let output_len = a.output_tokens.len() + unpushed;
-    a.budget_nudge = plan_from_installed(output_len, a.max_output_tokens);
+    a.budget_nudge = plan_for_seq(a, output_len);
     let nudge = if a.budget_nudge.is_some() {
         "on"
     } else {
@@ -268,29 +611,116 @@ pub(super) fn arm_budget_close(a: &mut ActiveSeq, budget: u32, unpushed: usize) 
 /// Ensure a multi-token channel-close model (where `a.think_end_token` is `None`,
 /// e.g. Muse Glimmer 1.5) has its `budget_nudge` populated whenever
 /// `a.force_end_thinking` was armed outside `arm_budget_close` (such as prefill
-/// zero-budget or a thinking-loop watchdog).
+/// zero-budget, F2 confidence early-stop, or a thinking-loop watchdog).
 pub(super) fn ensure_channel_close_armed(a: &mut ActiveSeq) {
     if a.inside_thinking
         && a.force_end_thinking
         && a.budget_nudge.is_none()
         && a.think_end_token.is_none()
-        && let Some(InstalledBudgetClose::MultiTokenChannelClose { full, bare_close }) =
-            installed_close()
+        && matches!(
+            installed_close(),
+            Some(InstalledBudgetClose::MultiTokenChannelClose { .. })
+        )
     {
-        a.budget_nudge = BudgetNudge::plan_closing(
-            full,
-            Some(bare_close),
-            a.output_tokens.len(),
-            a.max_output_tokens,
-        );
+        a.budget_nudge = plan_for_seq(a, a.output_tokens.len());
     }
+}
+
+/// Resolve the thinking-token cap for spontaneous Muse Glimmer `to=self` entry
+/// when `enable_thinking == false` (e.g. `tools_active == true`).
+#[must_use]
+pub(super) fn resolve_muse_glimmer_spontaneous_think_budget(
+    spontaneous_think_budget: u32,
+    thinking_off_budget: Option<u32>,
+    max_output_tokens: usize,
+) -> u32 {
+    if let Some(off_cap) = thinking_off_budget {
+        return off_cap;
+    }
+    let base = if spontaneous_think_budget > 0 {
+        spontaneous_think_budget.min(DEFAULT_MUSE_GLIMMER_THINKING_OFF_BUDGET)
+    } else {
+        DEFAULT_MUSE_GLIMMER_THINKING_OFF_BUDGET
+    };
+    let half_max = u32::try_from(max_output_tokens / 2).unwrap_or(u32::MAX);
+    if half_max > 0 {
+        base.min(half_max)
+    } else {
+        base
+    }
+}
+
+/// Detect spontaneous Muse Glimmer `to=self<|message|>` / `to=thought<|message|>`
+/// entry when `enable_thinking == false` (notably `tools_active == true`, where
+/// the prompt ends at `<|start|>assistant`).
+///
+/// Enters `a.inside_thinking = true`, refunds the initial header tokens back to
+/// `a.remaining`, credits `a.thinking_tokens` (reported as `reasoning_tokens`),
+/// and installs a tight `thinking_budget` from `effective_thinking_off_budget()`
+/// (or [`DEFAULT_MUSE_GLIMMER_THINKING_OFF_BUDGET`]) so rambling in `to=self`
+/// triggers the tool-safe forced close.
+///
+/// Returns `true` when spontaneous channel thinking was entered on this token.
+pub(super) fn maybe_enter_spontaneous_channel_thinking(
+    a: &mut ActiveSeq,
+    tok: u32,
+    tok_already_pushed: bool,
+) -> bool {
+    if a.inside_thinking
+        || a.enable_thinking
+        || a.think_ended
+        || a.think_end_token.is_some()
+        || tok != crate::muse_glimmer::MESSAGE_ID
+        || !crate::muse_glimmer::serving()
+    {
+        return false;
+    }
+    let prior = if tok_already_pushed {
+        &a.output_tokens[..a.output_tokens.len().saturating_sub(1)]
+    } else {
+        &a.output_tokens[..]
+    };
+    if !crate::muse_glimmer::is_initial_thought_header(prior) {
+        return false;
+    }
+    let header_len = prior.len();
+    a.remaining = a
+        .remaining
+        .saturating_add(header_len)
+        .min(a.max_output_tokens);
+    a.content_started = false;
+    a.content_tokens = 0;
+    a.inside_thinking = true;
+    a.think_skip_count = 0;
+    a.post_think_gate_steps = 0;
+    a.thinking_tokens = a
+        .thinking_tokens
+        .saturating_add(u32::try_from(header_len.saturating_add(1)).unwrap_or(u32::MAX));
+    let cap = resolve_muse_glimmer_spontaneous_think_budget(
+        a.spontaneous_think_budget,
+        crate::api::chat::effective_thinking_off_budget(),
+        a.max_output_tokens,
+    );
+    a.thinking_budget = Some(cap);
+    tracing::debug!(
+        session = format_args!("{:016x}", a.session_hash),
+        header_tokens = header_len + 1,
+        cap,
+        "Spontaneous Muse Glimmer to=self detected under enable_thinking=false; tracking reasoning"
+    );
+    if a.thinking_tokens >= cap && !a.force_end_thinking {
+        let unpushed = usize::from(!tok_already_pushed);
+        arm_budget_close(a, cap, unpushed);
+    }
+    true
 }
 
 /// Single source of truth for whether committing `tok` closes `a.inside_thinking`:
 ///
 /// 1. Standard single-token delimiter (`a.think_end_token == Some(tok)`),
-/// 2. Final token of a self-closing multi-token `BudgetNudge` (Muse Glimmer `<|message|>`),
-/// 3. Natural Muse Glimmer `to=self` channel exit (`EOM_ID` when NOT mid-channel-close),
+/// 2. Final token of a self-closing multi-token `BudgetNudge` (Muse Glimmer `<|message|>` or ` to`),
+/// 3. Natural Muse Glimmer `to=self` channel exit (`EOM_ID` when NOT mid-channel-close
+///    and NOT deferred for an active content grammar),
 /// 4. Muse Glimmer first channel header ending in `<|message|>` for a non-thought
 ///    channel (`to=user` / `to=commentary` / `to=<tool>`).
 ///
@@ -310,8 +740,8 @@ pub(super) fn token_closes_thinking(a: &ActiveSeq, tok: u32, tok_already_pushed:
         if nudge.is_final_token(tok) {
             return true;
         }
-        // Mid-sequence `<|eom|>` inside `...<|eom|><|start|>assistant to=user<|message|>`
-        // must NOT close thinking early; wait until the final `<|message|>` commits.
+        // Mid-sequence `<|eom|>` inside `...<|eom|><|start|>assistant to...`
+        // must NOT close thinking early; wait until the final token commits.
         // Only suppress when `close_allowed(a)` holds so a deferred close inside a code
         // fence cannot swallow a natural `<|eom|>`.
         if close_allowed(a) && (nudge.is_mid_injection() || nudge.pending_token() == Some(tok)) {
@@ -320,7 +750,7 @@ pub(super) fn token_closes_thinking(a: &ActiveSeq, tok: u32, tok_already_pushed:
     }
     if a.think_end_token.is_none() && crate::muse_glimmer::serving() {
         if tok == crate::muse_glimmer::EOM_ID {
-            return true;
+            return !should_defer_eom_for_grammar(a, tok);
         }
         if tok == crate::muse_glimmer::MESSAGE_ID {
             let prior = if tok_already_pushed {
@@ -422,9 +852,67 @@ pub(super) fn on_thinking_token(a: &mut ActiveSeq, tok: u32) {
     a.budget_nudge = a.budget_nudge.as_ref().and_then(|n| n.advanced(tok));
 }
 
-/// Call when the think block closes (or is abandoned).
+/// Call when the think block closes (or is abandoned) without an open-header guard.
 pub(super) fn on_think_closed(a: &mut ActiveSeq) {
     a.budget_nudge = None;
+}
+
+/// Call when committing `tok` closes `a.inside_thinking`. Arms the post-close
+/// `to=self` / `to=thought` header guard when `tok` completed a
+/// [`ChannelClosePolicy::ToolOpen`] forced close.
+pub(super) fn on_think_closed_by(a: &mut ActiveSeq, tok: u32) {
+    let arm_guard = a
+        .budget_nudge
+        .as_ref()
+        .is_some_and(|n| n.arm_post_close_guard && n.is_final_token(tok));
+    a.budget_nudge = None;
+    if arm_guard {
+        a.channel_close.post_close_guard = PostCloseHeaderGuard::AfterTo;
+    }
+}
+
+/// Whether `a` has an active post-close header ban (blocking `to=self` /
+/// `to=thought` re-entry immediately after a tool-open forced close).
+#[inline]
+#[must_use]
+pub(super) fn has_post_close_ban(a: &ActiveSeq) -> bool {
+    !a.inside_thinking
+        && a.channel_close.post_close_guard != PostCloseHeaderGuard::Inactive
+        && crate::muse_glimmer::serving()
+}
+
+/// Token IDs that must be masked to `-inf` on the current post-close header
+/// step (empty whenever the guard is inactive).
+#[must_use]
+pub(super) fn post_close_banned_tokens(a: &ActiveSeq) -> Vec<u32> {
+    if !has_post_close_ban(a) {
+        return Vec::new();
+    }
+    let ban = crate::muse_glimmer::post_close_thought_ban();
+    match a.channel_close.post_close_guard {
+        PostCloseHeaderGuard::Inactive => Vec::new(),
+        PostCloseHeaderGuard::AfterTo => ban.after_to,
+        PostCloseHeaderGuard::AfterEq => ban.after_eq,
+    }
+}
+
+/// Advance (or clear) the post-close header guard after one non-thinking token
+/// commits.
+pub(super) fn on_post_close_content_token(a: &mut ActiveSeq, tok: u32) {
+    match a.channel_close.post_close_guard {
+        PostCloseHeaderGuard::Inactive => {}
+        PostCloseHeaderGuard::AfterTo => {
+            let ban = crate::muse_glimmer::post_close_thought_ban();
+            if ban.eq_token == Some(tok) && !ban.after_eq.is_empty() {
+                a.channel_close.post_close_guard = PostCloseHeaderGuard::AfterEq;
+            } else {
+                a.channel_close.post_close_guard = PostCloseHeaderGuard::Inactive;
+            }
+        }
+        PostCloseHeaderGuard::AfterEq => {
+            a.channel_close.post_close_guard = PostCloseHeaderGuard::Inactive;
+        }
+    }
 }
 
 #[cfg(test)]

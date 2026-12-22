@@ -1728,6 +1728,7 @@ pub fn build_model(
                 effective_kv_ssm_cache_slots,
                 dflash_drafter_store_bytes,
                 crate::layers::attn_proj_cublaslt_enabled(),
+                cublaslt_merged_gate_up_explicitly_enabled(),
             );
             let sizing_plan = plan_kv_pool_blocks(KvPoolSizingInput {
                 budget_blocks: raw_budget_blocks,
@@ -2863,12 +2864,111 @@ fn effective_kv_ssm_cache_slots_for_pool(
     }
 }
 
+/// Whether the operator explicitly opted into lazy cuBLASLt NVFP4 merged
+/// `[gate_proj; up_proj]` weight duplication (`ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1`)
+/// without disabling cuBLASLt NVFP4 (`ATLAS_CUBLASLT_NVFP4=0`).
+#[must_use]
+fn cublaslt_merged_gate_up_explicitly_enabled() -> bool {
+    let merged_on = matches!(
+        std::env::var("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    );
+    let cublaslt_off = matches!(
+        std::env::var("ATLAS_CUBLASLT_NVFP4")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false")
+    );
+    merged_on && !cublaslt_off
+}
+
+#[must_use]
+fn is_dense_nvfp4_ffn_model(config: &ModelConfig) -> bool {
+    let is_muse_glimmer = config.model_type == "muse_glimmer" || config.muse_glimmer.is_some();
+    if (!is_muse_glimmer && config.num_experts > 0)
+        || matches!(config.model_type.as_str(), "deepseek_v41" | "glm5_next")
+        || config.num_hidden_layers == 0
+        || config.intermediate_size == 0
+        || config.hidden_size == 0
+    {
+        return false;
+    }
+    match config.quantization_config.as_ref() {
+        Some(qc) => {
+            if qc.quant_method == "fp8" {
+                return false;
+            }
+            (qc.quant_method == "modelopt"
+                && (qc.quant_algo.eq_ignore_ascii_case("NVFP4")
+                    || (qc.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION")
+                        && (qc.config_groups.is_empty()
+                            || qc.config_groups.iter().any(|g| {
+                                g.weight_format == atlas_core::config::ModelOptWeightFormat::Nvfp4
+                            })))))
+                || (qc.quant_method == "compressed-tensors"
+                    && (qc.format.is_empty() || qc.format.to_ascii_lowercase().contains("nvfp4")))
+        }
+        None => is_muse_glimmer,
+    }
+}
+
+#[must_use]
+fn padded_128x4_nvfp4_scale_bytes(rows: usize, cols: usize) -> usize {
+    let rows_padded = rows.div_ceil(128).saturating_mul(128);
+    let k_blocks_padded = cols.div_ceil(16).div_ceil(4).saturating_mul(4);
+    rows_padded.saturating_mul(k_blocks_padded)
+}
+
+/// Reserve for the lazy cuBLASLt NVFP4 merged `[gate_proj; up_proj]` weight copy
+/// plus `128x4` swizzled block-scale buffers (~18.75% over packed weights when
+/// `intermediate_size % 128 == 0`, e.g. ~7.64 GiB on 52-layer Muse Glimmer 1.5)
+/// materialized on first prefill when `ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1` is
+/// explicitly enabled on a dense NVFP4 FFN model.
+#[must_use]
+fn cublaslt_merged_gate_up_reserve_bytes(config: &ModelConfig, explicit_enabled: bool) -> usize {
+    if !explicit_enabled || !is_dense_nvfp4_ffn_model(config) {
+        return 0;
+    }
+    let tp = config.tp_world_size.max(1);
+    let local_inter = config.intermediate_size / tp;
+    let h = config.hidden_size;
+    let local_layers = if config.pp_world_size > 1 {
+        let (start, end) = config.pp_layer_range();
+        end.saturating_sub(start)
+    } else {
+        config.num_hidden_layers
+    };
+    if local_inter == 0 || h < 2 || local_layers == 0 {
+        return 0;
+    }
+    let packed_per_layer = local_inter.saturating_mul(h / 2).saturating_mul(2);
+    let merged_inter = local_inter.saturating_mul(2);
+    let down_scales = padded_128x4_nvfp4_scale_bytes(h, local_inter);
+    let gate_up_scales = if local_inter.is_multiple_of(128) {
+        padded_128x4_nvfp4_scale_bytes(merged_inter, h)
+    } else {
+        padded_128x4_nvfp4_scale_bytes(local_inter, h)
+            .saturating_mul(2)
+            .saturating_add(padded_128x4_nvfp4_scale_bytes(merged_inter, h))
+    };
+    local_layers.saturating_mul(
+        packed_per_layer
+            .saturating_add(gate_up_scales)
+            .saturating_add(down_scales),
+    )
+}
+
 fn estimate_step6_state_reserve_bytes(
     config: &ModelConfig,
     max_batch_size: usize,
     ssm_cache_slots: usize,
     dflash_drafter_store_bytes: usize,
     attn_proj_cublaslt_enabled: bool,
+    merged_gate_up_explicit: bool,
 ) -> usize {
     let num_ssm = config.num_ssm_layers();
     let per_layer_ssm = if num_ssm > 0 {
@@ -2944,11 +3044,14 @@ fn estimate_step6_state_reserve_bytes(
     } else {
         0
     };
+    let lazy_merged_gate_up_reserve =
+        cublaslt_merged_gate_up_reserve_bytes(config, merged_gate_up_explicit);
     total_slots
         .saturating_mul(per_slot_ssm.saturating_add(per_slot_ple))
         .saturating_add(lazy_qwen4_prefill_reserve)
         .saturating_add(lazy_attn_proj_cublaslt_reserve)
         .saturating_add(post_kv_dflash_reserve)
+        .saturating_add(lazy_merged_gate_up_reserve)
 }
 
 fn plan_kv_pool_blocks(input: KvPoolSizingInput) -> KvPoolSizingPlan {
@@ -3359,13 +3462,38 @@ mod kv_pool_sizing_tests {
         });
 
         let drafter_store_bytes = 1_870_207_632;
-        let reserve = estimate_step6_state_reserve_bytes(&cfg, 8, 0, drafter_store_bytes, true);
+        cfg.num_experts = 0;
+        cfg.intermediate_size = 19_968;
+        let reserve =
+            estimate_step6_state_reserve_bytes(&cfg, 8, 0, drafter_store_bytes, true, false);
         let expected_lazy_bf16 = 52 * 4096 * 6656 * 2;
         let expected_lm_head_t = (202_048usize * 6656 * 9) / 16;
         assert_eq!(
             reserve,
             expected_lazy_bf16 + drafter_store_bytes + expected_lm_head_t
         );
+
+        // Explicit ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1 models the ~7.64 GiB lazy
+        // [gate; up] weight + 128x4 swizzled scale spike across all 52 layers.
+        let reserve_merged =
+            estimate_step6_state_reserve_bytes(&cfg, 8, 0, drafter_store_bytes, true, true);
+        let expected_merged_per_layer: usize =
+            2 * 19_968 * (6_656 / 2) + (2 * 19_968) * (6_656 / 16) + 6_656 * (19_968 / 16);
+        assert_eq!(expected_merged_per_layer * 52, 8_207_007_744);
+        assert_eq!(reserve_merged - reserve, 8_207_007_744);
+
+        // MoE models and FP8 dense models do not reserve cuBLASLt NVFP4 merged gate/up.
+        let moe = ModelConfig::qwen3_next_80b_nvfp4();
+        assert_eq!(cublaslt_merged_gate_up_reserve_bytes(&moe, true), 0);
+        let mut fp8_dense = cfg.clone();
+        fp8_dense.quantization_config = Some(atlas_core::config::QuantizationConfig {
+            quant_method: "fp8".to_string(),
+            quant_algo: String::new(),
+            format: String::new(),
+            ignore_modules: Vec::new(),
+            config_groups: Vec::new(),
+        });
+        assert_eq!(cublaslt_merged_gate_up_reserve_bytes(&fp8_dense, true), 0);
     }
 }
 

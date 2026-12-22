@@ -119,6 +119,11 @@ fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
     Ok(preflight_model_config(args)?.model_type)
 }
 
+fn host_bound_listener(host: &ModelHost) -> Option<(String, u16)> {
+    host.bound()
+        .or_else(|| host.effective_process_args().map(|a| (a.bind, a.port)))
+}
+
 /// Copy the flags that describe the PROCESS, not the model, from the argv that
 /// is running onto the argv that is about to.
 ///
@@ -496,10 +501,12 @@ pub(crate) fn swap_with_profile_cancel(
             "recipe launch requires a clean process restart; re-exec is disabled (ATLAS_SWAP_REEXEC=0), so the running model is untouched"
         );
         let empty = std::collections::BTreeMap::new();
+        let bound = host_bound_listener(host);
         tracing::warn!("swap: validated recipe will replace the process before model teardown");
         return Err(super::swap_env::exec(
             argv,
             profile.as_ref().map_or(&empty, |p| &p.env),
+            bound.as_ref().map(|(h, p)| (h.as_str(), *p)),
         ));
     }
 
@@ -826,7 +833,7 @@ fn preflight_switch_model_gates(
             super::qwen4_concurrency::Qwen4Concurrency {
                 qsa: args.qwen4_qsa,
                 max_batch_size: args.max_batch_size,
-                kv_cache_dtype: &args.kv_cache_dtype,
+                kv_cache_dtype: args.effective_kv_cache_dtype(),
                 native_context: config.max_position_embeddings,
                 max_seq_len: args.max_seq_len,
                 speculative: args.speculative
@@ -1026,8 +1033,13 @@ pub(crate) fn offload_to_idle(host: &Arc<ModelHost>) -> Result<()> {
     wait_for_inflight_requests_to_drain(host, OFFLOAD_DRAIN_GRACE);
     let idle_argv = build_idle_argv(host);
     let empty = std::collections::BTreeMap::new();
+    let bound = host_bound_listener(host);
     tracing::warn!("offload: replacing process with 0 GiB idle server");
-    Err(super::swap_env::exec(&idle_argv, &empty))
+    Err(super::swap_env::exec(
+        &idle_argv,
+        &empty,
+        bound.as_ref().map(|(h, p)| (h.as_str(), *p)),
+    ))
 }
 
 #[cfg(test)]

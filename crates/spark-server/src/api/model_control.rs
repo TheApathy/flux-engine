@@ -167,16 +167,16 @@ fn is_already_loaded_with_env(
     if live_args.max_batch_size != next_args.max_batch_size {
         return false;
     }
-    let expected_next_kv = if req.kv_cache_dtype.is_none() && next_args.kv_cache_dtype == "fp8" {
+    let expected_next_kv = if req.kv_cache_dtype.is_none() && next_args.kv_cache_dtype.is_none() {
         env_kv_dtype
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(next_args.kv_cache_dtype.as_str())
+            .unwrap_or_else(|| next_args.effective_kv_cache_dtype())
     } else {
-        next_args.kv_cache_dtype.as_str()
+        next_args.effective_kv_cache_dtype()
     };
     live_args
-        .kv_cache_dtype
+        .effective_kv_cache_dtype()
         .eq_ignore_ascii_case(expected_next_kv)
 }
 
@@ -778,9 +778,9 @@ mod tests {
             &live, &next_seq, &model_dir, &base_req, None
         ));
 
-        // Boot-mutated ATLAS_KV_DTYPE=bf16 matches omitted req.kv_cache_dtype (next defaults to fp8).
+        // Boot-mutated ATLAS_KV_DTYPE=bf16 matches omitted req.kv_cache_dtype (next omitted).
         let mut next_default_kv = next.clone();
-        next_default_kv.kv_cache_dtype = "fp8".to_string();
+        next_default_kv.kv_cache_dtype = None;
         assert!(is_already_loaded_with_env(
             &live,
             &next_default_kv,
@@ -792,9 +792,11 @@ mod tests {
             kv_cache_dtype: Some("fp8".to_string()),
             ..base_req
         };
+        let mut next_explicit_fp8 = next.clone();
+        next_explicit_fp8.kv_cache_dtype = Some("fp8".to_string());
         assert!(!is_already_loaded_with_env(
             &live,
-            &next_default_kv,
+            &next_explicit_fp8,
             &model_dir,
             &explicit_fp8_req,
             Some("bf16")

@@ -452,3 +452,801 @@ fn natural_nudge_prefix_on_arming_step_or_inside_code_fence_does_not_advance_or_
         "natural <|eom|> while close is deferred inside a code fence must close thinking"
     );
 }
+
+fn ascii_json_grammar_state() -> crate::grammar::GrammarState {
+    let mut vocab: Vec<String> = (0u8..128).map(|b| String::from(b as char)).collect();
+    vocab.push("<eos>".to_string());
+    let mut engine = crate::grammar::GrammarEngine::new(&vocab, &[128]).expect("grammar engine");
+    let compiled = engine
+        .compile_json_grammar()
+        .expect("compile builtin json grammar");
+    crate::grammar::GrammarState::new(&compiled, engine.vocab_size()).expect("grammar state")
+}
+
+#[test]
+fn muse_glimmer_natural_eom_with_grammar_keeps_grammar_dormant_until_message_in_plain_decode() {
+    use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+
+    const ASSISTANT_TOK: u32 = 52;
+    const TO_TOK: u32 = 53;
+    const EQ_USER_TOK: u32 = 54;
+    const VOCAB: usize = (MESSAGE_ID as usize) + 8;
+
+    let _serving = TestServingGuard::new(true);
+    let bare_close: Arc<[u32]> = Arc::from(vec![
+        EOM_ID,
+        START_ID,
+        ASSISTANT_TOK,
+        TO_TOK,
+        EQ_USER_TOK,
+        MESSAGE_ID,
+    ]);
+    set_test_channel_close(None, Arc::clone(&bare_close));
+
+    let m = crate::scheduler::test_fixtures::model::recording();
+    let (mut a, _rx) = thinking_seq(100, 200);
+    a.think_end_token = None;
+    a.grammar_state = Some(ascii_json_grammar_state());
+
+    // Step 0: model naturally emits `<|eom|>` at the end of `to=self`.
+    let mut row = vec![-10.0f32; VOCAB];
+    row[EOM_ID as usize] = 10.0;
+    *m.host_logits.lock().unwrap() = row;
+    let mut active = vec![a];
+    crate::scheduler::process_decode_logits(
+        &m,
+        &mut active,
+        spark_runtime::gpu::DevicePtr::NULL,
+        std::time::Instant::now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        false,
+    );
+    assert_eq!(active[0].output_tokens, vec![EOM_ID]);
+    assert!(
+        active[0].inside_thinking,
+        "natural <|eom|> with grammar_state.is_some() must keep grammar dormant"
+    );
+    assert!(!active[0].think_ended);
+    assert_eq!(forced_token(&active[0]), Some(START_ID));
+
+    // Steps 1..=5: logits favor invalid JSON byte `'x'` over `'{'`, yet the
+    // forced open-channel tail `<|start|>assistant to=user<|message|>` commits
+    // with grammar still dormant until `<|message|>` commits.
+    let mut body_row = vec![-10.0f32; VOCAB];
+    body_row[b'x' as usize] = 10.0;
+    body_row[b'{' as usize] = 5.0;
+    *m.host_logits.lock().unwrap() = body_row;
+
+    for expected_tok in [START_ID, ASSISTANT_TOK, TO_TOK, EQ_USER_TOK] {
+        crate::scheduler::process_decode_logits(
+            &m,
+            &mut active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(active[0].output_tokens.last(), Some(&expected_tok));
+        assert!(
+            active[0].inside_thinking,
+            "grammar must remain dormant through channel-header token {expected_tok}"
+        );
+    }
+
+    // Step 5 commits `<|message|>`, which flips `inside_thinking = false`.
+    crate::scheduler::process_decode_logits(
+        &m,
+        &mut active,
+        spark_runtime::gpu::DevicePtr::NULL,
+        std::time::Instant::now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        false,
+    );
+    assert_eq!(active[0].output_tokens.last(), Some(&MESSAGE_ID));
+    assert!(!active[0].inside_thinking);
+    assert!(active[0].think_ended);
+    assert!(active[0].budget_nudge.is_none());
+
+    // Step 6: first token of `to=user` body — XGrammar is now active, masks
+    // `'x'` (`+10.0`) to `-inf`, and selects `'{'` (`+5.0`)!
+    crate::scheduler::process_decode_logits(
+        &m,
+        &mut active,
+        spark_runtime::gpu::DevicePtr::NULL,
+        std::time::Instant::now(),
+        None,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+        false,
+    );
+    set_test_tokens(None);
+    assert_eq!(
+        active[0].output_tokens,
+        vec![
+            EOM_ID,
+            START_ID,
+            ASSISTANT_TOK,
+            TO_TOK,
+            EQ_USER_TOK,
+            MESSAGE_ID,
+            u32::from(b'{'),
+        ],
+        "XGrammar must activate cleanly on the very first token after <|message|>"
+    );
+}
+
+#[test]
+fn muse_glimmer_natural_eom_with_grammar_splices_open_channel_in_dflash_verify() {
+    use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+    use crate::scheduler::think_spec_accept::{ThinkSpecCtx, dflash_thinking_accept};
+
+    const ASSISTANT_TOK: u32 = 52;
+    const TO_TOK: u32 = 53;
+    const EQ_USER_TOK: u32 = 54;
+
+    let _serving = TestServingGuard::new(true);
+    let bare_close: Arc<[u32]> = Arc::from(vec![
+        EOM_ID,
+        START_ID,
+        ASSISTANT_TOK,
+        TO_TOK,
+        EQ_USER_TOK,
+        MESSAGE_ID,
+    ]);
+    set_test_channel_close(None, Arc::clone(&bare_close));
+
+    let (mut a, _rx) = thinking_seq(100, 200);
+    a.think_end_token = None;
+    a.grammar_state = Some(ascii_json_grammar_state());
+
+    let ctx = ThinkSpecCtx {
+        enabled: true,
+        code_fence_token: None,
+        reflection_suppress_ids: &[],
+        adaptive_sampling: false,
+        honor_eos_inside_thinking: Some(false),
+    };
+
+    // Frame 1: target naturally emits `<|eom|>` at pos 0 (draft mismatch).
+    let frame1 = dflash_thinking_accept(
+        &mut a,
+        &[THINK_TOK, THINK_TOK, THINK_TOK],
+        &[EOM_ID, THINK_TOK, THINK_TOK, THINK_TOK],
+        &ctx,
+        |_, _| panic!("greedy fast-path EOM row must not issue D2H"),
+        |_| panic!("natural <|eom|> with grammar must not end thinking before <|message|>"),
+    );
+    assert_eq!(frame1.num_accepted, 0);
+    assert_eq!(frame1.bonus, Some(EOM_ID));
+    assert!(a.inside_thinking);
+    assert!(!a.think_ended);
+
+    // Proposal splice injects `<|start|>assistant to=user<|message|>` into the next drafts.
+    let mut drafts = vec![THINK_TOK; 5];
+    splice_forced_drafts(&a, &mut drafts);
+    assert_eq!(
+        drafts,
+        vec![START_ID, ASSISTANT_TOK, TO_TOK, EQ_USER_TOK, MESSAGE_ID]
+    );
+
+    // Frame 2: verify accepts `<|start|>assistant to=user` and closes thinking on `<|message|>`.
+    let mut think_ended_fired = false;
+    let frame2 = dflash_thinking_accept(
+        &mut a,
+        &drafts,
+        &[THINK_TOK; 6],
+        &ctx,
+        |_, _| panic!("forced open-channel tail must not issue D2H"),
+        |_| think_ended_fired = true,
+    );
+    set_test_tokens(None);
+    assert_eq!(frame2.num_accepted, 4);
+    assert_eq!(frame2.bonus, Some(MESSAGE_ID));
+    assert!(!a.inside_thinking);
+    assert!(a.think_ended);
+    assert!(think_ended_fired);
+    assert_eq!(
+        a.output_tokens,
+        vec![
+            EOM_ID,
+            START_ID,
+            ASSISTANT_TOK,
+            TO_TOK,
+            EQ_USER_TOK,
+            MESSAGE_ID
+        ]
+    );
+    let gs = a.grammar_state.as_mut().expect("grammar intact");
+    assert!(gs.fill_bitmask());
+    assert!(
+        gs.is_token_allowed(u32::from(b'{')),
+        "grammar must remain at JSON root state after <|message|>"
+    );
+    assert!(
+        !gs.is_token_allowed(u32::from(b'x')),
+        "grammar must reject non-JSON first body token right after <|message|>"
+    );
+}
+
+#[test]
+fn muse_glimmer_request_aware_close_covers_user_tool_open_and_specific_tool() {
+    use crate::muse_glimmer::{
+        EOM_ID, MESSAGE_ID, PostCloseThoughtBan, START_ID, TestServingGuard,
+    };
+
+    const ASSISTANT_TOK: u32 = 52;
+    const TO_TOK: u32 = 53;
+    const EQ_USER_TOK: u32 = 54;
+    const EQ_FN_TOK: u32 = 55;
+    const EQ_SELF_TOK: u32 = 56;
+    const EQ_TOK: u32 = 57;
+    const SELF_TOK: u32 = 58;
+    const THOUGHT_TOK: u32 = 59;
+    const FN_NAME_TOK: u32 = 61;
+
+    let ban = PostCloseThoughtBan {
+        after_to: vec![EQ_SELF_TOK],
+        eq_token: Some(EQ_TOK),
+        after_eq: vec![SELF_TOK, THOUGHT_TOK],
+    };
+    let _serving =
+        TestServingGuard::with_thought_headers_and_ban(true, vec![vec![TO_TOK, EQ_SELF_TOK]], ban);
+    let nudge_prefix: Arc<[u32]> = Arc::from(vec![49u32, 50]);
+    let user_close: Arc<[u32]> = Arc::from(vec![
+        EOM_ID,
+        START_ID,
+        ASSISTANT_TOK,
+        TO_TOK,
+        EQ_USER_TOK,
+        MESSAGE_ID,
+    ]);
+    let tool_open_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, ASSISTANT_TOK, TO_TOK]);
+    set_test_channel_close_with_tool_open(
+        Some(Arc::clone(&nudge_prefix)),
+        Arc::clone(&user_close),
+        Some(Arc::clone(&tool_open_close)),
+    );
+
+    // 1. `!tools_active` (`ChannelClosePolicy::User`): forces `to=user<|message|>`, no post-close ban.
+    {
+        let m = model();
+        let (mut a, _rx) = thinking_seq(2, 100);
+        a.think_end_token = None;
+        a.channel_close.policy = ChannelClosePolicy::User;
+        let mut active = vec![a];
+        for _ in 0..10 {
+            crate::scheduler::process_decode_logits(
+                &m,
+                &mut active,
+                spark_runtime::gpu::DevicePtr::NULL,
+                std::time::Instant::now(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            active[0].output_tokens,
+            vec![
+                THINK_TOK,
+                THINK_TOK,
+                49,
+                50,
+                EOM_ID,
+                START_ID,
+                ASSISTANT_TOK,
+                TO_TOK,
+                EQ_USER_TOK,
+                MESSAGE_ID,
+            ]
+        );
+        assert!(!active[0].inside_thinking);
+        assert!(!has_post_close_ban(&active[0]));
+    }
+
+    // 2. `ToolChoice::Specific` (`ChannelClosePolicy::SpecificTool`): forces `to=<fn><|message|>`.
+    {
+        let m = model();
+        let (mut a, _rx) = thinking_seq(2, 100);
+        a.think_end_token = None;
+        let specific_tail: Arc<[u32]> = Arc::from(vec![
+            EOM_ID,
+            START_ID,
+            ASSISTANT_TOK,
+            TO_TOK,
+            EQ_FN_TOK,
+            MESSAGE_ID,
+        ]);
+        a.channel_close.policy = ChannelClosePolicy::SpecificTool(specific_tail);
+        let mut active = vec![a];
+        for _ in 0..10 {
+            crate::scheduler::process_decode_logits(
+                &m,
+                &mut active,
+                spark_runtime::gpu::DevicePtr::NULL,
+                std::time::Instant::now(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            active[0].output_tokens,
+            vec![
+                THINK_TOK,
+                THINK_TOK,
+                49,
+                50,
+                EOM_ID,
+                START_ID,
+                ASSISTANT_TOK,
+                TO_TOK,
+                EQ_FN_TOK,
+                MESSAGE_ID,
+            ]
+        );
+        assert!(!active[0].inside_thinking);
+        assert!(!has_post_close_ban(&active[0]));
+    }
+
+    // 3. `tools_active` (`ChannelClosePolicy::ToolOpen`): forces `assistant to`,
+    //    then bans `=self` on step 0 (`AfterTo`) and `self`/`thought` on step 1
+    //    if standalone `=` was emitted (`AfterEq`), then clears to `Inactive`.
+    {
+        let m = model();
+        let (mut a, _rx) = thinking_seq(2, 100);
+        a.think_end_token = None;
+        a.channel_close.policy = ChannelClosePolicy::ToolOpen;
+        let mut active = vec![a];
+        // 2 thinking + 2 nudge + 4 tool_open_close = 8 steps to close on `TO_TOK`.
+        for _ in 0..8 {
+            crate::scheduler::process_decode_logits(
+                &m,
+                &mut active,
+                spark_runtime::gpu::DevicePtr::NULL,
+                std::time::Instant::now(),
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                false,
+                false,
+            );
+        }
+        assert_eq!(
+            active[0].output_tokens,
+            vec![
+                THINK_TOK,
+                THINK_TOK,
+                49,
+                50,
+                EOM_ID,
+                START_ID,
+                ASSISTANT_TOK,
+                TO_TOK,
+            ]
+        );
+        assert!(!active[0].inside_thinking);
+        assert_eq!(
+            active[0].channel_close.post_close_guard,
+            PostCloseHeaderGuard::AfterTo
+        );
+        assert_eq!(post_close_banned_tokens(&active[0]), vec![EQ_SELF_TOK]);
+
+        // Step 8: model wants `=self` (+10.0) over `=` (+6.0); guard masks `=self`,
+        // forcing `=` and transitioning to `AfterEq`.
+        let mut row_after_to = vec![-10.0f32; 64];
+        row_after_to[EQ_SELF_TOK as usize] = 10.0;
+        row_after_to[EQ_TOK as usize] = 6.0;
+        *m.host_logits.lock().unwrap() = row_after_to;
+        crate::scheduler::process_decode_logits(
+            &m,
+            &mut active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(active[0].output_tokens.last(), Some(&EQ_TOK));
+        assert_eq!(
+            active[0].channel_close.post_close_guard,
+            PostCloseHeaderGuard::AfterEq
+        );
+        assert_eq!(
+            post_close_banned_tokens(&active[0]),
+            vec![SELF_TOK, THOUGHT_TOK]
+        );
+
+        // Step 9: model wants `thought` (+10.0) and `self` (+9.0) over `FN_NAME_TOK` (+5.0);
+        // guard masks both, forcing `FN_NAME_TOK` and clearing to `Inactive`.
+        let mut row_after_eq = vec![-10.0f32; 64];
+        row_after_eq[THOUGHT_TOK as usize] = 10.0;
+        row_after_eq[SELF_TOK as usize] = 9.0;
+        row_after_eq[FN_NAME_TOK as usize] = 5.0;
+        *m.host_logits.lock().unwrap() = row_after_eq;
+        crate::scheduler::process_decode_logits(
+            &m,
+            &mut active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+        assert_eq!(active[0].output_tokens.last(), Some(&FN_NAME_TOK));
+        assert_eq!(
+            active[0].channel_close.post_close_guard,
+            PostCloseHeaderGuard::Inactive
+        );
+        assert!(!has_post_close_ban(&active[0]));
+    }
+
+    // 4. Direct merged recipient token (e.g. `=get`) clears `AfterTo` immediately.
+    {
+        let (mut a, _rx) = thinking_seq(2, 100);
+        a.inside_thinking = false;
+        a.think_ended = true;
+        a.channel_close.post_close_guard = PostCloseHeaderGuard::AfterTo;
+        on_post_close_content_token(&mut a, EQ_FN_TOK);
+        assert_eq!(
+            a.channel_close.post_close_guard,
+            PostCloseHeaderGuard::Inactive
+        );
+    }
+
+    // 5. Sidecar request registry round-trip and discard.
+    {
+        let (req, _rx) = crate::scheduler::test_fixtures::blocking_request(vec![1, 2, 3]);
+        register_request_channel_close(&req, ChannelClosePolicy::ToolOpen);
+        let state = take_request_channel_close(&req);
+        assert_eq!(state.policy, ChannelClosePolicy::ToolOpen);
+        assert_eq!(
+            take_request_channel_close(&req).policy,
+            ChannelClosePolicy::User
+        );
+
+        let (req2, _rx2) = crate::scheduler::test_fixtures::blocking_request(vec![4, 5, 6]);
+        register_request_channel_close(&req2, ChannelClosePolicy::ToolOpen);
+        discard_request_channel_close(&req2);
+        assert_eq!(
+            take_request_channel_close(&req2).policy,
+            ChannelClosePolicy::User
+        );
+    }
+
+    set_test_tokens(None);
+}
+
+#[test]
+fn muse_glimmer_spontaneous_to_self_under_thinking_off_tracks_reasoning_refunds_remaining_and_caps()
+{
+    use crate::muse_glimmer::{
+        EOM_ID, MESSAGE_ID, PostCloseThoughtBan, START_ID, TestServingGuard,
+    };
+
+    const TO_TOK: u32 = 10;
+    const EQ_SELF_TOK: u32 = 11;
+    const EQ_FN_TOK: u32 = 12;
+    const ASSISTANT_TOK: u32 = 52;
+    const VOCAB: usize = (MESSAGE_ID as usize) + 8;
+
+    assert_eq!(
+        resolve_muse_glimmer_spontaneous_think_budget(262_144, Some(24), 4096),
+        24
+    );
+    assert_eq!(
+        resolve_muse_glimmer_spontaneous_think_budget(262_144, None, 4096),
+        DEFAULT_MUSE_GLIMMER_THINKING_OFF_BUDGET
+    );
+    assert_eq!(
+        resolve_muse_glimmer_spontaneous_think_budget(262_144, None, 40),
+        20
+    );
+
+    let _serving = TestServingGuard::with_thought_headers_and_ban(
+        true,
+        vec![vec![TO_TOK, EQ_SELF_TOK]],
+        PostCloseThoughtBan {
+            after_to: vec![EQ_SELF_TOK],
+            eq_token: None,
+            after_eq: vec![],
+        },
+    );
+    let nudge_prefix: Arc<[u32]> = Arc::from(vec![49u32, 50]);
+    let user_close: Arc<[u32]> = Arc::from(vec![
+        EOM_ID,
+        START_ID,
+        ASSISTANT_TOK,
+        TO_TOK,
+        54,
+        MESSAGE_ID,
+    ]);
+    let tool_open_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, ASSISTANT_TOK, TO_TOK]);
+    set_test_channel_close_with_tool_open(Some(nudge_prefix), user_close, Some(tool_open_close));
+
+    // 1. Plain decode + streaming: spontaneous ` to=self<|message|>` under `enable_thinking=false`
+    //    and `tools_active=true` (`ChannelClosePolicy::ToolOpen`).
+    let m = crate::scheduler::test_fixtures::model::recording();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(32);
+    let mut a = crate::scheduler::test_fixtures::active_seq(
+        crate::scheduler::ResponseSink::Streaming(tx),
+        0,
+    );
+    a.output_tokens.clear();
+    a.max_output_tokens = 200;
+    a.remaining = 200;
+    a.enable_thinking = false;
+    a.inside_thinking = false;
+    a.think_ended = false;
+    a.think_end_token = None;
+    a.thinking_budget = None;
+    a.spontaneous_think_budget = 5;
+    a.content_started = false;
+    a.content_tokens = 0;
+    a.channel_close.policy = ChannelClosePolicy::ToolOpen;
+
+    let mut active = vec![a];
+    let step_tok = |active: &mut Vec<crate::scheduler::ActiveSeq>, tok: u32| {
+        *m.argmax.lock().unwrap() = vec![tok];
+        let mut row = vec![-10.0f32; VOCAB];
+        row[tok as usize] = 10.0;
+        *m.host_logits.lock().unwrap() = row;
+        crate::scheduler::process_decode_logits(
+            &m,
+            active,
+            spark_runtime::gpu::DevicePtr::NULL,
+            std::time::Instant::now(),
+            None,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            false,
+            false,
+        );
+    };
+
+    // Emit header ` to`, `=self`, `<|message|>`.
+    step_tok(&mut active, TO_TOK);
+    step_tok(&mut active, EQ_SELF_TOK);
+    assert!(!active[0].inside_thinking);
+    assert_eq!(active[0].remaining, 198);
+
+    step_tok(&mut active, MESSAGE_ID);
+    assert!(
+        active[0].inside_thinking,
+        "spontaneous to=self<|message|> must enter inside_thinking"
+    );
+    assert_eq!(
+        active[0].remaining, 200,
+        "initial header tokens must be refunded to remaining so max_tokens is not burned"
+    );
+    assert_eq!(active[0].thinking_tokens, 3);
+    assert_eq!(active[0].thinking_budget, Some(5));
+
+    // Emit 2 thinking tokens -> hits cap 5 -> arms bare tool-open close (no English nudge
+    // prefix because `enable_thinking == false`).
+    step_tok(&mut active, THINK_TOK);
+    assert_eq!(active[0].thinking_tokens, 4);
+    assert_eq!(active[0].remaining, 200);
+    assert!(!active[0].force_end_thinking);
+
+    step_tok(&mut active, THINK_TOK);
+    assert_eq!(active[0].thinking_tokens, 5);
+    assert!(active[0].force_end_thinking);
+    assert_eq!(forced_token(&active[0]), Some(EOM_ID));
+
+    // Next 4 steps emit bare `<|eom|><|start|>assistant to` and close thinking with guard armed.
+    for expected in [EOM_ID, START_ID, ASSISTANT_TOK, TO_TOK] {
+        step_tok(&mut active, THINK_TOK);
+        assert_eq!(active[0].output_tokens.last(), Some(&expected));
+    }
+    assert!(!active[0].inside_thinking);
+    assert!(active[0].think_ended);
+    assert_eq!(
+        active[0].channel_close.post_close_guard,
+        PostCloseHeaderGuard::AfterTo
+    );
+
+    // Every token MUST have streamed as `StreamEvent::Token` (never suppressed on Muse Glimmer)
+    // so `MuseGlimmerRouter` tracks channel boundaries cleanly.
+    let mut streamed = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        match ev {
+            crate::api::StreamEvent::Token(t) => streamed.push(t),
+            _ => panic!("Muse Glimmer must not suppress stream tokens (got non-Token StreamEvent)"),
+        }
+    }
+    assert_eq!(
+        streamed,
+        vec![
+            TO_TOK,
+            EQ_SELF_TOK,
+            MESSAGE_ID,
+            THINK_TOK,
+            THINK_TOK,
+            EOM_ID,
+            START_ID,
+            ASSISTANT_TOK,
+            TO_TOK,
+        ]
+    );
+
+    // 2. Speculative `emit_token` path enters spontaneous thinking identically, while
+    //    direct `to=<fn><|message|>` stays outside thinking.
+    let mut spec_self = crate::scheduler::test_fixtures::active_seq(
+        crate::scheduler::ResponseSink::Blocking(None),
+        0,
+    );
+    spec_self.output_tokens.clear();
+    spec_self.max_output_tokens = 200;
+    spec_self.remaining = 200;
+    spec_self.enable_thinking = false;
+    spec_self.inside_thinking = false;
+    spec_self.think_ended = false;
+    spec_self.think_end_token = None;
+    spec_self.spontaneous_think_budget = 6;
+    crate::scheduler::emit_step::emit_token(&mut spec_self, TO_TOK, None);
+    crate::scheduler::emit_step::emit_token(&mut spec_self, EQ_SELF_TOK, None);
+    crate::scheduler::emit_step::emit_token(&mut spec_self, MESSAGE_ID, None);
+    assert!(spec_self.inside_thinking);
+    assert_eq!(spec_self.remaining, 200);
+    assert_eq!(spec_self.thinking_tokens, 3);
+    assert_eq!(spec_self.thinking_budget, Some(6));
+
+    let mut direct_tool = crate::scheduler::test_fixtures::active_seq(
+        crate::scheduler::ResponseSink::Blocking(None),
+        0,
+    );
+    direct_tool.output_tokens.clear();
+    direct_tool.max_output_tokens = 200;
+    direct_tool.remaining = 200;
+    direct_tool.enable_thinking = false;
+    direct_tool.inside_thinking = false;
+    direct_tool.think_ended = false;
+    direct_tool.think_end_token = None;
+    crate::scheduler::emit_step::emit_token(&mut direct_tool, TO_TOK, None);
+    crate::scheduler::emit_step::emit_token(&mut direct_tool, EQ_FN_TOK, None);
+    crate::scheduler::emit_step::emit_token(&mut direct_tool, MESSAGE_ID, None);
+    assert!(
+        !direct_tool.inside_thinking,
+        "direct to=<fn><|message|> under enable_thinking=false must not enter thinking"
+    );
+    assert_eq!(direct_tool.thinking_tokens, 0);
+    assert_eq!(direct_tool.remaining, 197);
+
+    set_test_tokens(None);
+}
+
+#[test]
+fn f2_gumbel_and_dense_immediately_emit_channel_close_when_think_end_is_none() {
+    use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+    use crate::scheduler::spec_policy_accept::VerifyLogitsFormat;
+    use crate::scheduler::stochastic_verify_walk::gumbel_thinking_accept;
+    use crate::scheduler::think_spec_accept::ThinkSpecCtx;
+
+    let _serving = TestServingGuard::new(true);
+    let bare_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, 52, MESSAGE_ID]);
+    let full_close: Arc<[u32]> = Arc::from(vec![49, 50, EOM_ID, START_ID, 52, MESSAGE_ID]);
+    set_test_channel_close(Some(Arc::clone(&full_close)), Arc::clone(&bare_close));
+
+    let confident_f32_row = || {
+        let mut row = vec![-12.0f32; 64];
+        row[THINK_TOK as usize] = 12.0;
+        let bytes: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
+        bytes
+    };
+
+    // 1. `gumbel_thinking_accept` with `think_end_token == None`: firing F2 immediately
+    //    arms channel close and emits `full_close[0]` (49) on that same row.
+    let (mut g_seq, _rx) = thinking_seq(10_000, 2048);
+    g_seq.think_end_token = None;
+    g_seq.thinking_budget = None;
+    g_seq.temperature = 0.7;
+    g_seq.seed = Some(42);
+    g_seq.thinking_tokens = crate::scheduler::confidence::CONFIDENCE_EARLY_STOP_MIN_THINKING;
+    g_seq.consecutive_confident =
+        crate::scheduler::helpers::watchdog_params().confidence_run_length - 1;
+
+    let ctx = ThinkSpecCtx {
+        enabled: true,
+        code_fence_token: None,
+        reflection_suppress_ids: &[],
+        adaptive_sampling: false,
+        honor_eos_inside_thinking: Some(false),
+    };
+    let row_bytes = confident_f32_row();
+    let out = gumbel_thinking_accept(
+        &mut g_seq,
+        &[THINK_TOK],
+        2,
+        VerifyLogitsFormat::Fp32,
+        64,
+        &ctx,
+        |_, buf| {
+            buf.clear();
+            buf.extend_from_slice(&row_bytes);
+            true
+        },
+        |_| {},
+    );
+    assert!(g_seq.force_end_thinking);
+    assert!(g_seq.budget_nudge.is_some());
+    assert_eq!(
+        out.bonus,
+        Some(49),
+        "gumbel_thinking_accept must emit first forced channel-close token on the F2 firing step"
+    );
+
+    // 2. Dense `process_seq_logits` with `think_end_token == None` matches identically.
+    let (mut d_seq, _rx2) = thinking_seq(10_000, 2048);
+    d_seq.think_end_token = None;
+    d_seq.thinking_budget = None;
+    d_seq.thinking_tokens = crate::scheduler::confidence::CONFIDENCE_EARLY_STOP_MIN_THINKING;
+    d_seq.consecutive_confident =
+        crate::scheduler::helpers::watchdog_params().confidence_run_length - 1;
+    let (tok, _) = crate::scheduler::decode_logits_seq::process_seq_logits(
+        &mut d_seq,
+        &row_bytes,
+        0,
+        64,
+        4,
+        true,
+        None,
+        None,
+        None,
+        None,
+        &[],
+        false,
+    );
+    set_test_tokens(None);
+    assert!(d_seq.force_end_thinking);
+    assert!(d_seq.budget_nudge.is_some());
+    assert_eq!(tok, 49);
+}

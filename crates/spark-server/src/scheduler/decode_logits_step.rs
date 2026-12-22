@@ -91,7 +91,9 @@ fn classify_greedy_row(
         && think_end_token == Some(raw_tok);
     let collides_post_think_mask = a.think_ended
         && !dsv41
-        && (think_end_token == Some(raw_tok) || a.think_start_token == Some(raw_tok));
+        && (think_end_token == Some(raw_tok)
+            || a.think_start_token == Some(raw_tok)
+            || super::think_budget_nudge::post_close_banned_tokens(a).contains(&raw_tok));
     let collides_tool_call_suppress =
         (a.inside_thinking || a.suppress_tool_call) && tool_call_start_token == Some(raw_tok);
     if collides_reflection
@@ -164,6 +166,7 @@ fn sample_greedy_batch_with_device_argmax(
                 a.consecutive_confident = run;
                 if force_end {
                     a.force_end_thinking = true;
+                    super::think_budget_nudge::ensure_channel_close_armed(a);
                     tracing::info!(
                         "Confidence early stop armed: top-1 prob >= 0.95 for {} tokens (after {} thinking tokens){}",
                         crate::scheduler::helpers::watchdog_params().confidence_run_length,
@@ -193,6 +196,12 @@ fn sample_greedy_batch_with_device_argmax(
                     && (end_tok as usize) < vocab_size
                 {
                     out.push((end_tok, None));
+                } else if post_f2_close_allowed
+                    && think_end_token.is_none()
+                    && let Some(forced) = super::think_budget_nudge::forced_token(a)
+                    && (forced as usize) < vocab_size
+                {
+                    out.push((forced, None));
                 } else {
                     out.push((raw_tok, None));
                 }
@@ -641,7 +650,7 @@ pub fn process_decode_logits(
             if super::think_budget_nudge::token_closes_thinking(a, tok, false) {
                 a.inside_thinking = false;
                 a.force_end_thinking = false;
-                super::think_budget_nudge::on_think_closed(a);
+                super::think_budget_nudge::on_think_closed_by(a, tok);
                 a.consecutive_confident = 0;
                 a.in_code_fence = false;
                 a.think_ended = true;
@@ -663,8 +672,13 @@ pub fn process_decode_logits(
                 // stays active even inside fences: it catches *repeating*
                 // fence-narration, not one coherent block.
                 a.in_code_fence = toggle_code_fence(a.in_code_fence, tok, code_fence_token);
+                // On Muse Glimmer with an active content grammar, natural
+                // `<|eom|>` keeps `inside_thinking = true` and immediately
+                // forces `<|start|>assistant to=user<|message|>` so XGrammar
+                // only activates on the first token of the `to=user` body.
+                let mut armed_budget_close_this_step =
+                    super::think_budget_nudge::arm_post_eom_channel_open_if_needed(a, tok);
                 // Set force_end_thinking when budget exhausted (picked up next iteration)
-                let mut armed_budget_close_this_step = false;
                 if let Some(budget) = a.thinking_budget
                     && a.thinking_tokens >= budget
                     && !a.force_end_thinking
@@ -723,6 +737,11 @@ pub fn process_decode_logits(
                     super::think_budget_nudge::on_thinking_token(a, tok);
                 }
             }
+        } else if super::think_budget_nudge::maybe_enter_spontaneous_channel_thinking(a, tok, false)
+        {
+            // Spontaneous Muse Glimmer `to=self<|message|>` / `to=thought<|message|>`
+            // under `enable_thinking=false`: entered thinking mode, refunded
+            // header tokens to `a.remaining`, and installed a tight thinking cap.
         } else {
             // Content-phase token: budget bookkeeping + the content-loop
             // and inter-tool-prose watchdogs. Extracted to
@@ -732,6 +751,7 @@ pub fn process_decode_logits(
             match handle_content_token(a, tok, model, previous_last_token, previous_last_token_time)
             {
                 ContentTokenDisposition::CommitSample => {
+                    super::think_budget_nudge::on_post_close_content_token(a, tok);
                     advance_content_grammar(a, tok);
                 }
                 ContentTokenDisposition::DiscardSampleAndStop { dropped } => {
@@ -845,9 +865,15 @@ pub fn process_decode_logits(
             // "format example" and continues the pattern. Tokens stay in
             // `output_tokens` for the blocking response path's reasoning_content
             // extraction.
-            let suppress_stream = (a.inside_thinking
-                || (was_inside_thinking
-                    && (think_end_token == Some(tok) || a.think_end_token == Some(tok))))
+            // Muse Glimmer's SSE router (`MuseGlimmerRouter`) must observe every
+            // `<|message|>` / `<|eom|>` / `<|start|>` delimiter to track channel
+            // boundaries and already drops `Channel::SelfThought` when
+            // `enable_thinking=false`; suppressing stream tokens on Muse Glimmer
+            // would starve the router and corrupt subsequent `to=<fn>` tool calls.
+            let suppress_stream = !crate::muse_glimmer::serving()
+                && (a.inside_thinking
+                    || (was_inside_thinking
+                        && (think_end_token == Some(tok) || a.think_end_token == Some(tok))))
                 && !a.enable_thinking;
             if let ResponseSink::Streaming(ref tx) = a.sink {
                 let event =
@@ -1164,5 +1190,63 @@ mod tests {
         .expect("greedy batch");
         let summary: Vec<(u32, bool)> = out.iter().map(|(tok, lp)| (*tok, lp.is_some())).collect();
         assert_eq!(summary, vec![(7, false), (13, false)]);
+    }
+
+    #[test]
+    fn f2_device_certify_immediately_arms_and_emits_channel_close_when_think_end_is_none() {
+        use crate::muse_glimmer::{EOM_ID, MESSAGE_ID, START_ID, TestServingGuard};
+        use crate::scheduler::think_budget_nudge::{set_test_channel_close, set_test_tokens};
+
+        let _serving = TestServingGuard::new(true);
+        let bare_close: Arc<[u32]> = Arc::from(vec![EOM_ID, START_ID, 20, MESSAGE_ID]);
+        let full_close: Arc<[u32]> = Arc::from(vec![18, 19, EOM_ID, START_ID, 20, MESSAGE_ID]);
+        set_test_channel_close(Some(Arc::clone(&full_close)), Arc::clone(&bare_close));
+
+        let m = model::recording();
+        *m.argmax.lock().expect("argmax lock") = vec![7];
+        let mut logits = vec![-12.0f32; 32];
+        logits[7] = 12.0; // softmax top-1 prob > 0.999 -> F2 certified confident
+        *m.host_logits.lock().expect("host_logits lock") = logits;
+
+        let mut seq = active_seq(ResponseSink::Blocking(None), 0);
+        seq.inside_thinking = true;
+        seq.enable_thinking = true;
+        seq.think_ended = false;
+        seq.think_end_token = None;
+        seq.thinking_budget = None;
+        seq.max_output_tokens = 2048;
+        seq.thinking_tokens = CONFIDENCE_EARLY_STOP_MIN_THINKING;
+        seq.consecutive_confident =
+            crate::scheduler::helpers::watchdog_params().confidence_run_length - 1;
+
+        assert_eq!(
+            classify_greedy_row(&seq, 7, None, None, &[], true),
+            GreedyRowDisposition::CertifyF2OnDevice
+        );
+
+        let mut active = vec![seq];
+        let out = sample_greedy_batch_with_device_argmax(
+            &m,
+            &mut active,
+            DevicePtr::NULL,
+            None,
+            None,
+            None,
+            None,
+            &[],
+            true,
+        )
+        .expect("F2 device-certify batch");
+        set_test_tokens(None);
+
+        assert!(active[0].force_end_thinking);
+        assert!(
+            active[0].budget_nudge.is_some(),
+            "F2 on multi-token channel-close model must arm budget_nudge immediately"
+        );
+        assert_eq!(
+            out[0].0, 18,
+            "same step that fires F2 must emit the first forced channel-close token, not raw_tok"
+        );
     }
 }

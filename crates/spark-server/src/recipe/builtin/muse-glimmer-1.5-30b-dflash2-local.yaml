@@ -43,7 +43,7 @@ defaults:
   mtp_vocab: 202048
 atlas:
   model_type: muse_glimmer
-  resident_gb: 26
+  resident_gb: 34
   headroom_gb: 8
   run_alone: false
   env:
@@ -103,7 +103,6 @@ atlas:
     ATLAS_SM120_COALESCED_M16: "1"
     ATLAS_FFN_KGAMMA_CUBLASLT: "1"
     ATLAS_FFN_KGAMMA_CUBLASLT_MIN_M: "17"
-    ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP: "1"
     ATLAS_FLASH_ATTN_KGAMMA_SPLITK: "1"
     ATLAS_FA2_KGAMMA: "1"
     ATLAS_PAGED_DECODE_RAGGED_GQA: "1"

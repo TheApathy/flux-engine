@@ -34,6 +34,8 @@ pub(crate) struct ReserveBreakdown {
     pub(crate) qsa_side_cache_bytes: usize,
     pub(crate) qsa_fp8_shadow_bytes: usize,
     pub(crate) batched_k5_lane_bytes: usize,
+    pub(crate) merged_gate_up_bytes: usize,
+    pub(crate) dsv41_seq_state_bytes: usize,
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -408,10 +410,354 @@ fn dflash_batched_proposer_state_reserve(args: &cli::ServeArgs) -> Result<usize>
     )
 }
 
+/// Whether the operator explicitly opted into lazy cuBLASLt NVFP4 merged
+/// `[gate_proj; up_proj]` weight duplication (`ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1`)
+/// without disabling cuBLASLt NVFP4 (`ATLAS_CUBLASLT_NVFP4=0`).
+#[must_use]
+pub(crate) fn cublaslt_merged_gate_up_explicitly_enabled() -> bool {
+    let merged_on = matches!(
+        std::env::var("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some(v) if v == "1" || v.eq_ignore_ascii_case("true")
+    );
+    let cublaslt_off = matches!(
+        std::env::var("ATLAS_CUBLASLT_NVFP4")
+            .ok()
+            .as_deref()
+            .map(str::trim),
+        Some(v) if v == "0" || v.eq_ignore_ascii_case("false")
+    );
+    merged_on && !cublaslt_off
+}
+
+#[must_use]
+fn is_dense_nvfp4_ffn_model(config: &ModelConfig) -> bool {
+    let is_muse_glimmer = config.model_type == "muse_glimmer" || config.muse_glimmer.is_some();
+    if (!is_muse_glimmer && config.num_experts > 0)
+        || matches!(config.model_type.as_str(), "deepseek_v41" | "glm5_next")
+        || config.num_hidden_layers == 0
+        || config.intermediate_size == 0
+        || config.hidden_size == 0
+    {
+        return false;
+    }
+    match config.quantization_config.as_ref() {
+        Some(qc) => {
+            if qc.quant_method == "fp8" {
+                return false;
+            }
+            (qc.quant_method == "modelopt"
+                && (qc.quant_algo.eq_ignore_ascii_case("NVFP4")
+                    || (qc.quant_algo.eq_ignore_ascii_case("MIXED_PRECISION")
+                        && (qc.config_groups.is_empty()
+                            || qc.config_groups.iter().any(|g| {
+                                g.weight_format == atlas_core::config::ModelOptWeightFormat::Nvfp4
+                            })))))
+                || (qc.quant_method == "compressed-tensors"
+                    && (qc.format.is_empty() || qc.format.to_ascii_lowercase().contains("nvfp4")))
+        }
+        None => is_muse_glimmer,
+    }
+}
+
+fn checked_padded_128x4_nvfp4_scale_bytes(rows: usize, cols: usize) -> Result<usize> {
+    let rows_padded = checked_preflight_mul(rows.div_ceil(128), 128, "NVFP4 scale padded rows")?;
+    let k_blocks_padded = checked_preflight_mul(
+        cols.div_ceil(16).div_ceil(4),
+        4,
+        "NVFP4 scale padded k-blocks",
+    )?;
+    checked_preflight_mul(rows_padded, k_blocks_padded, "NVFP4 128x4 scale bytes")
+}
+
+/// Checked reserve for the lazy cuBLASLt NVFP4 merged `[gate_proj; up_proj]` weight copy
+/// plus `128x4` swizzled block-scale buffers (~18.75% over packed weights when aligned,
+/// e.g. ~7.64 GiB on 52-layer Muse Glimmer 1.5) materialized on first prefill whenever
+/// `ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1` is explicitly enabled on a dense NVFP4 FFN model.
+pub(crate) fn cublaslt_merged_gate_up_reserve_bytes(
+    config: &ModelConfig,
+    explicit_enabled: bool,
+) -> Result<usize> {
+    if !explicit_enabled || !is_dense_nvfp4_ffn_model(config) {
+        return Ok(0);
+    }
+    let tp = config.tp_world_size.max(1);
+    let local_inter = config.intermediate_size / tp;
+    let h = config.hidden_size;
+    let local_layers = if config.pp_world_size > 1 {
+        let (start, end) = config.pp_layer_range();
+        end.saturating_sub(start)
+    } else {
+        config.num_hidden_layers
+    };
+    if local_inter == 0 || h < 2 || local_layers == 0 {
+        return Ok(0);
+    }
+    let gate_packed = checked_preflight_mul(local_inter, h / 2, "merged gate/up half packed")?;
+    let packed_per_layer = checked_preflight_mul(gate_packed, 2, "merged gate/up packed")?;
+    let merged_inter = checked_preflight_mul(local_inter, 2, "merged gate/up intermediate")?;
+    let down_scales = checked_padded_128x4_nvfp4_scale_bytes(h, local_inter)?;
+    let gate_up_scales = if local_inter.is_multiple_of(128) {
+        checked_padded_128x4_nvfp4_scale_bytes(merged_inter, h)?
+    } else {
+        let split_scales = checked_preflight_mul(
+            checked_padded_128x4_nvfp4_scale_bytes(local_inter, h)?,
+            2,
+            "split gate+up scales",
+        )?;
+        let merged_scales = checked_padded_128x4_nvfp4_scale_bytes(merged_inter, h)?;
+        checked_preflight_add(split_scales, merged_scales, "split + merged gate/up scales")?
+    };
+    let scales_per_layer =
+        checked_preflight_add(gate_up_scales, down_scales, "merged gate/up + down scales")?;
+    let per_layer = checked_preflight_add(
+        packed_per_layer,
+        scales_per_layer,
+        "merged gate/up per layer",
+    )?;
+    checked_preflight_mul(local_layers, per_layer, "merged gate/up total reserve")
+}
+
+/// Per-sequence device memory (`V41Seq` sliding-window rings + `CoreSlot` compressed KV
+/// and tail index buffers) lazily allocated for each concurrent DeepSeek-V4.1 sequence.
+///
+/// At `max_seq_len = 32_768` and `max_chunk = 8_192`, each sequence allocates ~180.4 MiB
+/// (`V41Seq`) + ~101.2 MiB (`CoreSlot`) = ~281.6 MiB (~285 MiB with allocator rounding).
+pub(crate) fn dsv41_per_seq_state_bytes(max_seq_len: usize, max_chunk: usize) -> Result<usize> {
+    use spark_model::layers::deepseek_v41_attn::index::{
+        INDEX_HEAD_DIM, INDEX_TOPK, cand_row_bytes, score_width,
+    };
+    use spark_model::weight_loader::deepseek_v41::attn_block::{DEC_RING, HEAD_DIM, RING, WINDOW};
+    use spark_model::weight_loader::deepseek_v41::forward::{ENCODER_LAST, N_LAYERS};
+
+    const HC: usize = 4;
+    const HIDDEN: usize = 5120;
+    const T_VERIFY: usize = 6;
+
+    let enc_ring = max_chunk.saturating_add(WINDOW).clamp(DEC_RING, RING);
+    let enc_layers = ENCODER_LAST + 1;
+    let dec_layers = N_LAYERS.saturating_sub(enc_layers);
+    let total_ring_rows = checked_preflight_add(
+        checked_preflight_mul(enc_layers, enc_ring, "DSV4.1 encoder ring rows")?,
+        checked_preflight_mul(dec_layers, DEC_RING, "DSV4.1 decoder ring rows")?,
+        "DSV4.1 total ring rows",
+    )?;
+    let rings_bytes = checked_preflight_mul(
+        total_ring_rows,
+        HEAD_DIM * 2,
+        "DSV4.1 V41Seq window ring bytes",
+    )?;
+    let tail_h_and_pre = WINDOW * (HC * HIDDEN * 2 + HC * 4);
+    let v41_seq_bytes = checked_preflight_add(rings_bytes, tail_h_and_pre, "DSV4.1 V41Seq bytes")?;
+
+    // CoreSlot: 4 KV-source layers [2, 8, 14, 20] with compression ratios [2, 2, 2, 1].
+    let r2_rows = checked_preflight_add(max_seq_len.div_ceil(2), 1, "DSV4.1 r=2 KV rows")?;
+    let r1_rows = checked_preflight_add(max_seq_len, 1, "DSV4.1 r=1 KV rows")?;
+    let total_kv_rows = checked_preflight_add(
+        checked_preflight_mul(3, r2_rows, "DSV4.1 3x r=2 KV rows")?,
+        r1_rows,
+        "DSV4.1 total compressed KV rows",
+    )?;
+    let kv_bytes = checked_preflight_mul(
+        total_kv_rows,
+        (HEAD_DIM + INDEX_HEAD_DIM) * 2,
+        "DSV4.1 CoreSlot compressed KV bytes",
+    )?;
+    let r2_pending_bytes = 3 * (4 + 2 * T_VERIFY) * HEAD_DIM * 4;
+    let n_pad = score_width(max_seq_len);
+    let tail_topk_bytes = 2 * WINDOW * INDEX_TOPK * 8;
+    let tail_cand_bytes = checked_preflight_mul(
+        2 * WINDOW,
+        cand_row_bytes(n_pad),
+        "DSV4.1 CoreSlot tail candidate mask bytes",
+    )?;
+    let core_slot_bytes = checked_preflight_add(
+        checked_preflight_add(kv_bytes, r2_pending_bytes, "DSV4.1 CoreSlot KV + pending")?,
+        checked_preflight_add(
+            tail_topk_bytes,
+            tail_cand_bytes,
+            "DSV4.1 CoreSlot tail buffers",
+        )?,
+        "DSV4.1 CoreSlot total bytes",
+    )?;
+    checked_preflight_add(v41_seq_bytes, core_slot_bytes, "DSV4.1 per-seq state bytes")
+}
+
+/// Shared device scratch allocated once by `V41Forward` (`PassScratch` + `AttnScratch`),
+/// `Dsv41SparseCore` shared score/indexer scratch, and `Dsv41Model` logits.
+pub(crate) fn dsv41_shared_scratch_bytes(
+    max_seq_len: usize,
+    max_chunk: usize,
+    vocab_size: usize,
+) -> Result<usize> {
+    use spark_model::layers::deepseek_v41_attn::core::score_scratch_bytes;
+    use spark_model::layers::deepseek_v41_attn::index::{
+        INDEX_HEAD_DIM, INDEX_HEADS, INDEX_TOPK, cand_row_bytes, score_rows_per_block, score_width,
+    };
+
+    const PASS_SCRATCH_BYTES_PER_ROW: usize = 184_016;
+    const ATTN_SCRATCH_BYTES_PER_ROW: usize = 151_556;
+    const Q_LORA: usize = 1280;
+    const CANDIDATE_BLOCK_SIZE: usize = 8;
+    const BATCH_VERIFY_MAX_T: usize = 80;
+
+    let chunk = max_chunk.max(1);
+    let tiled_t = chunk.next_multiple_of(16);
+    let forward_scratch = checked_preflight_mul(
+        tiled_t,
+        PASS_SCRATCH_BYTES_PER_ROW + ATTN_SCRATCH_BYTES_PER_ROW,
+        "DSV4.1 PassScratch + AttnScratch",
+    )?;
+
+    let n_pad = score_width(max_seq_len);
+    let score_bytes = score_scratch_bytes(chunk, max_seq_len);
+    let score_rows = score_rows_per_block(chunk, max_seq_len);
+    let core_per_chunk_row = 5120 * 4
+        + 512 * 4 * 2
+        + 512 * 2
+        + 4
+        + INDEX_HEADS * INDEX_HEAD_DIM * 2
+        + INDEX_HEADS * 6
+        + INDEX_TOPK * 8
+        + cand_row_bytes(n_pad);
+    let core_chunk_bytes = checked_preflight_mul(
+        chunk,
+        core_per_chunk_row,
+        "DSV4.1 sparse-core chunk scratch",
+    )?;
+    let blocks_bytes = checked_preflight_mul(
+        score_rows,
+        checked_preflight_mul(
+            n_pad.div_ceil(CANDIDATE_BLOCK_SIZE),
+            4,
+            "DSV4.1 candidate block row",
+        )?,
+        "DSV4.1 candidate blocks scratch",
+    )?;
+    let deq_bytes = INDEX_HEADS * INDEX_HEAD_DIM * Q_LORA * 2;
+    let core_scratch = checked_preflight_add(
+        checked_preflight_add(core_chunk_bytes, score_bytes, "DSV4.1 core chunk + score")?,
+        checked_preflight_add(blocks_bytes, deq_bytes, "DSV4.1 core blocks + deq")?,
+        "DSV4.1 sparse-core shared scratch",
+    )?;
+    let logits_bytes = checked_preflight_mul(
+        BATCH_VERIFY_MAX_T,
+        checked_preflight_mul(vocab_size.max(1), 2, "DSV4.1 logits row bytes")?,
+        "DSV4.1 logits buffer",
+    )?;
+    checked_preflight_add(
+        checked_preflight_add(
+            forward_scratch,
+            core_scratch,
+            "DSV4.1 forward + core scratch",
+        )?,
+        logits_bytes,
+        "DSV4.1 total shared scratch",
+    )
+}
+
+/// Dedicated preflight reserve for DeepSeek-V4.1 (`deepseek_v41`), which uses
+/// standalone `V41Forward` + `Dsv41SparseCore` (`V41Seq + CoreSlot` per-sequence
+/// state and chunked shared scratch) and never allocates generic paged BF16 KV
+/// or Qwen3.5/Qwen4 SSM pools.
+fn preflight_reserve_dsv41(
+    args: &cli::ServeArgs,
+    config: &ModelConfig,
+    free_mem: usize,
+) -> Result<ReservePreflight> {
+    let max_batch = spark_model::model::dsv41::DSV41_MAX_BATCH_SIZE;
+    anyhow::ensure!(
+        args.max_seq_len > 0,
+        "DeepSeek-V4.1 --max-seq-len must be positive"
+    );
+    anyhow::ensure!(
+        (1..=max_batch).contains(&args.max_batch_size),
+        "DeepSeek-V4.1 --max-batch-size {} is outside 1..={max_batch}",
+        args.max_batch_size
+    );
+    let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(512);
+    let per_seq_bytes = dsv41_per_seq_state_bytes(args.max_seq_len, max_chunk)?;
+    let dsv41_seq_state_bytes = checked_preflight_mul(
+        args.max_batch_size,
+        per_seq_bytes,
+        "DeepSeek-V4.1 V41Seq + CoreSlot reserve",
+    )?;
+    let buffer_arena_bytes =
+        dsv41_shared_scratch_bytes(args.max_seq_len, max_chunk, config.vocab_size)?;
+    let cuda_headroom_bytes = 512 * MIB;
+    let inference_reserve = checked_preflight_add(
+        dsv41_seq_state_bytes,
+        cuda_headroom_bytes,
+        "DeepSeek-V4.1 seq state + CUDA headroom",
+    )?;
+    let total_reserve = checked_preflight_add(
+        inference_reserve,
+        buffer_arena_bytes,
+        "DeepSeek-V4.1 total reserve",
+    )?;
+    if total_reserve > free_mem {
+        anyhow::bail!(
+            "Preflight failed (DeepSeek-V4.1): V41Seq/CoreSlot + shared scratch need {:.2} GB \
+             (seq_state={} MB for batch={} × {} MB/seq, scratch={} MB at chunk={}, headroom={} MB) \
+             for --max-seq-len={}, but only {:.2} GB is free before weights load.",
+            total_reserve as f64 / (1024.0 * 1024.0 * 1024.0),
+            dsv41_seq_state_bytes / MIB,
+            args.max_batch_size,
+            per_seq_bytes / MIB,
+            buffer_arena_bytes / MIB,
+            max_chunk,
+            cuda_headroom_bytes / MIB,
+            args.max_seq_len,
+            free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+        );
+    }
+    let resolved_prefill = super::resolve_prefill_budget(args, 0)?;
+    tracing::info!(
+        "Preflight reserve (DeepSeek-V4.1): seq_state={} MB (batch={} × {} MB/seq), \
+         scratch={} MB (chunk={}), headroom={} MB (pre-load free: {:.1} GB)",
+        dsv41_seq_state_bytes / MIB,
+        args.max_batch_size,
+        per_seq_bytes / MIB,
+        buffer_arena_bytes / MIB,
+        max_chunk,
+        cuda_headroom_bytes / MIB,
+        free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
+    );
+    Ok(ReservePreflight {
+        inference_reserve,
+        buffer_arena_bytes,
+        gdn_two_phase_bytes: 0,
+        prefill_budget: resolved_prefill.prefill_budget,
+        max_batch_tokens: resolved_prefill.max_batch_tokens,
+        breakdown: ReserveBreakdown {
+            ssm_pool_bytes: 0,
+            ssm_snapshot_bytes: 0,
+            gdn_two_phase_bytes: 0,
+            ple_history_bytes: 0,
+            cuda_headroom_bytes,
+            qsa_side_cache_bytes: 0,
+            qsa_fp8_shadow_bytes: 0,
+            batched_k5_lane_bytes: 0,
+            merged_gate_up_bytes: 0,
+            dsv41_seq_state_bytes,
+        },
+    })
+}
+
 /// Dedicated preflight reserve for GLM-5.3 (`glm5_next`), which owns its own
 /// KDA/DSA arena (`Glm53ArenaPlan`) and `Glm53WalkScratch` and never allocates
 /// the generic Qwen3.5 `SsmStatePool` or paged KV cache.
-fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<ReservePreflight> {
+fn preflight_reserve_glm53(
+    args: &cli::ServeArgs,
+    is_fq4: bool,
+    free_mem: usize,
+) -> Result<ReservePreflight> {
     let max_ctx = spark_model::weight_loader::GLM53_MAX_CONTEXT_TOKENS as usize;
     anyhow::ensure!(
         args.max_seq_len > 0 && args.max_seq_len <= max_ctx,
@@ -426,7 +772,7 @@ fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<Res
     let buffer_arena_bytes =
         usize::try_from(arena_plan.known_bytes).context("GLM-5.3 arena bytes overflow")?;
     let walk_scratch_bytes = usize::try_from(
-        spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(positions, true)?,
+        spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(positions, is_fq4)?,
     )
     .context("GLM-5.3 walk scratch bytes overflow")?;
     let cuda_headroom_bytes = 512 * MIB;
@@ -443,11 +789,12 @@ fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<Res
     if total_reserve > free_mem {
         anyhow::bail!(
             "Preflight failed (GLM-5.3): arena + walk scratch need {:.2} GB \
-             (arena={} MB, scratch+headroom={} MB) for --max-seq-len={} --max-batch-size={}, \
+             (arena={} MB, scratch+headroom={} MB, is_fq4={}) for --max-seq-len={} --max-batch-size={}, \
              but only {:.2} GB is free before weights load.",
             total_reserve as f64 / (1024.0 * 1024.0 * 1024.0),
             buffer_arena_bytes / MIB,
             inference_reserve / MIB,
+            is_fq4,
             args.max_seq_len,
             batch,
             free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -455,11 +802,12 @@ fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<Res
     }
     let resolved_prefill = super::resolve_prefill_budget(args, 0)?;
     tracing::info!(
-        "Preflight reserve (GLM-5.3): arena={} MB (batch={}, positions={}), walk_scratch={} MB, \
-         headroom={} MB (pre-load free: {:.1} GB)",
+        "Preflight reserve (GLM-5.3): arena={} MB (batch={}, positions={}, is_fq4={}), \
+         walk_scratch={} MB, headroom={} MB (pre-load free: {:.1} GB)",
         buffer_arena_bytes / MIB,
         batch,
         positions,
+        is_fq4,
         walk_scratch_bytes / MIB,
         cuda_headroom_bytes / MIB,
         free_mem as f64 / (1024.0 * 1024.0 * 1024.0),
@@ -479,6 +827,8 @@ fn preflight_reserve_glm53(args: &cli::ServeArgs, free_mem: usize) -> Result<Res
             qsa_side_cache_bytes: 0,
             qsa_fp8_shadow_bytes: 0,
             batched_k5_lane_bytes: 0,
+            merged_gate_up_bytes: 0,
+            dsv41_seq_state_bytes: 0,
         },
     })
 }
@@ -488,8 +838,25 @@ pub(crate) fn preflight_reserve(
     config: &ModelConfig,
     free_mem: usize,
 ) -> Result<ReservePreflight> {
+    let model_dir = (config.model_type == "glm5_next")
+        .then(|| super::resolve_model_dir(args).ok())
+        .flatten();
+    preflight_reserve_with_dir(args, config, model_dir.as_deref(), free_mem)
+}
+
+pub(crate) fn preflight_reserve_with_dir(
+    args: &cli::ServeArgs,
+    config: &ModelConfig,
+    model_dir: Option<&std::path::Path>,
+    free_mem: usize,
+) -> Result<ReservePreflight> {
     if config.model_type == "glm5_next" {
-        return preflight_reserve_glm53(args, free_mem);
+        let is_fq4 =
+            model_dir.is_some_and(spark_model::weight_loader::glm53_fq4::is_glm53_fq4_checkpoint);
+        return preflight_reserve_glm53(args, is_fq4, free_mem);
+    }
+    if config.model_type == "deepseek_v41" {
+        return preflight_reserve_dsv41(args, config, free_mem);
     }
     let num_ssm_layers = config.num_ssm_layers();
     let speculative_drafts = super::speculative_draft_count(args);
@@ -505,7 +872,7 @@ pub(crate) fn preflight_reserve(
         requested_ddtree_capacity,
     )?;
     let qsa_side_cache_bytes = qwen4_qsa_side_cache_reserve(args, config)?;
-    let qsa_fp8_mode = if qwen4_qsa_fp8_shadow_eligible(config, &args.kv_cache_dtype) {
+    let qsa_fp8_mode = if qwen4_qsa_fp8_shadow_eligible(config, args.effective_kv_cache_dtype()) {
         spark_model::layers::qwen4_qsa::prefill_fp8::mode()?
     } else {
         None
@@ -620,13 +987,27 @@ pub(crate) fn preflight_reserve(
     )?
     .total_bytes()?;
     let gdn_two_phase_bytes: usize = checked_gdn_two_phase_bytes(config, max_batch_tokens)?;
-    let (inference_reserve, total_reserve) = checked_reserve_totals(
+    let merged_gate_up_bytes = cublaslt_merged_gate_up_reserve_bytes(
+        config,
+        cublaslt_merged_gate_up_explicitly_enabled(),
+    )?;
+    let (base_inference_reserve, base_total_reserve) = checked_reserve_totals(
         ssm_pool_bytes,
         ssm_snapshot_bytes,
         gdn_two_phase_bytes,
         ple_allocation_bytes,
         cuda_headroom,
         buffer_arena_bytes,
+    )?;
+    let inference_reserve = checked_preflight_add(
+        base_inference_reserve,
+        merged_gate_up_bytes,
+        "reserve + cuBLASLt NVFP4 merged gate/up",
+    )?;
+    let total_reserve = checked_preflight_add(
+        base_total_reserve,
+        merged_gate_up_bytes,
+        "total reserve + cuBLASLt NVFP4 merged gate/up",
     )?;
     if total_reserve > free_mem {
         let need_gb = total_reserve as f64 / (1024.0 * 1024.0 * 1024.0);
@@ -711,6 +1092,13 @@ pub(crate) fn preflight_reserve(
             args.dflash_window_size,
         );
     }
+    if merged_gate_up_bytes > 0 {
+        tracing::info!(
+            "cuBLASLt NVFP4 merged gate/up reserve: {} bytes ({} MB; ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP=1)",
+            merged_gate_up_bytes,
+            merged_gate_up_bytes / MIB,
+        );
+    }
     // Q09: per-component breakdown so future MTP/spec-decode reserve
     // jumps are diagnosable from the log alone. Each line is dropped at
     // debug to avoid noise on hot startup paths; flip to info if you
@@ -756,6 +1144,8 @@ pub(crate) fn preflight_reserve(
             qsa_side_cache_bytes,
             qsa_fp8_shadow_bytes,
             batched_k5_lane_bytes,
+            merged_gate_up_bytes,
+            dsv41_seq_state_bytes: 0,
         },
     })
 }
@@ -1006,7 +1396,7 @@ pub(crate) fn kv_block_bytes_all_layers_for_args(
     kv_block_bytes_all_layers_with_hp(
         config,
         args.block_size,
-        &args.kv_cache_dtype,
+        args.effective_kv_cache_dtype(),
         &args.kv_high_precision_layers,
         &args.kv_high_precision_layer_set,
     )
@@ -1101,6 +1491,7 @@ pub(crate) struct StartupProjection {
     pub(crate) buffer_arena_bytes: usize,
     pub(crate) kv_projected_bytes: usize,
     pub(crate) qsa_fp8_shadow_bytes: usize,
+    pub(crate) merged_gate_up_bytes: usize,
     pub(crate) floor_bytes: usize,
     pub(crate) is_discrete: bool,
 }
@@ -1114,6 +1505,7 @@ impl StartupProjection {
             .saturating_add(self.buffer_arena_bytes)
             .saturating_add(self.kv_projected_bytes)
             .saturating_add(self.qsa_fp8_shadow_bytes)
+            .saturating_add(self.merged_gate_up_bytes)
     }
 
     /// Remaining memory after modeled allocations. Reclaims from unified MoE
@@ -1130,8 +1522,13 @@ impl StartupProjection {
         } else {
             "MemAvailable"
         };
+        let merged_clause = if self.merged_gate_up_bytes > 0 {
+            format!(" + merged gate/up {}", self.merged_gate_up_bytes / MIB)
+        } else {
+            String::new()
+        };
         format!(
-            "target construction {} + qwen4 transient {} + pools {} + arena {} + KV (factory-capped) {} + eager QSA shadows (addressable upper bound) {} = modeled need {} MiB; projected post-start {avail_label} {} MiB vs floor {} MiB (partial estimate, not a peak bound: excludes additional prefill scratch, lazy request caches, and transpose/lm_head reclaim)",
+            "target construction {} + qwen4 transient {} + pools {} + arena {} + KV (factory-capped) {} + eager QSA shadows (addressable upper bound) {}{merged_clause} = modeled need {} MiB; projected post-start {avail_label} {} MiB vs floor {} MiB (partial estimate, not a peak bound: excludes additional prefill scratch, lazy request caches, and transpose/lm_head reclaim)",
             self.target_construction_bytes / MIB,
             self.qwen4_transient_bytes / MIB,
             self.pools_bytes / MIB,
@@ -1159,45 +1556,48 @@ pub(crate) fn startup_projection(
     floor_bytes: usize,
     is_discrete: bool,
 ) -> Result<StartupProjection> {
-    let (target_construction_bytes, kv_projected) = if config.model_type == "glm5_next" {
-        (0, 0)
-    } else {
-        let block_bytes = kv_block_bytes_all_layers_for_args(config, args)?;
-        let kv_uncapped = matches!(
-            std::env::var("FLUX_KV_POOL_UNCAPPED")
-                .ok()
-                .as_deref()
-                .map(str::trim),
-            Some("1" | "true" | "TRUE" | "yes" | "YES")
-        );
-        let addressable = match args.kv_pool_tokens {
-            Some(tokens) => spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
-                tokens,
-                args.max_seq_len,
-                args.max_batch_size,
-                args.block_size,
-                args.enable_prefix_caching || kv_uncapped,
+    let (target_construction_bytes, kv_projected) =
+        if matches!(config.model_type.as_str(), "glm5_next" | "deepseek_v41") {
+            (0, 0)
+        } else {
+            let block_bytes = kv_block_bytes_all_layers_for_args(config, args)?;
+            let kv_uncapped = matches!(
+                std::env::var("FLUX_KV_POOL_UNCAPPED")
+                    .ok()
+                    .as_deref()
+                    .map(str::trim),
+                Some("1" | "true" | "TRUE" | "yes" | "YES")
+            );
+            let addressable = match args.kv_pool_tokens {
+                Some(tokens) => {
+                    spark_model::factory::kv_pool::requested_pool_blocks_with_prefix_cache(
+                        tokens,
+                        args.max_seq_len,
+                        args.max_batch_size,
+                        args.block_size,
+                        args.enable_prefix_caching || kv_uncapped,
+                    )
+                    .checked_mul(block_bytes)
+                    .context("KV pool byte overflow")?
+                }
+                None => kv_cache_addressable_bytes(
+                    args.max_batch_size,
+                    args.max_seq_len,
+                    args.block_size,
+                    block_bytes,
+                )?,
+            };
+            let projected = kv_cache_projected_bytes(
+                addressable,
+                available_bytes,
+                inference_reserve,
+                args.gpu_memory_utilization,
+            );
+            (
+                super::weights::construction_overhead_bytes(config).total(),
+                projected,
             )
-            .checked_mul(block_bytes)
-            .context("KV pool byte overflow")?,
-            None => kv_cache_addressable_bytes(
-                args.max_batch_size,
-                args.max_seq_len,
-                args.block_size,
-                block_bytes,
-            )?,
         };
-        let projected = kv_cache_projected_bytes(
-            addressable,
-            available_bytes,
-            inference_reserve,
-            args.gpu_memory_utilization,
-        );
-        (
-            super::weights::construction_overhead_bytes(config).total(),
-            projected,
-        )
-    };
     Ok(StartupProjection {
         mem_available_bytes: available_bytes,
         target_construction_bytes,
@@ -1208,10 +1608,12 @@ pub(crate) fn startup_projection(
         pools_bytes: breakdown
             .ssm_pool_bytes
             .saturating_add(breakdown.ssm_snapshot_bytes)
-            .saturating_add(breakdown.ple_history_bytes),
+            .saturating_add(breakdown.ple_history_bytes)
+            .saturating_add(breakdown.dsv41_seq_state_bytes),
         buffer_arena_bytes,
         kv_projected_bytes: kv_projected,
         qsa_fp8_shadow_bytes: breakdown.qsa_fp8_shadow_bytes,
+        merged_gate_up_bytes: breakdown.merged_gate_up_bytes,
         floor_bytes,
         is_discrete,
     })
@@ -1670,7 +2072,7 @@ mod discrete_preflight_tests {
         args.gpu_memory_utilization = 0.90;
         let run_proj = |dt: &str| {
             let mut a = args.clone();
-            a.kv_cache_dtype = dt.to_string();
+            a.kv_cache_dtype = Some(dt.to_string());
             startup_projection(
                 &a,
                 &config,
@@ -1778,7 +2180,7 @@ mod discrete_preflight_tests {
         tp2_config.num_key_value_heads = 1;
         let mut args = serve_args();
         args.block_size = 16;
-        args.kv_cache_dtype = "nvfp4".to_string();
+        args.kv_cache_dtype = Some("nvfp4".to_string());
         args.kv_high_precision_layers = "auto".to_string();
         let bytes_1x = kv_block_bytes_all_layers_for_args(&config, &args).unwrap();
         let bytes_tp2 = kv_block_bytes_all_layers_for_args(&tp2_config, &args).unwrap();
@@ -1814,5 +2216,107 @@ mod discrete_preflight_tests {
         let res_512k_c1 = super::preflight_reserve(&args, &config, 118 * GIB).unwrap();
         assert_eq!(res_512k_c1.breakdown.ssm_pool_bytes, 0);
         assert!(res_512k_c1.buffer_arena_bytes < 8 * GIB);
+    }
+
+    #[test]
+    fn glm53_preflight_passes_actual_is_fq4_from_checkpoint_dir() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let fq4_dir = tmp.path().join("GLM-5.3-Flash-FQ4");
+        std::fs::create_dir_all(fq4_dir.join("fq4-k288")).expect("mkdir fq4");
+        std::fs::write(fq4_dir.join("fq4-k288/manifest.json"), "{}").expect("write manifest");
+        std::fs::create_dir_all(fq4_dir.join("spine")).expect("mkdir spine");
+        std::fs::write(fq4_dir.join("spine/spine-global.safetensors"), b"")
+            .expect("write spine global");
+        let exl3_dir = tmp.path().join("GLM-5.3-Flash-EXL3");
+        std::fs::create_dir_all(&exl3_dir).expect("mkdir exl3");
+
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.model_type = "glm5_next".to_string();
+        let mut args = serve_args();
+        args.max_seq_len = 65_536;
+        args.max_batch_size = 4;
+
+        let fq4_res =
+            super::preflight_reserve_with_dir(&args, &config, Some(&fq4_dir), 118 * GIB).unwrap();
+        let exl3_res =
+            super::preflight_reserve_with_dir(&args, &config, Some(&exl3_dir), 118 * GIB).unwrap();
+
+        let expected_fq4_walk = usize::try_from(
+            spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(65_536, true)
+                .unwrap(),
+        )
+        .unwrap();
+        let expected_exl3_walk = usize::try_from(
+            spark_model::model::glm53::Glm53Exl3Model::estimated_walk_scratch_bytes(65_536, false)
+                .unwrap(),
+        )
+        .unwrap();
+        assert_ne!(expected_fq4_walk, expected_exl3_walk);
+        assert_eq!(fq4_res.inference_reserve, expected_fq4_walk + 512 * MIB);
+        assert_eq!(exl3_res.inference_reserve, expected_exl3_walk + 512 * MIB);
+    }
+
+    #[test]
+    fn deepseek_v41_preflight_models_v41seq_coreslot_and_skips_generic_paged_kv() {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.model_type = "deepseek_v41".to_string();
+        config.num_hidden_layers = 40;
+        config.hidden_size = 5120;
+        config.vocab_size = 129_280;
+
+        // Per-seq V41Seq + CoreSlot at 32K, chunk=8192 is ~281.6 MiB (~285 MiB with rounding).
+        let per_seq_8k = super::dsv41_per_seq_state_bytes(32_768, 8_192).unwrap();
+        assert!(
+            (275 * MIB..=295 * MIB).contains(&per_seq_8k),
+            "unexpected per-seq bytes: {} MiB",
+            per_seq_8k / MIB
+        );
+
+        let mut args = serve_args();
+        args.max_seq_len = 32_768;
+        args.max_batch_size = 2;
+
+        let res = super::preflight_reserve(&args, &config, 118 * GIB).unwrap();
+        assert_eq!(res.breakdown.ssm_pool_bytes, 0);
+        assert_eq!(res.breakdown.ssm_snapshot_bytes, 0);
+        assert_eq!(res.gdn_two_phase_bytes, 0);
+        assert!(res.breakdown.dsv41_seq_state_bytes > 0);
+        assert_eq!(
+            res.inference_reserve,
+            res.breakdown.dsv41_seq_state_bytes + 512 * MIB
+        );
+
+        // Startup projection must NOT compute bogus ~20 GiB generic paged BF16 KV.
+        let proj = startup_projection(
+            &args,
+            &config,
+            &res.breakdown,
+            res.buffer_arena_bytes,
+            res.inference_reserve,
+            30 * GIB,
+            6_656 * MIB,
+            false,
+        )
+        .unwrap();
+        assert_eq!(proj.target_construction_bytes, 0);
+        assert_eq!(proj.kv_projected_bytes, 0);
+        assert_eq!(proj.pools_bytes, res.breakdown.dsv41_seq_state_bytes);
+    }
+
+    #[test]
+    fn merged_gate_up_reserve_models_dense_nvfp4_spike_when_explicitly_enabled() {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "muse_glimmer".to_string();
+        cfg.num_experts = 0;
+        cfg.num_hidden_layers = 52;
+        cfg.hidden_size = 6_656;
+        cfg.intermediate_size = 19_968;
+
+        assert_eq!(
+            super::cublaslt_merged_gate_up_reserve_bytes(&cfg, false).unwrap(),
+            0
+        );
+        let enabled = super::cublaslt_merged_gate_up_reserve_bytes(&cfg, true).unwrap();
+        assert_eq!(enabled, 8_207_007_744);
     }
 }

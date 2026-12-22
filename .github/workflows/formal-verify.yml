@@ -1,24 +1,45 @@
 name: Formal Verification (Z3 & Scheduler Model)
 
-# Runs formal SMT theorem proofs (Z3) and scheduler TLA-style state-machine
-# verification on every PR touching scheduler, KV-cache, speculative-decoding,
-# or formal proof files.
+# Runs Kraken-style formal SMT theorem proofs (Z3), source-coupled build
+# invariants, scheduler TLA-style state-machine verification, and adversarial
+# anti-vacuity / mutation soundness audits on every PR or push touching
+# safety-critical runtime, scheduler, switcher, model, or formal proof files.
 
 on:
   pull_request:
     paths:
       - 'crates/spark-server/src/scheduler/**'
+      - 'crates/spark-server/src/muse_glimmer.rs'
+      - 'crates/spark-server/src/cli.rs'
+      - 'crates/spark-server/src/main.rs'
+      - 'crates/spark-server/src/main_modules/**'
+      - 'crates/spark-server/src/api/**'
+      - 'crates/spark-server/src/recipe/builtin/**'
       - 'crates/spark-runtime/src/kv_cache/**'
+      - 'crates/spark-runtime/src/startup_ledger.rs'
+      - 'crates/spark-model/src/factory/**'
       - 'crates/spark-model/src/model/**'
+      - 'crates/spark-model/src/weight_loader/**'
       - 'repro-kit/formal/**'
+      - 'scripts/formal_build_gate.sh'
       - '.github/workflows/formal-verify.yml'
   push:
     branches: [main]
     paths:
       - 'crates/spark-server/src/scheduler/**'
+      - 'crates/spark-server/src/muse_glimmer.rs'
+      - 'crates/spark-server/src/cli.rs'
+      - 'crates/spark-server/src/main.rs'
+      - 'crates/spark-server/src/main_modules/**'
+      - 'crates/spark-server/src/api/**'
+      - 'crates/spark-server/src/recipe/builtin/**'
       - 'crates/spark-runtime/src/kv_cache/**'
+      - 'crates/spark-runtime/src/startup_ledger.rs'
+      - 'crates/spark-model/src/factory/**'
       - 'crates/spark-model/src/model/**'
+      - 'crates/spark-model/src/weight_loader/**'
       - 'repro-kit/formal/**'
+      - 'scripts/formal_build_gate.sh'
       - '.github/workflows/formal-verify.yml'
   workflow_dispatch:
 
@@ -30,7 +51,7 @@ concurrency:
 
 jobs:
   z3-and-scheduler-model:
-    name: Z3 Theorems & Scheduler State-Machine Proofs
+    name: Z3 Theorems, Kraken Build Gate & Scheduler State-Machine Proofs
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:
@@ -53,8 +74,5 @@ jobs:
       - name: Install Z3 solver
         run: python3 -m pip install --disable-pip-version-check --quiet --require-hashes -r .github/requirements-z3.txt
 
-      - name: Prove NextGen invariants (Z3 SMT)
-        run: python3 -B repro-kit/formal/verify_nextgen_invariants.py
-
-      - name: Verify scheduler TLA-style state machine
-        run: python3 -B repro-kit/formal/verify_scheduler_tla_model.py
+      - name: Run Kraken-style formal build gate (Z3, source-coupled invariants, TLA+, anti-vacuity & mutations)
+        run: bash scripts/formal_build_gate.sh --fast --skip-kani

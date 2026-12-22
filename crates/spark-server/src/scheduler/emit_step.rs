@@ -768,6 +768,13 @@ fn emit_token_inner(
         a.think_skip_count = 0;
     }
 
+    // Detect spontaneous Muse Glimmer `to=self<|message|>` / `to=thought<|message|>`
+    // under `enable_thinking=false` (e.g. `tools_active=true`, where the prompt
+    // ends at `<|start|>assistant`) BEFORE grammar advancement and content
+    // bookkeeping so the opener transitions into thinking cleanly.
+    let entered_spontaneous_channel =
+        super::think_budget_nudge::maybe_enter_spontaneous_channel_thinking(a, tok, false);
+
     // Track <tool_call> token: once seen, legacy tool call requirement is satisfied.
     // Guard with !inside_thinking — tool calls inside thinking are spurious.
     if a.require_tool_call && a.tool_call_start_token == Some(tok) && !a.inside_thinking {
@@ -910,11 +917,15 @@ fn emit_token_inner(
 
     // Thinking tokens are "free" (don't decrement remaining).
     // Detect </think> transition. Track thinking token count for budget enforcement.
-    if a.inside_thinking {
+    if entered_spontaneous_channel {
+        // Spontaneous Muse Glimmer `to=self` entry already transitioned into
+        // thinking, refunded initial header tokens to `a.remaining`, and
+        // credited `a.thinking_tokens` above.
+    } else if a.inside_thinking {
         if super::think_budget_nudge::token_closes_thinking(a, tok, true) {
             a.inside_thinking = false;
             a.force_end_thinking = false;
-            super::think_budget_nudge::on_think_closed(a);
+            super::think_budget_nudge::on_think_closed_by(a, tok);
             a.consecutive_confident = 0;
             a.in_code_fence = false;
             a.think_ended = true;
@@ -932,7 +943,8 @@ fn emit_token_inner(
             let min_runway = super::confidence::min_answer_runway(a.max_output_tokens);
             let runway_exhausted = a.max_output_tokens > 0
                 && a.output_tokens.len() >= a.max_output_tokens.saturating_sub(min_runway);
-            let mut armed_budget_close_this_step = false;
+            let mut armed_budget_close_this_step =
+                super::think_budget_nudge::arm_post_eom_channel_open_if_needed(a, tok);
             if !a.force_end_thinking
                 && (a.thinking_budget.is_some_and(|b| a.thinking_tokens >= b) || runway_exhausted)
             {
@@ -966,6 +978,7 @@ fn emit_token_inner(
         // Clear think_just_ended one-shot now that we've consumed the
         // token after </think>.
         a.think_just_ended = false;
+        super::think_budget_nudge::on_post_close_content_token(a, tok);
     }
 
     // Single-pass over eos_tokens: previously this Vec was linearly
@@ -1019,8 +1032,11 @@ fn emit_token_inner(
     // OPENCODE FIX: see process_decode_logits — same gate. Suppress streaming
     // of spontaneous-thinking content (and its closing `</think>`) so it
     // doesn't pollute opencode's history.
-    let suppress_stream = (a.inside_thinking
-        || (was_inside_thinking && a.think_end_token == Some(tok)))
+    // Muse Glimmer's SSE router (`MuseGlimmerRouter`) must observe every
+    // channel delimiter and already drops `Channel::SelfThought` when
+    // `enable_thinking=false`.
+    let suppress_stream = !crate::muse_glimmer::serving()
+        && (a.inside_thinking || (was_inside_thinking && a.think_end_token == Some(tok)))
         && !a.enable_thinking;
     if matches!(a.sink, ResponseSink::Streaming(_)) {
         let event = committed_token_event(tok, &current_logprobs, suppress_stream);

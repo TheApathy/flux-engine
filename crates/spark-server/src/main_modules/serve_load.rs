@@ -223,7 +223,7 @@ pub(crate) fn load_model(
             super::qwen4_concurrency::Qwen4Concurrency {
                 qsa: args.qwen4_qsa,
                 max_batch_size: args.max_batch_size,
-                kv_cache_dtype: &args.kv_cache_dtype,
+                kv_cache_dtype: args.effective_kv_cache_dtype(),
                 native_context: config.max_position_embeddings,
                 max_seq_len: args.max_seq_len,
                 speculative: args.speculative

@@ -363,7 +363,7 @@ fn test_qwen38_27b_hp8_silent_100pct_bf16_override_detected() {
     .unwrap();
     match cli.command {
         Command::Serve(args) => {
-            assert_eq!(args.kv_cache_dtype, "nvfp4");
+            assert_eq!(args.kv_cache_dtype.as_deref(), Some("nvfp4"));
             assert_eq!(args.kv_high_precision_layers, "0");
         }
     }

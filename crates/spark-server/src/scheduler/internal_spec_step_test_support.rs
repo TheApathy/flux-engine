@@ -126,6 +126,7 @@ pub(super) fn active() -> (
         difficulty_probe: Default::default(),
         think_nudge: None,
         budget_nudge: None,
+        channel_close: Default::default(),
     };
     (vec![active], rx)
 }

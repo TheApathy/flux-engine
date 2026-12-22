@@ -192,7 +192,26 @@ pub(crate) async fn chat_completions_stream(
         cancel_flag: cancel_flag.clone(),
     };
 
-    try_admit_scheduler(&state.request_tx, request)?;
+    let registered_close_key = state
+        .muse_glimmer
+        .then(|| {
+            crate::scheduler::think_budget_nudge::resolve_muse_glimmer_close_policy(
+                &state.tokenizer,
+                tools_active,
+                tool_choice.as_ref(),
+            )
+        })
+        .flatten()
+        .map(|policy| {
+            crate::scheduler::think_budget_nudge::register_request_channel_close(&request, policy)
+        });
+
+    if let Err(err) = try_admit_scheduler(&state.request_tx, request) {
+        if let Some(key) = registered_close_key {
+            crate::scheduler::think_budget_nudge::discard_request_channel_close_key(key);
+        }
+        return Err(err);
+    }
 
     let chunk_id = crate::openai::new_chunk_id();
     let model_name = state.model_name.clone();

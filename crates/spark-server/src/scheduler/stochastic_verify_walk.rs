@@ -267,6 +267,7 @@ pub(super) fn stochastic_seq_eligible(a: &ActiveSeq, ctx: &ThinkSpecCtx<'_>) -> 
         && a.top_logprobs.is_none()
         && a.output_tokens.len() >= a.min_tokens
         && super::think_nudge::forced_token(a).is_none()
+        && !super::think_budget_nudge::has_post_close_ban(a)
         && !super::decode_logits_seq::logits_fnv_requires_row()
         && !crate::dsv41::serving()
 }
@@ -335,10 +336,12 @@ fn content_mask(a: &ActiveSeq) -> Vec<u32> {
     if !a.think_ended {
         return Vec::new();
     }
-    [a.think_end_token, a.think_start_token]
+    let mut masked: Vec<u32> = [a.think_end_token, a.think_start_token]
         .into_iter()
         .flatten()
-        .collect()
+        .collect();
+    masked.extend(super::think_budget_nudge::post_close_banned_tokens(a));
+    masked
 }
 
 /// Widen `row` into `out` in place and apply `masked` in `O(masked.len())`.
@@ -624,6 +627,7 @@ pub(super) fn gumbel_thinking_accept(
                 a.consecutive_confident = run;
                 if force_end {
                     a.force_end_thinking = true;
+                    super::think_budget_nudge::ensure_channel_close_armed(a);
                 }
             }
 
@@ -634,12 +638,19 @@ pub(super) fn gumbel_thinking_accept(
                 f32_logits[tc_start as usize] = f32::NEG_INFINITY;
             }
 
-            // 4. Forced `</think>` when budget or F2 armed and outside code fence.
+            // 4. Forced `</think>` or multi-token channel close when budget or
+            // F2 armed and outside code fence.
             if super::think_budget_nudge::close_allowed(a)
                 && let Some(end_tok) = a.think_end_token
                 && (end_tok as usize) < vocab
             {
                 end_tok
+            } else if super::think_budget_nudge::close_allowed(a)
+                && a.think_end_token.is_none()
+                && let Some(forced_tok) = super::think_budget_nudge::forced_token(a)
+                && (forced_tok as usize) < vocab
+            {
+                forced_tok
             } else {
                 let params = a.sampling_params(a.temperature);
                 let seed = resolve_seq_gumbel_seed(a);

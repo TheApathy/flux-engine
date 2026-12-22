@@ -71,6 +71,8 @@ pub(super) struct PrefillInProgress {
     pub intervention_ledger: Option<crate::openai::SharedInterventionLedger>,
     /// Thinking-nudge config the request carried; becomes the sequence state.
     pub think_nudge: Option<std::sync::Arc<super::think_nudge::ThinkNudgeConfig>>,
+    /// Request-scoped multi-token channel-close policy (Muse Glimmer).
+    pub channel_close: super::think_budget_nudge::ChannelCloseState,
     /// Cooperative cancellation flag — see ActiveSeq for the contract.
     /// Propagated to ActiveSeq when this PrefillInProgress promotes.
     pub cancel_flag: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -327,6 +329,9 @@ pub(super) struct ActiveSeq {
     /// In-flight thinking-budget nudge (forced before the budget's forced
     /// `</think>`). See [`super::think_budget_nudge`].
     pub budget_nudge: Option<super::think_budget_nudge::BudgetNudge>,
+    /// Request-scoped multi-token channel-close policy and post-close header
+    /// guard (Muse Glimmer). See [`super::think_budget_nudge`].
+    pub channel_close: super::think_budget_nudge::ChannelCloseState,
     /// Why a server guard ended generation (`"watchdog"` or
     /// `"catastrophic_guard"`). `None` when the sequence ends on EOS, a stop
     /// token or its token budget. A set cause reports `finish_reason: "stop"`

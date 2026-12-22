@@ -83,6 +83,7 @@ pub(in crate::scheduler) struct SwappedSeq {
     /// Thinking-nudge state, moved intact across disk swap.
     pub think_nudge: Option<Box<crate::scheduler::think_nudge::ThinkNudgeState>>,
     pub budget_nudge: Option<crate::scheduler::think_budget_nudge::BudgetNudge>,
+    pub channel_close: crate::scheduler::think_budget_nudge::ChannelCloseState,
     pub timeout_at: Option<Instant>,
     /// Deadline that replaces `timeout_at` once the first token is emitted
     /// (request-lifecycle contract). None = keep `timeout_at`.

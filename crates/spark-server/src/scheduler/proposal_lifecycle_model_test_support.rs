@@ -404,6 +404,20 @@ impl Model for TestModel {
         }
         Ok(())
     }
+    fn edited_sum_exp(
+        &self,
+        _: DevicePtr,
+        edits: &[(u32, spark_runtime::sampler::f2_certify::PreF2Edit)],
+    ) -> Result<spark_runtime::sampler::f2_certify::SumExpStats> {
+        let row = self.host_logits.lock().unwrap();
+        anyhow::ensure!(!row.is_empty(), "unexpected edited_sum_exp");
+        let mut bf16 = vec![0u8; row.len() * 2];
+        for (i, v) in row.iter().enumerate() {
+            let bits = (v.to_bits() >> 16) as u16;
+            bf16[i * 2..i * 2 + 2].copy_from_slice(&bits.to_le_bytes());
+        }
+        Ok(spark_runtime::sampler::f2_certify::edited_sum_exp_reference(&bf16, edits))
+    }
     fn logits_buffer_ptr(&self) -> DevicePtr {
         DevicePtr::NULL
     }

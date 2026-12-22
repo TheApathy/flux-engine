@@ -514,6 +514,7 @@ pub(super) fn prune_dead_pending_requests(
             pending_prune_reason_with(&req, enqueued_at, now, retiring, queue_timeout)
         {
             let _ = take_pending_enqueued(&req);
+            super::think_budget_nudge::discard_request_channel_close(&req);
             notify_pruned_pending(req, reason);
             pruned += 1;
         } else {

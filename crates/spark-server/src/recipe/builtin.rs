@@ -536,7 +536,7 @@ mod tests {
         assert_eq!(args.tp_size, 4);
         assert_eq!(args.world_size, 4);
         assert_eq!(args.max_seq_len, 1_048_576);
-        assert_eq!(args.kv_cache_dtype, "fp8");
+        assert_eq!(args.effective_kv_cache_dtype(), "fp8");
         assert!(args.high_speed_swap);
         assert_eq!(args.kv_host_tier_gb, Some(256.0));
 
@@ -576,7 +576,7 @@ mod tests {
         let args = mg
             .serve_args(&Default::default())
             .expect("valid Muse-Glimmer-1.5-30B argv");
-        assert_eq!(args.kv_cache_dtype, "bf16");
+        assert_eq!(args.effective_kv_cache_dtype(), "bf16");
         assert_eq!(args.kernel_target.as_deref(), Some("muse-glimmer-1.5-30b"));
         assert!(args.dflash);
         assert_eq!(args.dflash_gamma, Some(15));
@@ -584,6 +584,21 @@ mod tests {
         let profile = crate::main_modules::model_profile::profile_for_recipe(mg)
             .expect("valid built-in profile")
             .expect("exact Muse-Glimmer-1.5-30B profile");
+        assert_eq!(profile.resident_gb, 34.0);
+        assert!(
+            !profile
+                .env
+                .contains_key("ATLAS_CUBLASLT_NVFP4_MERGED_GATEUP"),
+            "Muse Glimmer built-in recipe must not force unmodeled merged gate/up copies"
+        );
+        assert_eq!(
+            profile.env.get("ATLAS_MEM_FLOOR_MIB").map(String::as_str),
+            Some("6144")
+        );
+        assert_eq!(
+            profile.env.get("FLUX_MEM_FLOOR_MIB").map(String::as_str),
+            Some("6144")
+        );
         crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
             profile.env.get(name).cloned()
         })

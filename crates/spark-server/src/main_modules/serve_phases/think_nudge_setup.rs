@@ -111,8 +111,9 @@ pub(crate) fn configure_think_budget_nudge(
     let enabled = budget::parse_enabled(raw.as_deref())?;
     let qualified = supports_thinking && think_nudge::model_supported(target_model);
     if target_model == "muse-glimmer-1.5-30b" && supports_thinking {
-        let close_tail = crate::muse_glimmer::build_channel_close_tail(tokenizer)?;
-        let full: Option<std::sync::Arc<[u32]>> = if enabled && qualified {
+        let user_close_tail = crate::muse_glimmer::build_channel_close_tail(tokenizer)?;
+        let tool_open_tail = crate::muse_glimmer::build_tool_open_channel_close_tail(tokenizer)?;
+        let nudge_prefix: Option<std::sync::Arc<[u32]>> = if enabled && qualified {
             let mut nudge_forbidden = structural.to_vec();
             nudge_forbidden.extend_from_slice(&[
                 crate::muse_glimmer::EOM_ID,
@@ -121,27 +122,30 @@ pub(crate) fn configure_think_budget_nudge(
             ]);
             let nudge_ids =
                 budget::validate_tokens(tokenizer.encode(BUDGET_NUDGE_TEXT)?, &nudge_forbidden)?;
-            let mut combined = Vec::with_capacity(nudge_ids.len() + close_tail.len());
-            combined.extend_from_slice(&nudge_ids);
-            combined.extend_from_slice(&close_tail);
-            Some(std::sync::Arc::from(combined))
+            Some(nudge_ids)
         } else {
             None
         };
-        let close_tail_arc: std::sync::Arc<[u32]> = std::sync::Arc::from(close_tail);
+        let user_close_arc: std::sync::Arc<[u32]> = std::sync::Arc::from(user_close_tail);
+        let tool_open_arc: std::sync::Arc<[u32]> = std::sync::Arc::from(tool_open_tail);
         tracing::info!(
             enabled,
             qualified,
-            nudge_tokens = full.as_ref().map_or(0, |t| t.len()),
-            close_tail_tokens = close_tail_arc.len(),
+            nudge_prefix_tokens = nudge_prefix.as_ref().map_or(0, |t| t.len()),
+            user_close_tokens = user_close_arc.len(),
+            tool_open_close_tokens = tool_open_arc.len(),
             "Thinking-budget channel close (muse-glimmer): {}",
-            if full.is_some() {
-                "answer-now nudge + <|eom|><|start|>assistant to=user<|message|>"
+            if nudge_prefix.is_some() {
+                "answer-now nudge + request-aware <|eom|><|start|>assistant to[=user|=tool]<|message|>"
             } else {
-                "bare <|eom|><|start|>assistant to=user<|message|>"
+                "bare request-aware <|eom|><|start|>assistant to[=user|=tool]<|message|>"
             }
         );
-        budget::install_channel_close(full, close_tail_arc);
+        budget::install_channel_close_with_tool_open(
+            nudge_prefix,
+            user_close_arc,
+            Some(tool_open_arc),
+        );
         return Ok(());
     }
     let tokens = if enabled && qualified {

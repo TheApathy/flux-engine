@@ -270,7 +270,7 @@ fn build_switch_argv_attaches_drafter_and_preserves_process_flags() {
     assert_eq!(args.dflash_window_size, 2048);
     assert_eq!(args.dflash_quantization, "nvfp4");
     assert_eq!(args.mtp_vocab, 202_048);
-    assert_eq!(args.kv_cache_dtype, "bf16");
+    assert_eq!(args.effective_kv_cache_dtype(), "bf16");
     assert_eq!(args.port, 8899);
     assert!(args.no_tui);
     assert!(args.require_auth);
@@ -310,7 +310,22 @@ fn build_switch_argv_handles_no_drafter_deepseek_qwen4_overrides_and_missing_dra
     assert!(!ds_argv.iter().any(|a| a == "--dflash"));
     assert_eq!(ds_args.max_seq_len, 16384);
     assert_eq!(ds_args.max_batch_size, 2);
-    assert_eq!(ds_args.kv_cache_dtype, "bf16");
+    assert_eq!(ds_args.effective_kv_cache_dtype(), "bf16");
+
+    // DeepSeek default switch without explicit max_batch_size defaults to C=2 (not C=8).
+    let (ds_default_args, _) = super::build_switch_argv(
+        &host,
+        &super::SwitchSpec {
+            model: "/models/DeepSeek-V4.1-Flash-1214-QTIP-APEX-82G-V3".to_string(),
+            model_type: Some("deepseek_v41".to_string()),
+            drafter_path: None,
+            max_seq_len: None,
+            max_batch_size: None,
+            kv_cache_dtype: None,
+        },
+    )
+    .expect("deepseek default switch argv builds");
+    assert_eq!(ds_default_args.max_batch_size, 2);
 
     // Qwen4 family with drafter enables --qwen4-qsa, bf16 KV, and C=1 default batch size.
     let (q4_args, _) = super::build_switch_argv(
@@ -327,7 +342,7 @@ fn build_switch_argv_handles_no_drafter_deepseek_qwen4_overrides_and_missing_dra
     .expect("qwen4 switch argv builds");
     assert!(q4_args.dflash);
     assert!(q4_args.qwen4_qsa);
-    assert_eq!(q4_args.kv_cache_dtype, "bf16");
+    assert_eq!(q4_args.effective_kv_cache_dtype(), "bf16");
     assert_eq!(q4_args.max_batch_size, 1);
 
     // Nonexistent drafter path must fail synchronously before touching any state.
