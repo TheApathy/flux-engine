@@ -97,6 +97,45 @@ pub fn min_answer_runway(max_output_tokens: usize) -> usize {
         .max(1)
 }
 
+/// Whether `output_tokens_len` has entered the mandatory visible-answer runway
+/// (`>= max_output_tokens - min_answer_runway(max_output_tokens)`).
+#[must_use]
+fn answer_runway_exhausted(output_tokens_len: usize, max_output_tokens: usize) -> bool {
+    max_output_tokens > 0
+        && output_tokens_len
+            >= max_output_tokens.saturating_sub(min_answer_runway(max_output_tokens))
+}
+
+/// Single source of truth for whether thinking should arm `force_end_thinking`
+/// (and which effective budget to pass to `think_budget_nudge::arm_budget_close`).
+///
+/// - When an explicit `thinking_budget` is `Some(budget)`, thinking closes ONLY
+///   when `thinking_tokens >= budget` (never cut short by the default answer
+///   runway).
+/// - When `thinking_budget` is `None`, thinking closes once `output_tokens_len`
+///   reaches the reserved visible-answer runway (`max_output_tokens -
+///   min_answer_runway(max_output_tokens)`).
+///
+/// Shared by `emit_step`, `decode_logits_step`, `decode_logits_seq`,
+/// `device_topk_spec`, `think_spec_accept`, `stochastic_verify_walk`, and
+/// `spec_policy_accept` so plain decode and speculative verifiers cannot drift.
+#[must_use]
+pub fn thinking_close_due_budget(
+    thinking_tokens: u32,
+    thinking_budget: Option<u32>,
+    output_tokens_len: usize,
+    max_output_tokens: usize,
+) -> Option<u32> {
+    match thinking_budget {
+        Some(budget) if thinking_tokens >= budget => Some(budget),
+        Some(_) => None,
+        None if answer_runway_exhausted(output_tokens_len, max_output_tokens) => {
+            Some(thinking_tokens)
+        }
+        None => None,
+    }
+}
+
 /// Compute `hard_override` for [`should_inject_think_end`]: returns `true`
 /// either when thinking has overrun its budget by [`THINK_DEFER_BUDGET_FACTOR`]×
 /// ([`THINK_DEFER_ABS_CEILING`] when `None`), OR when `output_tokens_len` has
@@ -112,10 +151,7 @@ pub fn compute_think_defer_hard_override(
         Some(b) => thinking_tokens >= b.saturating_mul(THINK_DEFER_BUDGET_FACTOR),
         None => thinking_tokens >= THINK_DEFER_ABS_CEILING,
     };
-    let min_runway = min_answer_runway(max_output_tokens);
-    let runway_exhausted =
-        max_output_tokens > 0 && output_tokens_len >= max_output_tokens.saturating_sub(min_runway);
-    budget_overrun || runway_exhausted
+    budget_overrun || answer_runway_exhausted(output_tokens_len, max_output_tokens)
 }
 
 /// Boundary gate for the forced `</think>` injection. F2 / the

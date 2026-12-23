@@ -678,13 +678,17 @@ pub fn process_decode_logits(
                 // only activates on the first token of the `to=user` body.
                 let mut armed_budget_close_this_step =
                     super::think_budget_nudge::arm_post_eom_channel_open_if_needed(a, tok);
-                // Set force_end_thinking when budget exhausted (picked up next iteration)
-                if let Some(budget) = a.thinking_budget
-                    && a.thinking_tokens >= budget
-                    && !a.force_end_thinking
+                // Set force_end_thinking when budget (or unbounded runway) is exhausted
+                // (picked up next iteration; `tok` is pushed below, after phase bookkeeping).
+                if !a.force_end_thinking
+                    && let Some(effective_budget) = super::confidence::thinking_close_due_budget(
+                        a.thinking_tokens,
+                        a.thinking_budget,
+                        a.output_tokens.len().saturating_add(1),
+                        a.max_output_tokens,
+                    )
                 {
-                    // `tok` is pushed below, after the phase bookkeeping.
-                    super::think_budget_nudge::arm_budget_close(a, budget, 1);
+                    super::think_budget_nudge::arm_budget_close(a, effective_budget, 1);
                     armed_budget_close_this_step = true;
                 }
                 // Structural control-token attractor. Unlike the broad

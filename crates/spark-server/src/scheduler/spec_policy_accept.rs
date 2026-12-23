@@ -2036,15 +2036,16 @@ pub(super) fn dflash_thinking_rejection_accept_routed(
 
     for i in 0..verified.len() {
         let raw = verified[i];
-        let min_runway = super::confidence::min_answer_runway(a.max_output_tokens);
-        let runway_exhausted = a.max_output_tokens > 0
-            && a.output_tokens.len() >= a.max_output_tokens.saturating_sub(min_runway);
         if a.inside_thinking
             && !a.force_end_thinking
-            && a.thinking_budget.is_none()
-            && runway_exhausted
+            && let Some(effective_budget) = super::confidence::thinking_close_due_budget(
+                a.thinking_tokens,
+                a.thinking_budget,
+                a.output_tokens.len(),
+                a.max_output_tokens,
+            )
         {
-            super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
+            super::think_budget_nudge::arm_budget_close(a, effective_budget, 0);
         }
         super::think_budget_nudge::ensure_channel_close_armed(a);
 

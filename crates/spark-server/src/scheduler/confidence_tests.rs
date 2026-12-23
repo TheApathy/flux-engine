@@ -196,3 +196,30 @@ fn min_answer_runway_scales_cleanly_across_small_and_large_budgets() {
     assert_eq!(min_answer_runway(65536), 4096);
     assert_eq!(min_answer_runway(131072), 4096);
 }
+
+#[test]
+fn bug5_thinking_close_due_budget_ssot_explicit_budget_vs_runway() {
+    // Explicit budget Some(460) with max_output_tokens=512 (runway cutoff=256):
+    // must NOT fire at runway 256..=459, and MUST fire at 460.
+    assert_eq!(thinking_close_due_budget(256, Some(460), 256, 512), None);
+    assert_eq!(thinking_close_due_budget(459, Some(460), 459, 512), None);
+    assert_eq!(
+        thinking_close_due_budget(460, Some(460), 460, 512),
+        Some(460)
+    );
+
+    // Explicit budget Some(14) with max_output_tokens=16 (runway cutoff=8).
+    assert_eq!(thinking_close_due_budget(8, Some(14), 8, 16), None);
+    assert_eq!(thinking_close_due_budget(13, Some(14), 13, 16), None);
+    assert_eq!(thinking_close_due_budget(14, Some(14), 14, 16), Some(14));
+
+    // Explicit budget Some(0) fires immediately even at 0 tokens.
+    assert_eq!(thinking_close_due_budget(0, Some(0), 0, 512), Some(0));
+
+    // Unbounded thinking (None) closes at runway cutoff (512 - 256 = 256).
+    assert_eq!(thinking_close_due_budget(255, None, 255, 512), None);
+    assert_eq!(thinking_close_due_budget(256, None, 256, 512), Some(256));
+
+    // Zero max_output_tokens disables runway close when budget is None.
+    assert_eq!(thinking_close_due_budget(999, None, 999, 0), None);
+}

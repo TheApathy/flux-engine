@@ -220,19 +220,19 @@ pub(super) fn dflash_thinking_accept_routed(
     for i in 0..verified.len() {
         let raw = verified[i];
         // Mirror plain decode (`decode_logits_seq.rs`): arm forced `</think>`
-        // once `output_tokens` enters the reserved visible-answer runway when
-        // no explicit `thinking_budget` is set, BEFORE `f2_window_active` and
+        // via the shared budget/runway SSOT BEFORE `f2_window_active` and
         // `forced_injection_pending` run so fast-path greedy speculation
         // triggers `hard_override` identically to plain decode.
-        let min_runway = super::confidence::min_answer_runway(a.max_output_tokens);
-        let runway_exhausted = a.max_output_tokens > 0
-            && a.output_tokens.len() >= a.max_output_tokens.saturating_sub(min_runway);
         if a.inside_thinking
             && !a.force_end_thinking
-            && a.thinking_budget.is_none()
-            && runway_exhausted
+            && let Some(effective_budget) = super::confidence::thinking_close_due_budget(
+                a.thinking_tokens,
+                a.thinking_budget,
+                a.output_tokens.len(),
+                a.max_output_tokens,
+            )
         {
-            super::think_budget_nudge::arm_budget_close(a, a.thinking_tokens, 0);
+            super::think_budget_nudge::arm_budget_close(a, effective_budget, 0);
         }
         super::think_budget_nudge::ensure_channel_close_armed(a);
         let fast = seq_fast
@@ -445,12 +445,16 @@ pub(super) fn commit_thinking_token(
         a.thinking_tokens += 1;
         a.in_code_fence = toggle_code_fence(a.in_code_fence, tok, code_fence_token);
         let mut armed_budget_close_this_step = false;
-        if let Some(budget) = a.thinking_budget
-            && a.thinking_tokens >= budget
-            && !a.force_end_thinking
+        if !a.force_end_thinking
+            && let Some(effective_budget) = super::confidence::thinking_close_due_budget(
+                a.thinking_tokens,
+                a.thinking_budget,
+                a.output_tokens.len(),
+                a.max_output_tokens,
+            )
         {
             // A suppressed EOS is never pushed.
-            super::think_budget_nudge::arm_budget_close(a, budget, 0);
+            super::think_budget_nudge::arm_budget_close(a, effective_budget, 0);
             armed_budget_close_this_step = true;
         }
         if !armed_budget_close_this_step && super::think_budget_nudge::close_allowed(a) {

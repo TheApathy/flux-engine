@@ -964,15 +964,16 @@ fn emit_token_inner(
             );
         } else {
             a.thinking_tokens += 1;
-            let min_runway = super::confidence::min_answer_runway(a.max_output_tokens);
-            let runway_exhausted = a.max_output_tokens > 0
-                && a.output_tokens.len() >= a.max_output_tokens.saturating_sub(min_runway);
             let mut armed_budget_close_this_step =
                 super::think_budget_nudge::arm_post_eom_channel_open_if_needed(a, tok);
             if !a.force_end_thinking
-                && (a.thinking_budget.is_some_and(|b| a.thinking_tokens >= b) || runway_exhausted)
+                && let Some(effective_budget) = super::confidence::thinking_close_due_budget(
+                    a.thinking_tokens,
+                    a.thinking_budget,
+                    a.output_tokens.len(),
+                    a.max_output_tokens,
+                )
             {
-                let effective_budget = a.thinking_budget.unwrap_or(a.thinking_tokens);
                 super::think_budget_nudge::arm_budget_close(a, effective_budget, 0);
                 armed_budget_close_this_step = true;
             }
@@ -1476,5 +1477,145 @@ mod timeout_branch_tests {
         assert!(!a.require_tool_call);
         assert!(a.finished);
         assert_eq!(a.output_tokens.last(), Some(&eos));
+    }
+
+    #[test]
+    fn bug5_thinking_budget_and_runway_parity_between_speculative_and_plain() {
+        use super::super::confidence::min_answer_runway;
+        use super::super::decode_logits_seq::process_seq_sparse_logits;
+
+        const THINK_END: u32 = 29;
+        const BODY_TOK: u32 = 40;
+        const VOCAB: usize = 64;
+
+        let make_logits = || {
+            let mut v = vec![-8.0f32; VOCAB];
+            v[BODY_TOK as usize] = 12.0;
+            v
+        };
+        let make_thinking_seq = |budget: Option<u32>, max_output: usize| {
+            let mut a = active_seq(ResponseSink::Blocking(None), 0);
+            a.output_tokens.clear();
+            a.enable_thinking = true;
+            a.inside_thinking = true;
+            a.think_ended = false;
+            a.think_end_token = Some(THINK_END);
+            a.thinking_budget = budget;
+            a.max_output_tokens = max_output;
+            a.remaining = max_output;
+            a.temperature = 0.0;
+            a
+        };
+
+        // Disable budget-nudge tokens so armed close emits bare `</think>` deterministically.
+        super::super::think_budget_nudge::set_test_tokens(None);
+
+        // ── Case 1: budget = Some(460), max = 512 (min_answer_runway(512) = 256) ──
+        // Both speculative (`emit_token`) and plain (`process_seq_sparse_logits`)
+        // MUST NOT close early at runway 256, and MUST close at 460.
+        assert_eq!(min_answer_runway(512), 256);
+        let mut spec_460 = make_thinking_seq(Some(460), 512);
+        for step in 1..=459u32 {
+            emit_token(&mut spec_460, BODY_TOK, None);
+            assert!(
+                !spec_460.force_end_thinking,
+                "speculative emit_token must NOT arm force_end_thinking before budget=460 \
+                 (armed early at step={step}, output_len={})",
+                spec_460.output_tokens.len()
+            );
+        }
+        emit_token(&mut spec_460, BODY_TOK, None);
+        assert_eq!(spec_460.thinking_tokens, 460);
+        assert!(
+            spec_460.force_end_thinking,
+            "speculative emit_token must arm force_end_thinking at exact budget=460"
+        );
+
+        let mut plain_460 = make_thinking_seq(Some(460), 512);
+        plain_460.output_tokens = vec![BODY_TOK; 256];
+        plain_460.thinking_tokens = 256;
+        let (tok_at_256, _) = process_seq_sparse_logits(
+            &mut plain_460,
+            make_logits(),
+            None,
+            Some(THINK_END),
+            None,
+            &[],
+            false,
+        );
+        assert!(!plain_460.force_end_thinking);
+        assert_eq!(tok_at_256, BODY_TOK);
+
+        // At thinking_tokens == 460 (budget reached), plain path arms and closes with </think>.
+        plain_460.output_tokens = vec![BODY_TOK; 460];
+        plain_460.thinking_tokens = 460;
+        let (tok_at_460, _) = process_seq_sparse_logits(
+            &mut plain_460,
+            make_logits(),
+            None,
+            Some(THINK_END),
+            None,
+            &[],
+            false,
+        );
+        assert!(plain_460.force_end_thinking);
+        assert_eq!(tok_at_460, THINK_END);
+
+        // ── Case 2: budget = None, max = 512 ──
+        // Both speculative and plain paths MUST still close at runway 512 - 256 = 256.
+        let mut spec_none = make_thinking_seq(None, 512);
+        for _ in 1..=255u32 {
+            emit_token(&mut spec_none, BODY_TOK, None);
+            assert!(!spec_none.force_end_thinking);
+        }
+        emit_token(&mut spec_none, BODY_TOK, None);
+        assert_eq!(spec_none.output_tokens.len(), 256);
+        assert!(
+            spec_none.force_end_thinking,
+            "speculative emit_token with budget=None must arm at runway cutoff 256"
+        );
+
+        let mut plain_none = make_thinking_seq(None, 512);
+        plain_none.output_tokens = vec![BODY_TOK; 255];
+        plain_none.thinking_tokens = 255;
+        let (tok_255, _) = process_seq_sparse_logits(
+            &mut plain_none,
+            make_logits(),
+            None,
+            Some(THINK_END),
+            None,
+            &[],
+            false,
+        );
+        assert!(!plain_none.force_end_thinking);
+        assert_eq!(tok_255, BODY_TOK);
+
+        plain_none.output_tokens.push(BODY_TOK);
+        plain_none.thinking_tokens = 256;
+        let (tok_256, _) = process_seq_sparse_logits(
+            &mut plain_none,
+            make_logits(),
+            None,
+            Some(THINK_END),
+            None,
+            &[],
+            false,
+        );
+        assert!(plain_none.force_end_thinking);
+        assert_eq!(tok_256, THINK_END);
+
+        // ── Case 3: exact #0585/#0587 repro: budget = Some(14), max = 16 (runway = 8) ──
+        assert_eq!(min_answer_runway(16), 8);
+        let mut spec_14 = make_thinking_seq(Some(14), 16);
+        for step in 1..=13u32 {
+            emit_token(&mut spec_14, BODY_TOK, None);
+            assert!(
+                !spec_14.force_end_thinking,
+                "budget=14 max=16 must not close early at step={step}"
+            );
+        }
+        emit_token(&mut spec_14, BODY_TOK, None);
+        assert_eq!(spec_14.thinking_tokens, 14);
+        assert!(spec_14.force_end_thinking);
     }
 }
