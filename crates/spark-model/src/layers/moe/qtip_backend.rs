@@ -34,7 +34,7 @@ use super::{MoeLayer, ops};
 use crate::layer::ForwardContext;
 
 /// Environment variable pointing to the directory containing the QTIP MoE sidecar `.bin` files.
-pub(crate) const QTIP_MOE_DIR_ENV: &str = "ATLAS_QWEN4_QTIP_MOE_DIR";
+pub const QTIP_MOE_DIR_ENV: &str = "ATLAS_QWEN4_QTIP_MOE_DIR";
 /// Optional comma-separated list of layer indices (or inclusive `a-b` ranges) to keep
 /// in native NVFP4 instead of loading QTIP 3.25-bpw routed experts (e.g. `0-3,39`).
 pub(crate) const QTIP_SKIP_LAYERS_ENV: &str = "ATLAS_QWEN4_QTIP_SKIP_LAYERS";
@@ -42,9 +42,9 @@ pub(crate) const QTIP_SKIP_LAYERS_ENV: &str = "ATLAS_QWEN4_QTIP_SKIP_LAYERS";
 /// `W4A8` prefill (`M > 64`) while routing decode/verify (`M <= 64`) through QTIP.
 pub(crate) const QTIP_DECODE_ONLY_ENV: &str = "ATLAS_QWEN4_QTIP_DECODE_ONLY";
 /// Canonical W13 (`gate_up_proj`) sidecar filename inside `ATLAS_QWEN4_QTIP_MOE_DIR`.
-pub(crate) const QTIP_W13_FILENAME: &str = "q4_qtip_w13_optA_tp1.bin";
+pub const QTIP_W13_FILENAME: &str = "q4_qtip_w13_optA_tp1.bin";
 /// Canonical W2 (`down_proj`) sidecar filename inside `ATLAS_QWEN4_QTIP_MOE_DIR`.
-pub(crate) const QTIP_W2_FILENAME: &str = "q4_qtip_w2_353b_tp1.bin";
+pub const QTIP_W2_FILENAME: &str = "q4_qtip_w2_353b_tp1.bin";
 /// Native safetensors tensor name for the 1-KB `HYB-2048` `__half2` LUT (`[1024]` `U8`).
 pub(crate) const QTIP_LUT_TENSOR_NAME: &str = "qtip.hyb2048_lut";
 /// Per-layer native safetensors tensor name for routed `W13_q` (`U8`).
@@ -329,7 +329,7 @@ pub(crate) fn qtip_w2_file_path(dir: &Path) -> PathBuf {
 
 /// Returns `true` when both canonical QTIP sidecar `.bin` files exist under `dir`.
 #[must_use]
-pub(crate) fn qtip_sidecar_files_present(dir: &Path) -> bool {
+pub fn qtip_sidecar_files_present(dir: &Path) -> bool {
     qtip_w13_file_path(dir).is_file() && qtip_w2_file_path(dir).is_file()
 }
 

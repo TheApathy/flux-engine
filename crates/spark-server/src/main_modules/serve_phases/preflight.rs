@@ -1833,6 +1833,54 @@ pub(in crate::main_modules) fn validate_w4a4_decode_sk3_startup_with_env(
     Ok(())
 }
 
+/// Fail closed before GPU init and weight loading when a Qwen4 MoE launch sets
+/// `ATLAS_QWEN4_QTIP_MOE_DIR` (or `FLUX_QWEN4_QTIP_MOE_DIR`) to a directory
+/// that does not exist or is missing either canonical QTIP sidecar `.bin` file.
+pub(in crate::main_modules) fn validate_qtip_sidecar_startup(config: &ModelConfig) -> Result<()> {
+    validate_qtip_sidecar_startup_with_env(
+        config,
+        &|key| std::env::var(key).ok(),
+        &spark_model::layers::moe::qtip_sidecar_files_present,
+    )
+}
+
+/// Pure env- and filesystem-injected variant of [`validate_qtip_sidecar_startup`]
+/// shared by startup preflight, `/switch` preflight, and deterministic unit tests.
+pub(in crate::main_modules) fn validate_qtip_sidecar_startup_with_env(
+    config: &ModelConfig,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+    sidecar_present: &dyn Fn(&std::path::Path) -> bool,
+) -> Result<()> {
+    if !config.is_qwen4_exp() || config.num_experts == 0 {
+        return Ok(());
+    }
+    let atlas_key = spark_model::layers::moe::QTIP_MOE_DIR_ENV;
+    let flux_key = "FLUX_QWEN4_QTIP_MOE_DIR";
+    let configured = env_lookup(atlas_key)
+        .filter(|v| !v.trim().is_empty())
+        .map(|v| (atlas_key, v))
+        .or_else(|| {
+            env_lookup(flux_key)
+                .filter(|v| !v.trim().is_empty())
+                .map(|v| (flux_key, v))
+        });
+    let Some((key, raw_dir)) = configured else {
+        return Ok(());
+    };
+    let dir = raw_dir.trim();
+    let path = std::path::Path::new(dir);
+    if !sidecar_present(path) {
+        anyhow::bail!(
+            "{key}={dir} is missing required QTIP MoE sidecar files ({} and/or {}) — \
+             refusing startup before weight load. Mount or generate the QTIP sidecar \
+             directory or unset {key}.",
+            spark_model::layers::moe::QTIP_W13_FILENAME,
+            spark_model::layers::moe::QTIP_W2_FILENAME,
+        );
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod dflash_preflight_shape_tests {
     use super::{MIB, dflash_batched_proposer_state_bytes, speculative_cuda_headroom};
@@ -2475,5 +2523,106 @@ mod discrete_preflight_tests {
                 "unexpected error: {err:#}"
             );
         }
+    }
+
+    #[test]
+    fn qtip_sidecar_startup_refuses_missing_dir_or_files_before_weight_load() {
+        let mut qwen4_moe = ModelConfig::qwen3_next_80b_nvfp4();
+        qwen4_moe.model_type = "qwen4_exp".to_string();
+        qwen4_moe.num_experts = 256;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let missing_dir = tmp.path().join("does-not-exist");
+        let partial_dir = tmp.path().join("partial-sidecar");
+        let complete_dir = tmp.path().join("complete-sidecar");
+        std::fs::create_dir_all(&partial_dir).expect("mkdir partial");
+        std::fs::write(
+            partial_dir.join(spark_model::layers::moe::QTIP_W13_FILENAME),
+            b"",
+        )
+        .expect("write partial w13");
+        std::fs::create_dir_all(&complete_dir).expect("mkdir complete");
+        std::fs::write(
+            complete_dir.join(spark_model::layers::moe::QTIP_W13_FILENAME),
+            b"",
+        )
+        .expect("write complete w13");
+        std::fs::write(
+            complete_dir.join(spark_model::layers::moe::QTIP_W2_FILENAME),
+            b"",
+        )
+        .expect("write complete w2");
+
+        let env_of = |pairs: &[(&str, String)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.clone()))
+                .collect()
+        };
+
+        // 1. Unset / empty -> allowed.
+        let empty = env_of(&[]);
+        super::validate_qtip_sidecar_startup_with_env(
+            &qwen4_moe,
+            &|k| empty.get(k).cloned(),
+            &spark_model::layers::moe::qtip_sidecar_files_present,
+        )
+        .expect("unset QTIP dir must pass");
+
+        // 2. Both ATLAS_ and FLUX_ env names fail clearly on missing dir or partial dir,
+        //    and pass when both canonical .bin files are present.
+        for key in [
+            spark_model::layers::moe::QTIP_MOE_DIR_ENV,
+            "FLUX_QWEN4_QTIP_MOE_DIR",
+        ] {
+            let e_missing = env_of(&[(key, missing_dir.display().to_string())]);
+            let err = super::validate_qtip_sidecar_startup_with_env(
+                &qwen4_moe,
+                &|k| e_missing.get(k).cloned(),
+                &spark_model::layers::moe::qtip_sidecar_files_present,
+            )
+            .expect_err(&format!("{key} pointing to missing dir must fail"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(key)
+                    && msg.contains(spark_model::layers::moe::QTIP_W13_FILENAME)
+                    && msg.contains(spark_model::layers::moe::QTIP_W2_FILENAME),
+                "unexpected missing-dir error for {key}: {msg}"
+            );
+
+            let e_partial = env_of(&[(key, partial_dir.display().to_string())]);
+            let err = super::validate_qtip_sidecar_startup_with_env(
+                &qwen4_moe,
+                &|k| e_partial.get(k).cloned(),
+                &spark_model::layers::moe::qtip_sidecar_files_present,
+            )
+            .expect_err(&format!("{key} pointing to partial dir must fail"));
+            assert!(
+                format!("{err:#}").contains(spark_model::layers::moe::QTIP_W2_FILENAME),
+                "unexpected partial-dir error for {key}: {err:#}"
+            );
+
+            let e_complete = env_of(&[(key, complete_dir.display().to_string())]);
+            super::validate_qtip_sidecar_startup_with_env(
+                &qwen4_moe,
+                &|k| e_complete.get(k).cloned(),
+                &spark_model::layers::moe::qtip_sidecar_files_present,
+            )
+            .unwrap_or_else(|e| panic!("{key} with complete sidecar must pass: {e:#}"));
+        }
+
+        // 3. Non-Qwen4-MoE model ignores QTIP MoE sidecar env.
+        let mut dense = qwen4_moe;
+        dense.num_experts = 0;
+        let e_missing = env_of(&[(
+            spark_model::layers::moe::QTIP_MOE_DIR_ENV,
+            missing_dir.display().to_string(),
+        )]);
+        super::validate_qtip_sidecar_startup_with_env(
+            &dense,
+            &|k| e_missing.get(k).cloned(),
+            &spark_model::layers::moe::qtip_sidecar_files_present,
+        )
+        .expect("dense non-MoE model must ignore QTIP MoE sidecar dir");
     }
 }

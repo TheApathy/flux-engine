@@ -589,6 +589,7 @@ pub(crate) fn load_model(
     )
     .map_err(anyhow::Error::msg)?;
     serve_phases::validate_w4a4_decode_sk3_startup(&args)?;
+    serve_phases::validate_qtip_sidecar_startup(&config)?;
 
     // Start pure-CPU tokenizer loading, vocab mask classification, and XGrammar
     // construction in the background before CUDA init and NVMe weight loading so

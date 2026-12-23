@@ -719,14 +719,14 @@ def resolve_hf_or_model_dir(path: Path) -> Tuple[Path, Optional[str]]:
 def is_drafter_dir(path: Path, cfg: Optional[Dict[str, Any]] = None) -> bool:
     eff_path, disp = resolve_hf_or_model_dir(path)
     name_l = (disp or path.name).lower()
-    if any(k in name_l for k in ("dflash", "drafter", "eagle", "medusa", "inferact-mtp")):
+    if any(k in name_l for k in ("dflash", "dspark16", "drafter", "eagle", "medusa", "inferact-mtp")):
         return True
     cfg = cfg if cfg is not None else _read_json(eff_path / "config.json")
     tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
     merged = {**tcfg, **cfg}
     mt = str(merged.get("model_type", "")).lower()
     archs = " ".join(merged.get("architectures", []) or []).lower()
-    if any(k in mt or k in archs for k in ("dflash", "drafter", "eagle")):
+    if any(k in mt or k in archs for k in ("dflash", "dspark16", "drafter", "eagle")):
         return True
     if "dflash_config" in merged or ("block_size" in merged and int(merged.get("num_hidden_layers", 99)) <= 10):
         return True
@@ -839,6 +839,84 @@ def detect_quantization(model_dir: Path, cfg: Dict[str, Any], display_name: str 
 def _is_dflash2_drafter(cfg: Dict[str, Any]) -> bool:
     archs = " ".join(cfg.get("architectures", []) or []).lower()
     return "dflash2" in archs
+
+
+def _is_dspark16_drafter(cfg: Dict[str, Any], path: Optional[Path] = None) -> bool:
+    """Match a Q4-DSpark-16 drafter checkpoint (`aldrise_q4_dspark16`, block_size=16)."""
+    tcfg = cfg.get("text_config") if isinstance(cfg.get("text_config"), dict) else {}
+    merged = {**tcfg, **cfg}
+    mt = str(merged.get("model_type", "")).lower()
+    archs = " ".join(merged.get("architectures", []) or []).lower()
+    if mt == "aldrise_q4_dspark16" or "dspark16" in mt or "dspark16" in archs:
+        return True
+    if not mt and not archs and path is not None and "dspark16" in path.name.lower():
+        return True
+    return False
+
+
+def find_dspark16_drafter(
+    model_dir: Path,
+    target_hidden_size: int = 2048,
+    target_num_layers: int = 40,
+) -> Optional[Path]:
+    """Locate a Q4-DSpark-16 drafter companion next to `model_dir` or under standard model roots."""
+    search_roots = [model_dir.parent]
+    if model_dir.parent.name == "snapshots" and _safe_is_dir(model_dir.parent.parent.parent):
+        search_roots.append(model_dir.parent.parent.parent)
+    for r in ("/models", "/workspace/models", "/opt/flux/models", "/root/.cache/huggingface/hub"):
+        rp = Path(r)
+        if _safe_is_dir(rp) and rp not in search_roots:
+            search_roots.append(rp)
+
+    matches: List[Tuple[str, Path]] = []
+    seen_dirs = set()
+
+    def _check_candidate(cand: Path) -> None:
+        if not _safe_is_dir(cand):
+            return
+        c_dir, _ = resolve_hf_or_model_dir(cand)
+        if c_dir == model_dir or str(c_dir) in seen_dirs:
+            return
+        seen_dirs.add(str(c_dir))
+        st = [s for s in c_dir.glob("*.safetensors") if _safe_exists(s)]
+        if not st:
+            return
+        d_cfg = _read_json(c_dir / "config.json")
+        d_tcfg = d_cfg.get("text_config") if isinstance(d_cfg.get("text_config"), dict) else {}
+        d_merged = {**d_tcfg, **d_cfg}
+        if not _is_dspark16_drafter(d_merged, c_dir):
+            return
+        d_hidden = int(d_merged.get("hidden_size") or 0)
+        if target_hidden_size > 0 and d_hidden > 0 and d_hidden != target_hidden_size:
+            return
+        dflash_cfg = d_merged.get("dflash_config") or {}
+        t_layers = dflash_cfg.get("target_layer_ids") or []
+        if t_layers and target_num_layers > 0 and max(t_layers) >= target_num_layers:
+            return
+        matches.append((c_dir.name, c_dir))
+
+    for sroot in search_roots:
+        try:
+            for child in sorted(sroot.iterdir()):
+                try:
+                    if not _safe_is_dir(child) or child.name.startswith("."):
+                        continue
+                    eff_c, _ = resolve_hf_or_model_dir(child)
+                    if _safe_exists(eff_c / "config.json") or list(eff_c.glob("*.safetensors")):
+                        _check_candidate(child)
+                    else:
+                        for subchild in sorted(child.iterdir()):
+                            if _safe_is_dir(subchild):
+                                _check_candidate(subchild)
+                except Exception:
+                    continue
+        except Exception:
+            continue
+
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0])
+    return matches[0][1]
 
 
 def _is_qualified_qwen4_dflash2(cfg: Dict[str, Any], kernel_target: str = "qwen3.8-flash-next") -> bool:
@@ -3501,6 +3579,318 @@ def _cli_bool_flag_enabled(args: List[str], flag: str) -> bool:
     return enabled
 
 
+def _load_recipe_env_required(recipe_filename: str, *, mode_label: str) -> Dict[str, str]:
+    if _find_recipe_path(recipe_filename) is None:
+        raise ValueError(
+            f"Mode {mode_label!r} requires recipe {recipe_filename!r}, which could not be found"
+        )
+    return _load_recipe_env(recipe_filename)
+
+
+def _merge_extra_cli_args(cmd: List[str], extra_args: List[str]) -> None:
+    """Merge user-supplied `--flag val` / `--flag=val` overrides into `cmd`."""
+    bool_flags = SERVER_BOOL_FLAGS
+    ei = 0
+    while ei < len(extra_args):
+        arg = extra_args[ei]
+        if arg.startswith("--"):
+            if "=" in arg:
+                flag_name, flag_val = arg.split("=", 1)
+                if flag_name in cmd:
+                    idx = cmd.index(flag_name)
+                    if idx + 1 < len(cmd) and not cmd[idx + 1].startswith("-"):
+                        cmd[idx + 1] = flag_val
+                    else:
+                        cmd[idx] = arg
+                else:
+                    cmd.append(arg)
+                ei += 1
+            elif _passthrough_arity(extra_args, ei) == 1:
+                if arg in cmd:
+                    idx = cmd.index(arg)
+                    if (
+                        arg in bool_flags
+                        and idx + 1 < len(cmd)
+                        and cmd[idx + 1].lower() in _BOOL_LITERALS
+                    ):
+                        cmd[idx + 1] = "true"
+                else:
+                    cmd.append(arg)
+                ei += 1
+            else:
+                flag_val = extra_args[ei + 1]
+                if arg in cmd:
+                    idx = cmd.index(arg)
+                    has_value_slot = idx + 1 < len(cmd) and not cmd[idx + 1].startswith("--")
+                    if has_value_slot:
+                        cmd[idx + 1] = flag_val
+                    elif arg in bool_flags and flag_val.lower() in _BOOL_LITERALS:
+                        if flag_val.lower() == "false":
+                            del cmd[idx]
+                    else:
+                        cmd.insert(idx + 1, flag_val)
+                elif arg in bool_flags and flag_val.lower() in _BOOL_LITERALS:
+                    if flag_val.lower() == "true" or arg == "--enable-prefix-caching":
+                        cmd.extend([arg, flag_val] if arg == "--enable-prefix-caching" else [arg])
+                else:
+                    cmd.extend([arg, flag_val])
+                ei += 2
+        else:
+            cmd.append(arg)
+            ei += 1
+
+
+def _build_qtip_dspark16_launch_plan(
+    model_info: Dict[str, Any],
+    recipe: Dict[str, Any],
+    hw: Dict[str, Any],
+    extra_args: List[str],
+    user_recipe_env: Dict[str, str],
+    custom_env: Optional[Dict[str, str]],
+) -> Dict[str, Any]:
+    kt = model_info["kernel_target"]
+    if kt != "qwen4-35b-a3b":
+        raise ValueError(
+            f"Mode 'qtip-dspark16' is only supported for kernel target 'qwen4-35b-a3b' (got {kt!r})"
+        )
+
+    rec_name = str(recipe.get("recipe_file") or "flux-qwen4-35b-qtip-dspark16.env")
+    recipe_env = _load_recipe_env_required(rec_name, mode_label="qtip-dspark16")
+    if not recipe_env:
+        raise ValueError(
+            f"Mode 'qtip-dspark16' failed to load any settings from recipe {rec_name!r}"
+        )
+
+    def _override(key: str) -> Optional[str]:
+        if custom_env and key in custom_env:
+            return str(custom_env[key])
+        if key in os.environ:
+            return str(os.environ[key])
+        if key in user_recipe_env:
+            return str(user_recipe_env[key])
+        return None
+
+    model_dir = Path(model_info["path"])
+    draft_raw = (
+        _override("FLUX_DRAFT_MODEL")
+        or _override("FLUX_DRAFTER_PATH")
+        or _override("FLUX_MTP_PATH")
+        or ""
+    ).strip()
+    dspark_path: Optional[Path] = None
+    if draft_raw:
+        if draft_raw.lower() in ("none", "off", "0", "false"):
+            raise ValueError(
+                "Mode 'qtip-dspark16' requires a Q4-DSpark-16 drafter checkpoint and cannot disable speculation"
+            )
+        for cand_p in (
+            Path(draft_raw),
+            Path("/models") / draft_raw,
+            model_dir.parent / draft_raw,
+            Path("/opt/flux/models") / draft_raw,
+            Path("/opt/flux/models") / Path(draft_raw).name,
+        ):
+            if _safe_exists(cand_p):
+                p, _ = resolve_hf_or_model_dir(cand_p)
+                if _safe_is_dir(p):
+                    dspark_path = p
+                    break
+        if dspark_path is None:
+            raise ValueError(
+                f"Mode 'qtip-dspark16' could not find requested drafter FLUX_DRAFT_MODEL={draft_raw!r}"
+            )
+    else:
+        existing_spec = model_info.get("speculative") or {}
+        existing_drafter = existing_spec.get("drafter_path")
+        if existing_drafter:
+            ep = Path(str(existing_drafter))
+            if _safe_is_dir(ep) and _is_dspark16_drafter(_read_json(ep / "config.json"), ep):
+                dspark_path = ep
+        if dspark_path is None:
+            dspark_path = find_dspark16_drafter(
+                model_dir,
+                int(model_info.get("hidden_size") or 2048),
+                int(model_info.get("num_layers") or 40),
+            )
+        if dspark_path is None:
+            raise ValueError(
+                "Mode 'qtip-dspark16' requires a Q4-DSpark-16 drafter checkpoint "
+                "(model_type='aldrise_q4_dspark16', e.g. Qwen4-35B-A3B-DSpark16), "
+                "but none was found. Refusing to fall back to DFlash2 or native MTP; "
+                "mount Qwen4-35B-A3B-DSpark16 or set FLUX_DRAFT_MODEL."
+            )
+
+    env_vars: Dict[str, str] = {
+        "CUDA_MODULE_LOADING": "LAZY",
+        "NCCL_P2P_DISABLE": "0",
+        "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
+    }
+    env_vars.update(recipe_env)
+
+    def _apply_operator_overrides(src: Dict[str, str]) -> None:
+        for k, v in src.items():
+            if not k.startswith(("ATLAS_", "FLUX_")) or k in _FLUX_META_ENV_KEYS:
+                continue
+            sv = str(v)
+            env_vars[k] = sv
+            if k.startswith("FLUX_"):
+                atlas_k = "ATLAS_" + k[len("FLUX_"):]
+                if atlas_k not in src:
+                    env_vars[atlas_k] = sv
+            elif k.startswith("ATLAS_"):
+                flux_k = "FLUX_" + k[len("ATLAS_"):]
+                if flux_k in env_vars and flux_k not in src:
+                    env_vars[flux_k] = sv
+
+    _apply_operator_overrides(user_recipe_env)
+    _apply_operator_overrides(dict(os.environ))
+    if custom_env:
+        _apply_operator_overrides(custom_env)
+
+    host = (_override("FLUX_HOST") or "0.0.0.0").strip()
+    port = int((_override("FLUX_PORT") or "8888").strip())
+    gpu_mem_util = (_override("FLUX_GPU_MEMORY_UTILIZATION") or "0.85").strip()
+    kv_cache_dtype = (_override("FLUX_KV_CACHE_DTYPE") or "bf16").strip().lower()
+    max_seq_len = int((_override("FLUX_MAX_SEQ_LEN") or "270336").strip())
+    kv_pool_tokens = int((_override("FLUX_KV_POOL_TOKENS") or "393216").strip())
+    max_prefill_tokens = int((_override("FLUX_MAX_PREFILL_TOKENS") or "16384").strip())
+    concurrency = int((_override("FLUX_CONCURRENCY") or "8").strip())
+    decode_gap_target_ms = int((_override("FLUX_DECODE_GAP_TARGET_MS") or "1400").strip())
+    oom_guard_mb = (_override("FLUX_OOM_GUARD_MB") or "6144").strip()
+    request_timeout = int((_override("FLUX_REQUEST_TIMEOUT") or str(recipe.get("request_timeout", 1800))).strip())
+    prefix_override = _override("FLUX_PREFIX_CACHE")
+    enable_prefix_cache = True if prefix_override is None else prefix_override.strip().lower() in ("1", "true", "yes")
+    ssm_cache_slots = int((_override("FLUX_SSM_CACHE_SLOTS") or ("16" if enable_prefix_cache else "0")).strip())
+    ssm_checkpoint_interval = int((_override("FLUX_SSM_CHECKPOINT_INTERVAL") or "0").strip())
+    tool_call_parser = (_override("FLUX_TOOL_CALL_PARSER") or "qwen3_coder").strip()
+    tool_max_tokens = int((_override("FLUX_TOOL_MAX_TOKENS") or str(max(65536, max_seq_len))).strip())
+    gamma_override_raw = (_override("FLUX_GAMMA") or "").strip()
+    gamma_raw = (gamma_override_raw or env_vars.get("ATLAS_DFLASH_DRAFT_CAP") or "15").strip()
+    eff_gamma = int(gamma_raw) if gamma_raw.isdigit() and int(gamma_raw) > 0 else 15
+    if gamma_override_raw.isdigit() and int(gamma_override_raw) > 0:
+        env_vars["ATLAS_DFLASH_DRAFT_CAP"] = str(eff_gamma)
+    dflash_quant = (
+        _override("ATLAS_DFLASH_QUANTIZATION")
+        or _override("FLUX_DFLASH_QUANTIZATION")
+        or env_vars.get("ATLAS_DFLASH_QUANTIZATION")
+        or "nvfp4"
+    ).strip()
+    mtp_vocab = (_override("FLUX_MTP_VOCAB") or _override("ATLAS_MTP_VOCAB") or "0").strip()
+
+    bin_path = model_info["selected_binary"]
+    bin_name = Path(bin_path).name
+    supports_no_tui = bin_name in ("flux-server-real", "flux-server", "flux-server-universal")
+    supports_simhash = bin_name in ("flux-server-real", "flux-server", "flux-server-qwen38-27b")
+    interactive_tui_allowed = (
+        sys.stdout.isatty()
+        and sys.stdin.isatty()
+        and os.environ.get("FLUX_NO_TUI", "0") != "1"
+        and os.environ.get("ATLAS_NO_TUI", "0") != "1"
+        and "--no-tui" not in extra_args
+        and os.environ.get("TERM", "dumb") != "dumb"
+    )
+
+    cmd = [bin_path, "serve"]
+    if supports_no_tui and not interactive_tui_allowed:
+        cmd.append("--no-tui")
+    cmd.extend([
+        "--bind", host,
+        "--port", str(port),
+        "--model-from-path", model_info["path"],
+        "--model-name", os.environ.get("FLUX_MODEL_NAME", model_info["name"]),
+        "--kernel-target", kt,
+        "--gpu-memory-utilization", gpu_mem_util,
+        "--kv-cache-dtype", kv_cache_dtype,
+        "--block-size", "16",
+        "--max-seq-len", str(max_seq_len),
+        "--kv-pool-tokens", str(kv_pool_tokens),
+        "--max-prefill-tokens", str(max_prefill_tokens),
+        "--decode-gap-target-ms", str(decode_gap_target_ms),
+        "--max-batch-size", str(concurrency),
+        "--max-num-seqs", str(concurrency),
+        "--ssm-cache-slots", str(ssm_cache_slots),
+        "--ssm-checkpoint-interval", str(ssm_checkpoint_interval),
+        "--oom-guard-mb", oom_guard_mb,
+        "--request-timeout", str(request_timeout),
+        "--swap-space-gb", "0",
+    ])
+    if supports_simhash:
+        cmd.append("--disable-simhash-watchdog")
+    cmd.extend([
+        "--enable-prefix-caching", "true" if enable_prefix_cache else "false",
+    ])
+    if enable_prefix_cache:
+        cmd.append("--experimental-dflash-prefix-caching")
+    cmd.extend([
+        "--tool-call-parser", tool_call_parser,
+        "--tool-max-tokens", str(tool_max_tokens),
+        "--qwen4-qsa",
+        "--dflash",
+        "--draft-model", str(dspark_path),
+        "--dflash-gamma", str(eff_gamma),
+        "--dflash-quantization", dflash_quant,
+        "--mtp-vocab", mtp_vocab,
+    ])
+    _merge_extra_cli_args(cmd, extra_args)
+
+    model_info["speculative"] = {
+        "mode": "dflash",
+        "drafter_path": str(dspark_path),
+        "drafter_name": dspark_path.name,
+        "block_size": 16,
+        "gamma": eff_gamma,
+        "ddtree_max_nodes": eff_gamma + 1,
+    }
+    launch_warnings: List[str] = list(model_info.get("launch_warnings") or [])
+    dflash_lookup = _apply_dflash_lookup(env_vars, True, launch_warnings, custom_env)
+    profile_budget = model_info.get("max_thinking_budget", MODEL_PROFILE_THINKING_BUDGETS.get(kt))
+    effective_thinking_budget = int(profile_budget) if profile_budget is not None else None
+    thinking_budget_source = "model_profile" if profile_budget is not None else "unspecified"
+    profile_default = MODEL_PROFILE_DEFAULT_MAX_TOKENS.get(kt)
+    default_max_tokens = min(profile_default, max_seq_len) if profile_default else None
+    default_max_tokens_source = "model_profile" if default_max_tokens else "unspecified"
+    cpu_affinity_raw = str(_override("FLUX_CPU_AFFINITY") or "").strip()
+    cpu_affinity = _parse_cpu_affinity(cpu_affinity_raw) if cpu_affinity_raw else []
+
+    return {
+        "mode": "qtip-dspark16",
+        "mode_summary": recipe["summary"],
+        "recipe_file": rec_name,
+        "binary": bin_path,
+        "kernel_target": kt,
+        "hardware_topology": hw,
+        "container_image": recommended_container_image(hw),
+        "host": host,
+        "port": port,
+        "concurrency": concurrency,
+        "max_seq_len": max_seq_len,
+        "max_prefill_tokens": max_prefill_tokens,
+        "request_timeout": request_timeout,
+        "kv_cache_dtype": kv_cache_dtype,
+        "gpu_memory_utilization": float(gpu_mem_util) if gpu_mem_util.replace(".", "", 1).isdigit() else gpu_mem_util,
+        "speculative_enabled": True,
+        "dflash_lookup": dflash_lookup,
+        "ple_ram_stage": None,
+        "prefix_caching": enable_prefix_cache,
+        "ssm_cache_slots": ssm_cache_slots,
+        "tool_call_parser": tool_call_parser,
+        "tool_max_tokens": tool_max_tokens,
+        "default_max_tokens": default_max_tokens,
+        "default_max_tokens_source": default_max_tokens_source,
+        "thinking_budget": effective_thinking_budget,
+        "thinking_budget_source": thinking_budget_source,
+        "rope_yarn_factor": None,
+        "rope_theta_override": None,
+        "world_size": 1,
+        "tp_size": 1,
+        "ep_size": 1,
+        "pp_size": 1,
+        "cpu_affinity": cpu_affinity,
+        "env": env_vars,
+        "command": cmd,
+    }
+
+
 def build_launch_plan(
     model_info: Dict[str, Any],
     mode_raw: str,
@@ -3534,9 +3924,27 @@ def build_launch_plan(
             )
     if not mode_explicit and user_recipe_env.get("FLUX_MODE", "").strip():
         effective_mode = user_recipe_env["FLUX_MODE"]
-    mode_key = MODE_ALIASES.get(effective_mode.lower().strip(), "auto")
-    recipe = MODES_CATALOG.get(mode_key, MODES_CATALOG["auto"])
+    mode_lookup = effective_mode.lower().strip()
+    if not mode_lookup:
+        mode_key = "auto"
+    elif mode_lookup not in MODE_ALIASES:
+        valid_modes = ", ".join(sorted(MODES_CATALOG.keys()))
+        raise ValueError(
+            f"Unknown FLUX_MODE / --mode {effective_mode!r}. Valid modes: {valid_modes}"
+        )
+    else:
+        mode_key = MODE_ALIASES[mode_lookup]
+    recipe = MODES_CATALOG[mode_key]
     hw = detect_hardware_topology()
+    if mode_key == "qtip-dspark16":
+        return _build_qtip_dspark16_launch_plan(
+            model_info,
+            recipe,
+            hw,
+            extra_args,
+            user_recipe_env,
+            custom_env,
+        )
     kt = model_info["kernel_target"]
     bin_path = model_info["selected_binary"]
     bin_name = Path(bin_path).name
@@ -3556,8 +3964,12 @@ def build_launch_plan(
     if kt == "qwen3.8-flash-next":
         rec_name = recipe.get("recipe_file", "flux-nextgen-max-prefill-decode.env")
         if mode_key in ("2x-spark", "2x-spark-1m", "3x-spark", "4x-spark", "6x-spark", "8x-spark"):
-            env_vars.update(_load_recipe_env("flux-nextgen-max-prefill-decode.env"))
-        env_vars.update(_load_recipe_env(rec_name))
+            env_vars.update(
+                _load_recipe_env_required(
+                    "flux-nextgen-max-prefill-decode.env", mode_label=mode_key
+                )
+            )
+        env_vars.update(_load_recipe_env_required(rec_name, mode_label=mode_key))
         recipe_file_loaded = rec_name
         # If this checkpoint does not use PLE offload, remove PLE reserve vars
         if not model_info.get("ple_dir"):

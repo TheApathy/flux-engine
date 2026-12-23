@@ -2295,6 +2295,221 @@ class OutOfTheBoxNextgenAndDflash2ParityTests(TestCase):
         self.assertEqual(fn32["env"]["FLUX_MAX_SEQ_LEN"], "8192")
 
 
+class QtipDspark16AndModeValidationLaunchPlanTests(TestCase):
+    def _make_qwen4_35b_tree(self, root: Path, *, with_dflash2: bool, with_dspark16: bool):
+        model_dir = root / "Qwen4-35B-A3B-NVFP4-Hybrid"
+        model_dir.mkdir(parents=True)
+        (model_dir / "config.json").write_text(
+            json.dumps(
+                {
+                    "model_type": "qwen4_exp",
+                    "hidden_size": 2048,
+                    "num_hidden_layers": 40,
+                    "num_experts": 256,
+                    "max_position_embeddings": 262144,
+                }
+            ),
+            encoding="utf-8",
+        )
+        (model_dir / "model.safetensors").write_bytes(b"")
+
+        dflash2_dir = None
+        if with_dflash2:
+            dflash2_dir = root / "Qwen4-35B-A3B-DFlash2"
+            dflash2_dir.mkdir(parents=True)
+            (dflash2_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen3_dflash2",
+                        "architectures": ["Qwen3DFlash2DraftModel"],
+                        "hidden_size": 2048,
+                        "num_hidden_layers": 5,
+                        "block_size": 8,
+                        "dflash_config": {
+                            "block_size": 8,
+                            "target_layer_ids": [19, 23, 27, 31, 35],
+                        },
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (dflash2_dir / "model.safetensors").write_bytes(b"")
+
+        dspark16_dir = None
+        if with_dspark16:
+            dspark16_dir = root / "Qwen4-35B-A3B-DSpark16"
+            dspark16_dir.mkdir(parents=True)
+            (dspark16_dir / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "aldrise_q4_dspark16",
+                        "architectures": ["AldriseQ4DSpark16Model"],
+                        "hidden_size": 2048,
+                        "num_hidden_layers": 5,
+                        "block_size": 16,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            (dspark16_dir / "model.safetensors").write_bytes(b"")
+
+        model_info = {
+            "kernel_target": "qwen4-35b-a3b",
+            "selected_binary": "/opt/flux/bin/flux-server-real",
+            "path": str(model_dir),
+            "name": model_dir.name,
+            "quant": "NVFP4",
+            "quantization": "NVFP4",
+            "ple_dir": None,
+            "hidden_size": 2048,
+            "num_layers": 40,
+            "speculative": (
+                {
+                    "mode": "dflash",
+                    "drafter_path": str(dflash2_dir),
+                    "drafter_name": dflash2_dir.name,
+                    "block_size": 8,
+                    "gamma": 7,
+                    "ddtree_max_nodes": 8,
+                }
+                if dflash2_dir is not None
+                else {"mode": "none", "drafter_path": None, "gamma": 0, "native_mtp_k": 0}
+            ),
+            "requires_qwen4_qsa": True,
+            "recommended_max_seq_len": 262144,
+            "max_position_embeddings": 262144,
+            "recommended_tool_call_parser": "qwen3_coder",
+        }
+        return model_info, dflash2_dir, dspark16_dir
+
+    def test_qtip_dspark16_mode_loads_recipe_key_by_key_and_selects_dspark16_over_dflash2(self):
+        recipe_path = SCRIPT.parent / "recipes" / "flux-qwen4-35b-qtip-dspark16.env"
+        expected_recipe = flux_autodetect._load_recipe_env(str(recipe_path))
+        self.assertTrue(expected_recipe, "qtip-dspark16 recipe must load non-empty")
+
+        with tempfile.TemporaryDirectory() as td:
+            model_info, dflash2_dir, dspark16_dir = self._make_qwen4_35b_tree(
+                Path(td), with_dflash2=True, with_dspark16=True
+            )
+            for mode_alias in ("qtip-dspark16", "dspark16"):
+                with (
+                    self.subTest(mode=mode_alias),
+                    mock.patch.dict(os.environ, {}, clear=True),
+                    mock.patch.object(
+                        flux_autodetect,
+                        "detect_hardware_topology",
+                        return_value=_hardware_info(),
+                    ),
+                ):
+                    plan = flux_autodetect.build_launch_plan(
+                        dict(model_info, speculative=dict(model_info["speculative"])),
+                        mode_alias,
+                        [],
+                    )
+                self.assertEqual(plan["mode"], "qtip-dspark16")
+                self.assertEqual(plan["recipe_file"], "flux-qwen4-35b-qtip-dspark16.env")
+                for k, v in expected_recipe.items():
+                    self.assertEqual(
+                        plan["env"].get(k),
+                        v,
+                        f"plan['env'][{k!r}] drifted from flux-qwen4-35b-qtip-dspark16.env",
+                    )
+                self.assertNotIn("ATLAS_LM_HEAD_INT8_BLOCK32", plan["env"])
+                self.assertEqual(plan["env"]["ATLAS_DFLASH_QUANTIZATION"], "nvfp4")
+                self.assertEqual(plan["env"]["ATLAS_DFLASH_DRAFT_CAP"], "15")
+                self.assertEqual(plan["env"]["ATLAS_QWEN4_LMHEAD_1BIT_REFINE"], "1")
+
+                cmd = plan["command"]
+                self.assertIn("--dflash", cmd)
+                self.assertEqual(_arg_value(cmd, "--draft-model"), str(dspark16_dir))
+                self.assertNotEqual(_arg_value(cmd, "--draft-model"), str(dflash2_dir))
+                self.assertEqual(_arg_value(cmd, "--dflash-gamma"), "15")
+                self.assertEqual(_arg_value(cmd, "--dflash-quantization"), "nvfp4")
+                self.assertEqual(_arg_value(cmd, "--mtp-vocab"), "0")
+                self.assertEqual(_arg_value(cmd, "--enable-prefix-caching"), "true")
+                self.assertIn("--experimental-dflash-prefix-caching", cmd)
+                self.assertEqual(_arg_value(cmd, "--ssm-cache-slots"), "16")
+                self.assertEqual(_arg_value(cmd, "--ssm-checkpoint-interval"), "0")
+                self.assertEqual(_arg_value(cmd, "--decode-gap-target-ms"), "1400")
+                self.assertEqual(_arg_value(cmd, "--max-seq-len"), "270336")
+                self.assertEqual(_arg_value(cmd, "--kv-pool-tokens"), "393216")
+                self.assertEqual(_arg_value(cmd, "--max-prefill-tokens"), "16384")
+                self.assertEqual(_arg_value(cmd, "--max-batch-size"), "8")
+                self.assertEqual(_arg_value(cmd, "--oom-guard-mb"), "6144")
+                self.assertEqual(_arg_value(cmd, "--kv-cache-dtype"), "bf16")
+                self.assertIn("--qwen4-qsa", cmd)
+
+    def test_qtip_dspark16_refuses_silent_fallback_to_dflash2_when_dspark16_missing(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_info, _, _ = self._make_qwen4_35b_tree(
+                Path(td), with_dflash2=True, with_dspark16=False
+            )
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect,
+                    "detect_hardware_topology",
+                    return_value=_hardware_info(),
+                ),
+                mock.patch.object(
+                    flux_autodetect,
+                    "find_dspark16_drafter",
+                    return_value=None,
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "DSpark-?16|qtip-dspark16"):
+                    flux_autodetect.build_launch_plan(model_info, "qtip-dspark16", [])
+
+    def test_qtip_dspark16_refuses_non_qwen4_35b_model(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                flux_autodetect,
+                "detect_hardware_topology",
+                return_value=_hardware_info(),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "qwen4-35b-a3b"):
+                flux_autodetect.build_launch_plan(_qsa_model_info(), "qtip-dspark16", [])
+
+    def test_unknown_mode_raises_value_error_instead_of_falling_back_to_auto(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                flux_autodetect,
+                "detect_hardware_topology",
+                return_value=_hardware_info(),
+            ),
+        ):
+            with self.assertRaisesRegex(ValueError, "nonexistent-mode-xyz"):
+                flux_autodetect.build_launch_plan(
+                    _qsa_model_info(), "nonexistent-mode-xyz", []
+                )
+
+    def test_unloadable_mode_recipe_raises_value_error(self):
+        with tempfile.TemporaryDirectory() as td:
+            model_info, _, _ = self._make_qwen4_35b_tree(
+                Path(td), with_dflash2=False, with_dspark16=True
+            )
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect,
+                    "detect_hardware_topology",
+                    return_value=_hardware_info(),
+                ),
+                mock.patch.object(
+                    flux_autodetect,
+                    "_find_recipe_path",
+                    return_value=None,
+                ),
+            ):
+                with self.assertRaisesRegex(ValueError, "flux-qwen4-35b-qtip-dspark16.env"):
+                    flux_autodetect.build_launch_plan(model_info, "qtip-dspark16", [])
+                with self.assertRaisesRegex(ValueError, "flux-nextgen-max-prefill-decode.env"):
+                    flux_autodetect.build_launch_plan(_qsa_model_info(), "auto", [])
+
+
 if __name__ == "__main__":
     import unittest
 

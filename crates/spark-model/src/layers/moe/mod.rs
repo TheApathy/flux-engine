@@ -20,6 +20,9 @@ pub mod l2_prefetch;
 pub(crate) mod qtip_backend;
 pub mod qtip_tc_verify;
 pub use helpers_a::Ts4eRecyclePool;
+pub use qtip_backend::{
+    QTIP_MOE_DIR_ENV, QTIP_W2_FILENAME, QTIP_W13_FILENAME, qtip_sidecar_files_present,
+};
 
 use anyhow::Result;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
