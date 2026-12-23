@@ -16,6 +16,7 @@ fn gpu_parity_l2_strip_m8058_ptx_quantizers_and_fused_residual_norm() -> anyhow:
     use spark_runtime::cublaslt::BlockScaleScalars;
     use spark_runtime::gpu::{DevicePtr, GpuBackend};
 
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let Some(ptx) = atlas_kernels::ptx_for_model("qwen3.8-27b")
         .or_else(|| atlas_kernels::all_ptx_sets().into_iter().next())
     else {
@@ -875,6 +876,7 @@ fn qwen38_27b_ported_coalesced_bf16_kernels_match_reference_and_preserve_outlier
     use spark_runtime::gpu::GpuBackend;
     use spark_runtime::kernel_args::KernelLaunch;
 
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let Some(ptx) = atlas_kernels::ptx_for_model("qwen3.8-27b") else {
         return Ok(());
     };

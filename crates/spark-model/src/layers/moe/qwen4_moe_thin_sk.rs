@@ -1067,6 +1067,7 @@ mod tests {
     fn gpu_parity_v33_sk_dn1_vs_sk_dn2_and_fused_shared_gate() {
         use spark_runtime::cuda_backend::AtlasCudaBackend;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let Some(ptx) = atlas_kernels::ptx_for_model("flash-next") else {
             eprintln!("skipping GPU parity test: flash-next PTX unavailable");
             return;

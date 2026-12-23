@@ -6653,6 +6653,7 @@ mod batched_verify_tc_dense_tests {
         use spark_runtime::gpu::GpuBackend;
         use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let Some(ptx) = atlas_kernels::ptx_for_model("flash-next") else {
             return Ok(());
         };

@@ -3404,6 +3404,7 @@ mod c1_parity_source_tests {
             launch_gdn_verify_fused_lazyfinal_multi_seq_scaled_fp16_splitv4,
         };
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
         let gpu = AtlasCudaBackend::new(0, &ptx.modules).expect("init GB10 CUDA backend");
         let stream = gpu.default_stream();

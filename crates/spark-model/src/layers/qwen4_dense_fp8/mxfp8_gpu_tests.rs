@@ -33,6 +33,7 @@ fn read_bf16(gpu: &dyn GpuBackend, ptr: DevicePtr, n: usize) -> Vec<u16> {
 #[test]
 #[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
 fn native_mxfp8_gemv_matches_host_model_and_dequant_gemv_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
     let stream = gpu.default_stream();
@@ -169,6 +170,7 @@ fn ref_gemv(
 #[test]
 #[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
 fn fused_v2_is_byte_identical_to_reference_dense_gemv_mxfp8_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
     let stream = gpu.default_stream();

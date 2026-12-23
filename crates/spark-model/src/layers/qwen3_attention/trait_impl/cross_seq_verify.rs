@@ -2482,6 +2482,7 @@ mod dynamic_sm_tests {
         use spark_runtime::gpu::{DevicePtr, GpuBackend};
         use spark_runtime::kernel_args::KernelLaunch;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
         let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
         let stream = gpu.default_stream();
@@ -2665,6 +2666,7 @@ mod dynamic_sm_tests {
         use spark_runtime::gpu::{DevicePtr, GpuBackend};
         use spark_runtime::kernel_args::KernelLaunch;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
         let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
         let stream = gpu.default_stream();

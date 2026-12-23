@@ -5694,7 +5694,9 @@ mod runtime {
         const TEST_RESIDUAL: usize = TEST_HIDDEN * TEST_HC;
         const TEST_VOCAB_PER_HEAD: i64 = 512;
 
-        fn try_test_gpu() -> Option<AtlasCudaBackend> {
+        fn try_test_gpu(
+            _cuda_lock: &crate::CudaDefaultStreamTestGuard,
+        ) -> Option<AtlasCudaBackend> {
             let ptx = atlas_kernels::ptx_for_model("qwen4-35b-a3b")
                 .or_else(|| atlas_kernels::ptx_for_model("flash-next"))
                 .or_else(|| atlas_kernels::all_ptx_sets().into_iter().next())?;
@@ -5987,7 +5989,8 @@ mod runtime {
 
         #[test]
         fn d4s4_e2e_bit_exact_vs_decoded_bf16_and_sharded_parity() -> Result<()> {
-            let Some(gpu) = try_test_gpu() else {
+            let _cuda_guard = crate::cuda_default_stream_test_lock();
+            let Some(gpu) = try_test_gpu(&_cuda_guard) else {
                 eprintln!("skipping D4S4 E2E GPU test: CUDA/PTX unavailable");
                 return Ok(());
             };
@@ -6189,7 +6192,8 @@ mod runtime {
 
         #[test]
         fn d4s4_e2e_quantized_forward_parity_vs_original_fp8_and_bf16() -> Result<()> {
-            let Some(gpu) = try_test_gpu() else {
+            let _cuda_guard = crate::cuda_default_stream_test_lock();
+            let Some(gpu) = try_test_gpu(&_cuda_guard) else {
                 eprintln!("skipping D4S4 vs FP8/BF16 parity test: CUDA/PTX unavailable");
                 return Ok(());
             };
@@ -6348,7 +6352,8 @@ mod runtime {
 
         #[test]
         fn d4s4_load_fails_closed_when_raw_weight_coexists_or_scales_missing() -> Result<()> {
-            let Some(gpu) = try_test_gpu() else {
+            let _cuda_guard = crate::cuda_default_stream_test_lock();
+            let Some(gpu) = try_test_gpu(&_cuda_guard) else {
                 return Ok(());
             };
             let cfg = test_model_config();

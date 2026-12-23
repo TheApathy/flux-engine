@@ -3573,6 +3573,7 @@ mod tests {
     fn live_cuda_gb10_end_to_end_voronoi_parity_and_flip_recovery() {
         use spark_runtime::cuda_backend::AtlasCudaBackend;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let ptx = atlas_kernels::ptx_modules();
         assert!(
             !ptx.is_empty(),

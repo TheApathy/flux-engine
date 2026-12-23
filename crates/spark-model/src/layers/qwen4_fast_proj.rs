@@ -6352,6 +6352,7 @@ mod tests {
     fn gpu_parity_narrow_router_grid_split_k_n512_k2560() {
         use spark_runtime::cuda_backend::AtlasCudaBackend;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let Some(ptx) = atlas_kernels::ptx_for_model("flash-next") else {
             eprintln!("skipping GPU parity test: flash-next PTX unavailable");
             return;

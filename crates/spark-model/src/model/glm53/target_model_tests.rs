@@ -122,6 +122,7 @@ fn first_token_on_real_hardware() {
     config.tp_world_size = 1;
     config.ep_world_size = 1;
 
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_config(&config.model_type, config.hidden_size)
         .expect("no GLM kernel target compiled; rebuild with ATLAS_TARGET_MODEL=glm5.3-flash");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
@@ -237,6 +238,7 @@ fn generates_real_text_on_real_hardware() {
     config.tp_world_size = 1;
     config.ep_world_size = 1;
 
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_config(&config.model_type, config.hidden_size)
         .expect("no GLM kernel target compiled; rebuild with ATLAS_TARGET_MODEL=glm5.3-flash");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();

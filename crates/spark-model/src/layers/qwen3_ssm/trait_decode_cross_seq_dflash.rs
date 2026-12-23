@@ -1517,6 +1517,7 @@ mod tests {
         use half::bf16;
         use spark_runtime::gpu::GpuBackend;
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let Some(ptx) = atlas_kernels::ptx_for_model("qwen3.8-27b")
             .or_else(|| atlas_kernels::all_ptx_sets().into_iter().next())
         else {

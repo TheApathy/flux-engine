@@ -2351,6 +2351,7 @@ mod tests {
 
         use super::super::prefill_sparse::{ATTN_CAP, PLAN_SORT_SMEM, TILE_ROWS};
 
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
         let gpu = AtlasCudaBackend::new(0, &ptx.modules).expect("init GB10 CUDA backend");
         let stream = gpu.default_stream();

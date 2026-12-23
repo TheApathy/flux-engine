@@ -42,6 +42,7 @@ fn download(gpu: &dyn GpuBackend, ptr: DevicePtr, len: usize) -> Vec<u8> {
 #[test]
 #[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
 fn qsa_select_v3_and_rows_v3_match_reference_at_1m_tokens_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
     let stream = gpu.default_stream();
@@ -150,6 +151,7 @@ fn qsa_select_v3_and_rows_v3_match_reference_at_1m_tokens_on_gb10() {
 #[test]
 #[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
 fn qsa_nvfp4_multi_row_verify_and_fused_attn_prep_match_reference_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
     let stream = gpu.default_stream();
@@ -526,6 +528,7 @@ fn qsa_nvfp4_multi_row_verify_and_fused_attn_prep_match_reference_on_gb10() {
 #[test]
 #[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
 fn tp2_sharded_flashinfer_gdn_bridge_matches_tp1_full_heads_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
     let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
     let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
     let stream = gpu.default_stream();

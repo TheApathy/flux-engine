@@ -4111,7 +4111,9 @@ mod gpu_parity_tests {
         }
     }
 
-    fn try_gb10_flash_next() -> Option<AtlasCudaBackend> {
+    fn try_gb10_flash_next(
+        _cuda_lock: &crate::CudaDefaultStreamTestGuard,
+    ) -> Option<AtlasCudaBackend> {
         let ptx = atlas_kernels::ptx_for_model("flash-next")?;
         AtlasCudaBackend::new(0, &ptx.modules).ok()
     }
@@ -4225,7 +4227,8 @@ mod gpu_parity_tests {
 
     #[test]
     fn gpu_mhc_bm32_mxfp8_and_nvfp4_vs_bm64_upmix_parity() {
-        let Some(gpu) = try_gb10_flash_next() else {
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
+        let Some(gpu) = try_gb10_flash_next(&_cuda_guard) else {
             return;
         };
         let stream = gpu.default_stream();

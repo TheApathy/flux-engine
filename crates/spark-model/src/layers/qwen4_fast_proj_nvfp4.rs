@@ -3338,6 +3338,7 @@ mod tests {
         let _ = std::fs::remove_file(&tmp_ptx);
 
         let ptx_static: &'static str = Box::leak(ptx_src.into_boxed_str());
+        let _cuda_guard = crate::cuda_default_stream_test_lock();
         let gpu = AtlasCudaBackend::new(0, &[(QUANT_MODULE, ptx_static)])
             .expect("init AtlasCudaBackend with qwen4_nvfp4_act_quant");
         let stream = 0u64;
