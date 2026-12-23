@@ -66,6 +66,7 @@ pub fn qwen4_fi_gdn_compiled() -> bool {
 /// Passed by reference to live-CUDA test helpers so Rust's type system proves
 /// the caller holds the process-wide default-stream lock across the entire test.
 #[cfg(all(test, feature = "cuda"))]
+#[must_use = "bind to a named local (e.g. `let _cuda_guard = ...`) so the lock is held for the entire test; `let _ = ...` drops immediately"]
 pub(crate) struct CudaDefaultStreamTestGuard(
     #[allow(dead_code)] parking_lot::MutexGuard<'static, ()>,
 );
@@ -107,6 +108,62 @@ mod cuda_test_lock_contract_tests {
 
     fn strip_line_comment(line: &str) -> &str {
         line.split("//").next().unwrap_or(line)
+    }
+
+    /// Returns `true` iff `pre_body` binds `cuda_default_stream_test_lock()` to a
+    /// named local (rejecting both bare calls and wildcard `let _ = ...` drops)
+    /// and does not explicitly `drop(<binding>)` before `AtlasCudaBackend::new`.
+    fn has_named_lock_binding(pre_body: &str) -> bool {
+        let stmts: Vec<&str> = pre_body.split(';').collect();
+        for (i, raw_stmt) in stmts.iter().enumerate() {
+            if !raw_stmt.contains("cuda_default_stream_test_lock()") {
+                continue;
+            }
+            // Take the text after the last opening brace (handles `fn foo() { let _g = ...`).
+            let stmt = raw_stmt.rsplit('{').next().unwrap_or(raw_stmt).trim();
+            let Some(rest) = stmt.strip_prefix("let ") else {
+                continue;
+            };
+            let Some((lhs, rhs)) = rest.split_once('=') else {
+                continue;
+            };
+            if !rhs.contains("cuda_default_stream_test_lock()") {
+                continue;
+            }
+            let pat = lhs.split(':').next().unwrap_or(lhs).trim();
+            let ident = pat.strip_prefix("mut ").unwrap_or(pat).trim();
+            if ident.is_empty()
+                || ident == "_"
+                || !ident.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                continue;
+            }
+            let drop_call = format!("drop({ident})");
+            let dropped_early = stmts[i + 1..].iter().any(|s| s.contains(&drop_call));
+            if !dropped_early {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[test]
+    fn named_lock_binding_rejects_wildcard_and_bare_calls() {
+        assert!(has_named_lock_binding(
+            "fn t() {\n let _cuda_guard = crate::cuda_default_stream_test_lock();\n AtlasCudaBackend::new(0, &[])"
+        ));
+        assert!(has_named_lock_binding(
+            "fn t() {\n let mut guard: crate::CudaDefaultStreamTestGuard = crate::cuda_default_stream_test_lock();\n AtlasCudaBackend::new(0, &[])"
+        ));
+        assert!(!has_named_lock_binding(
+            "fn t() {\n let _ = crate::cuda_default_stream_test_lock();\n AtlasCudaBackend::new(0, &[])"
+        ));
+        assert!(!has_named_lock_binding(
+            "fn t() {\n crate::cuda_default_stream_test_lock();\n AtlasCudaBackend::new(0, &[])"
+        ));
+        assert!(!has_named_lock_binding(
+            "fn t() {\n let _g = crate::cuda_default_stream_test_lock();\n drop(_g);\n AtlasCudaBackend::new(0, &[])"
+        ));
     }
 
     /// Every `AtlasCudaBackend::new` call under `crates/spark-model/src/` must
@@ -176,9 +233,9 @@ mod cuda_test_lock_contract_tests {
 
                 if is_test_fn {
                     direct_test_sites += 1;
-                    if !pre_body.contains("cuda_default_stream_test_lock()") {
+                    if !has_named_lock_binding(&pre_body) {
                         violations.push(format!(
-                            "{}:{} ({}): #[test] calls AtlasCudaBackend::new without acquiring cuda_default_stream_test_lock() first",
+                            "{}:{} ({}): #[test] calls AtlasCudaBackend::new without binding cuda_default_stream_test_lock() to a named local (not `let _ =` or bare call)",
                             path.display(),
                             idx + 1,
                             lines[fn_start].trim(),
