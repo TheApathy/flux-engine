@@ -881,3 +881,1051 @@ fn run_gumbel_thinking_accept_at_row_performs_lazy_per_row_d2h() {
         assert_eq!(a.output_tokens, vec![31]);
     }
 }
+
+// ── Bug #4: 1-bit LM-head stale `buffers.logits()` poisoned-logits tests ─────
+
+const POISON_TOK: u32 = 99;
+const TRUE_TOK: u32 = 17;
+const SUPPRESSED_TOK: u32 = 42;
+
+fn bf16_row_peak(leader: u32, leader_val: f32, runner_up: Option<(u32, f32)>) -> Vec<u8> {
+    let mut f32s = vec![-8.0f32; VOCAB];
+    f32s[leader as usize] = leader_val;
+    if let Some((tok, val)) = runner_up {
+        f32s[tok as usize] = val;
+    }
+    f32s.into_iter()
+        .flat_map(|v| ((v.to_bits() >> 16) as u16).to_le_bytes())
+        .collect()
+}
+
+/// Test harness modeling `qwen4_lm_head_1bit` vs full BF16 LM head on top of a
+/// poisoned `buffers.logits()` arena (`POISON_TOK = 99` at `+50.0`):
+///
+/// - When `allow_1bit` is staged by the scheduler, mirrors the fixed model's
+///   fail-closed gate (`allow_1bit && gumbel_1bit_reqs_ok`).
+/// - When the scheduler never called `stage_next_verify_allow_1bit_lmhead`
+///   (`None`), simulates the pre-fix buggy `verify_d` / `verify_qwen4_batched`
+///   behavior (`gumbel_1bit_reqs_ok` alone, which engaged 1-bit for `T == 0`
+///   and `T > 0, top_k <= 128` without materializing `buffers.logits()`).
+/// - When 1-bit engages, `buffers.logits()` is NOT written (retaining the
+///   poisoned `POISON_TOK` rows), while raw argmaxes / in-graph Gumbel tokens
+///   come from the true distribution.
+struct Poisoned1BitVerifyModel {
+    inner: Box<dyn Model>,
+    true_rows_bf16: Vec<Vec<u8>>,
+    live_logits_bf16: Mutex<Vec<Vec<u8>>>,
+    staged_gumbel_reqs: Mutex<Option<Vec<GumbelVerifyRowSpec>>>,
+    staged_allow_1bit: Mutex<Option<bool>>,
+    in_graph_tokens: Mutex<Option<Vec<u32>>>,
+    last_used_1bit: Mutex<bool>,
+    d2h_calls: AtomicUsize,
+}
+
+impl Poisoned1BitVerifyModel {
+    fn new(true_rows_bf16: Vec<Vec<u8>>) -> Self {
+        let poisoned = (0..true_rows_bf16.len())
+            .map(|_| bf16_row_peak(POISON_TOK, 50.0, None))
+            .collect();
+        Self {
+            inner: Box::new(crate::scheduler::test_fixtures::model::recording()),
+            true_rows_bf16,
+            live_logits_bf16: Mutex::new(poisoned),
+            staged_gumbel_reqs: Mutex::new(None),
+            staged_allow_1bit: Mutex::new(None),
+            in_graph_tokens: Mutex::new(None),
+            last_used_1bit: Mutex::new(false),
+            d2h_calls: AtomicUsize::new(0),
+        }
+    }
+
+    /// Execute one simulated verify forward and return per-row raw argmaxes
+    /// (and populate `in_graph_tokens` when `staged_gumbel_reqs` has `T > 0`).
+    fn run_verify(&self, in_graph_sample_override: Option<Vec<u32>>) -> Vec<u32> {
+        let staged_reqs = self.staged_gumbel_reqs.lock().unwrap().take();
+        let staged_allow = self.staged_allow_1bit.lock().unwrap().take();
+        let gumbel_1bit_reqs_ok = !staged_reqs.as_ref().is_some_and(|reqs| {
+            reqs.iter()
+                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
+        });
+        // Pre-fix bug: when scheduler never staged `allow_1bit` (`None`), model
+        // gated solely on `gumbel_1bit_reqs_ok` (true for all T==0 and T>0,k<=128).
+        let allow_1bit = staged_allow.unwrap_or(true);
+        let use_1bit = allow_1bit && gumbel_1bit_reqs_ok;
+        *self.last_used_1bit.lock().unwrap() = use_1bit;
+
+        if !use_1bit {
+            *self.live_logits_bf16.lock().unwrap() = self.true_rows_bf16.clone();
+        }
+        // Compute true raw argmaxes from `true_rows_bf16`.
+        let raw_argmaxes: Vec<u32> = self
+            .true_rows_bf16
+            .iter()
+            .map(|row| spark_runtime::sampler::argmax_bf16_first_wins(row, |_| true).unwrap_or(0))
+            .collect();
+        if let Some(samples) = in_graph_sample_override {
+            *self.in_graph_tokens.lock().unwrap() = Some(samples);
+        } else if staged_reqs
+            .as_ref()
+            .is_some_and(|reqs| reqs.iter().any(|r| r.temperature > 0.0))
+        {
+            *self.in_graph_tokens.lock().unwrap() = Some(raw_argmaxes.clone());
+        }
+        raw_argmaxes
+    }
+
+    fn used_1bit(&self) -> bool {
+        *self.last_used_1bit.lock().unwrap()
+    }
+}
+
+impl Model for Poisoned1BitVerifyModel {
+    fn prefill(&self, t: &[u32], s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+        self.inner.prefill(t, s, st)
+    }
+    fn prefill_chunk(
+        &self,
+        t: &[u32],
+        s: &mut SequenceState,
+        o: usize,
+        l: usize,
+        last: bool,
+        st: u64,
+    ) -> Result<DevicePtr> {
+        self.inner.prefill_chunk(t, s, o, l, last, st)
+    }
+    fn decode(&self, t: u32, s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+        self.inner.decode(t, s, st)
+    }
+    fn decode_batch(&self, t: &[u32], s: &mut [&mut SequenceState], st: u64) -> Result<DevicePtr> {
+        self.inner.decode_batch(t, s, st)
+    }
+    fn vocab_size(&self) -> usize {
+        VOCAB
+    }
+    fn bind_gpu_to_thread(&self) -> Result<()> {
+        Ok(())
+    }
+    fn synchronize_stream(&self, _: u64) -> Result<()> {
+        Ok(())
+    }
+    fn alloc_sequence(&self) -> Result<SequenceState> {
+        self.inner.alloc_sequence()
+    }
+    fn free_sequence(&self, s: &mut SequenceState) -> Result<()> {
+        self.inner.free_sequence(s)
+    }
+    fn compact_sequence(&self, s: &mut SequenceState, k: usize) -> Result<bool> {
+        self.inner.compact_sequence(s, k)
+    }
+    fn cache_sequence(&self, s: &SequenceState) {
+        self.inner.cache_sequence(s)
+    }
+    fn logits_buffer_ptr(&self) -> DevicePtr {
+        DevicePtr(LOGITS_BASE)
+    }
+    fn copy_logits_to_host(&self, ptr: DevicePtr, out: &mut [u8]) -> Result<()> {
+        self.d2h_calls.fetch_add(1, Ordering::SeqCst);
+        let row_bytes = VOCAB * 2;
+        let byte_off = (ptr.0 - LOGITS_BASE) as usize;
+        let start_row = byte_off / row_bytes;
+        let count_rows = out.len() / row_bytes;
+        let rows = self.live_logits_bf16.lock().unwrap();
+        for r in 0..count_rows {
+            let src = &rows[start_row + r];
+            out[r * row_bytes..(r + 1) * row_bytes].copy_from_slice(src);
+        }
+        Ok(())
+    }
+    fn argmax_on_device(&self, p: DevicePtr, st: u64) -> Result<u32> {
+        self.inner.argmax_on_device(p, st)
+    }
+    fn argmax_batch(&self, p: DevicePtr, n: usize, st: u64) -> Result<Vec<u32>> {
+        self.inner.argmax_batch(p, n, st)
+    }
+    fn stage_next_verify_gumbel_rows(&self, reqs: &[GumbelVerifyRowSpec]) {
+        *self.staged_gumbel_reqs.lock().unwrap() = if reqs.is_empty() {
+            None
+        } else {
+            Some(reqs.to_vec())
+        };
+    }
+    fn take_in_graph_gumbel_verify_tokens(&self) -> Option<Vec<u32>> {
+        self.in_graph_tokens.lock().unwrap().take()
+    }
+    fn stage_next_verify_allow_1bit_lmhead(&self, allow: bool) {
+        *self.staged_allow_1bit.lock().unwrap() = Some(allow);
+    }
+    fn verify_logits_valid(&self) -> bool {
+        !*self.last_used_1bit.lock().unwrap()
+    }
+    fn hidden_after_norm(&self) -> DevicePtr {
+        DevicePtr::NULL
+    }
+    fn decode_verify(&self, t: &[u32], s: &mut SequenceState, st: u64) -> Result<Vec<u32>> {
+        self.inner.decode_verify(t, s, st)
+    }
+    fn run_mtp_propose_multi(
+        &self,
+        tok: u32,
+        pos: usize,
+        k: usize,
+        s: &mut SequenceState,
+        st: u64,
+        mask: Option<&[i32]>,
+    ) -> Result<Vec<u32>> {
+        Model::run_mtp_propose_multi(&*self.inner, tok, pos, k, s, st, mask)
+    }
+    fn trim_proposer_state(&self, s: &mut SequenceState, n: usize, st: u64) -> Result<()> {
+        self.inner.trim_proposer_state(s, n, st)
+    }
+    fn decode_verify_graphed(
+        &self,
+        t: &[u32; 2],
+        s: &mut SequenceState,
+        st: u64,
+    ) -> Result<[u32; 2]> {
+        self.inner.decode_verify_graphed(t, s, st)
+    }
+    fn decode_verify_graphed_k3(
+        &self,
+        t: &[u32; 3],
+        s: &mut SequenceState,
+        st: u64,
+    ) -> Result<[u32; 3]> {
+        self.inner.decode_verify_graphed_k3(t, s, st)
+    }
+    fn decode_verify_graphed_k4(
+        &self,
+        t: &[u32; 4],
+        s: &mut SequenceState,
+        st: u64,
+    ) -> Result<[u32; 4]> {
+        self.inner.decode_verify_graphed_k4(t, s, st)
+    }
+    fn checkpoint_ssm_states(&self, s: &mut SequenceState) -> Result<()> {
+        self.inner.checkpoint_ssm_states(s)
+    }
+    fn rollback_ssm_states(&self, s: &mut SequenceState, n: usize) -> Result<()> {
+        self.inner.rollback_ssm_states(s, n)
+    }
+    fn has_ssm_layers(&self) -> bool {
+        false
+    }
+    fn generate_speculative(
+        &self,
+        p: &[u32],
+        sp: &spark_runtime::sampler::SamplingParams,
+        nd: usize,
+    ) -> Result<spark_model::engine::GenerateResult> {
+        self.inner.generate_speculative(p, sp, nd)
+    }
+    fn has_proposer(&self) -> bool {
+        true
+    }
+    fn has_self_speculative(&self) -> bool {
+        false
+    }
+    fn decode_draft(&self, t: u32, s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+        self.inner.decode_draft(t, s, st)
+    }
+    fn save_hidden_for_mtp(&self, r: usize, st: u64) -> Result<()> {
+        self.inner.save_hidden_for_mtp(r, st)
+    }
+    fn run_mtp_propose(
+        &self,
+        t: u32,
+        p: usize,
+        s: &mut SequenceState,
+        st: u64,
+    ) -> Result<Option<u32>> {
+        self.inner.run_mtp_propose(t, p, s, st)
+    }
+}
+
+fn make_greedy_seq(slot: usize, inside_thinking: bool) -> ActiveSeq {
+    let mut a = make_gumbel_seq(slot, inside_thinking, 77);
+    a.temperature = 0.0;
+    a.top_k = 0;
+    a.top_p = 1.0;
+    a.seed = None;
+    a
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_t0_top_logprobs() {
+    let ctx = think_ctx(true, &[], false);
+    let mut a = make_greedy_seq(0, false);
+    a.think_ended = false;
+    a.tool_call_start_token = None;
+    a.top_logprobs = Some(5);
+    let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+
+    stage_single_seq_gumbel_if_eligible_with_policy(&model, &a, 4, &ctx, SpecVerifyPolicy::Gumbel);
+    let verified = model.run_verify(None);
+    let out = run_dflash_content_accept_at_row_with_presampled(
+        &model,
+        &mut a,
+        0,
+        &[1, 2, 3],
+        &verified,
+        &ctx,
+        None,
+    )
+    .expect("content accept outcome");
+    assert_eq!(
+        out.bonus,
+        Some(TRUE_TOK),
+        "must emit TRUE_TOK from materialized logits, not POISON_TOK={POISON_TOK}"
+    );
+    assert_eq!(a.output_tokens, vec![TRUE_TOK]);
+    assert!(
+        !model.used_1bit(),
+        "top_logprobs=Some(5) must forbid 1-bit LM-head"
+    );
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_t0_thinking_f2_400_boundary() {
+    let ctx = think_ctx(true, &[], false);
+    // 1) Already at 400 thinking tokens (F2 window open on row 0).
+    {
+        let mut a = make_greedy_seq(0, true);
+        a.tool_call_start_token = None;
+        a.thinking_tokens = 400;
+        let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 5]);
+
+        stage_single_seq_gumbel_if_eligible_with_policy(
+            &model,
+            &a,
+            5,
+            &ctx,
+            SpecVerifyPolicy::Gumbel,
+        );
+        let verified = model.run_verify(None);
+        let out = run_dflash_thinking_accept_at_row_with_presampled(
+            &model,
+            &mut a,
+            0,
+            &[1, 2, 3, 4],
+            &verified,
+            &ctx,
+            None,
+        )
+        .expect("thinking accept outcome");
+        assert_eq!(out.bonus, Some(TRUE_TOK));
+        assert_eq!(a.output_tokens, vec![TRUE_TOK]);
+        assert!(
+            !model.used_1bit(),
+            "thinking_tokens=400 must forbid 1-bit LM-head"
+        );
+    }
+    // 2) Crossing 400 mid-frame (`395 + k=8 > 400`): rows 0..5 accept via fast
+    //    path, then row 5 enters F2 slow path and reads `buffers.logits()`.
+    {
+        let mut a = make_greedy_seq(0, true);
+        a.tool_call_start_token = None;
+        a.thinking_tokens = 395;
+        let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+
+        stage_single_seq_gumbel_if_eligible_with_policy(
+            &model,
+            &a,
+            8,
+            &ctx,
+            SpecVerifyPolicy::Gumbel,
+        );
+        let verified = model.run_verify(None);
+        assert!(
+            !model.used_1bit(),
+            "thinking_tokens=395 with k=8 crossing 400 must forbid 1-bit LM-head"
+        );
+        // Drafts match TRUE_TOK on rows 0..5 (crossing 395 -> 400), mismatch on row 5.
+        let drafts = [TRUE_TOK, TRUE_TOK, TRUE_TOK, TRUE_TOK, TRUE_TOK, 1, 2];
+        let out = run_dflash_thinking_accept_at_row_with_presampled(
+            &model, &mut a, 0, &drafts, &verified, &ctx, None,
+        )
+        .expect("thinking accept outcome");
+        assert_eq!(out.num_accepted, 5);
+        assert_eq!(out.bonus, Some(TRUE_TOK));
+        assert!(
+            !a.output_tokens.contains(&POISON_TOK),
+            "must never read POISON_TOK after crossing 400 thinking tokens mid-frame"
+        );
+    }
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_t0_thinking_suppressed_id_argmax() {
+    let suppress = [SUPPRESSED_TOK];
+    let ctx = think_ctx(true, &suppress, false);
+    let mut a = make_greedy_seq(0, true);
+    a.tool_call_start_token = None;
+    // Raw argmax is SUPPRESSED_TOK (+50.0); after -10.0 reflection suppression,
+    // TRUE_TOK (+45.0) wins. Poisoned logits would wrongly emit POISON_TOK (99).
+    let row = bf16_row_peak(SUPPRESSED_TOK, 50.0, Some((TRUE_TOK, 45.0)));
+    let model = Poisoned1BitVerifyModel::new(vec![row; 4]);
+
+    stage_single_seq_gumbel_if_eligible_with_policy(&model, &a, 4, &ctx, SpecVerifyPolicy::Gumbel);
+    let verified = model.run_verify(None);
+    let out = run_dflash_thinking_accept_at_row_with_presampled(
+        &model,
+        &mut a,
+        0,
+        &[1, 2, 3],
+        &verified,
+        &ctx,
+        None,
+    )
+    .expect("thinking accept outcome");
+    assert_eq!(out.bonus, Some(TRUE_TOK));
+    assert_eq!(a.output_tokens, vec![TRUE_TOK]);
+    assert!(
+        !model.used_1bit(),
+        "non-empty reflection_suppress_ids inside <think> must forbid 1-bit LM-head"
+    );
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_t1_topk20_rejected_presampled_row() {
+    let ctx = think_ctx(true, &[], false);
+    // Content seq after `</think>` (`think_ended = true`, `think_start_token = Some(THINK_START)`):
+    // Gumbel presample returns THINK_START, `presampled_content_row_ok` rejects it
+    // and falls back to `copy_logits_to_host`, which must read TRUE_TOK, not POISON_TOK.
+    let mut a = make_gumbel_seq(0, false, 1234);
+    a.temperature = 1.0;
+    a.top_k = 20;
+    a.top_p = 1.0;
+    a.think_ended = true;
+    // True logits have THINK_START masked out and TRUE_TOK overwhelmingly highest (+40 vs -8).
+    let row = bf16_row_peak(THINK_START, 50.0, Some((TRUE_TOK, 40.0)));
+    let model = Poisoned1BitVerifyModel::new(vec![row; 4]);
+
+    stage_single_seq_gumbel_if_eligible_with_policy(&model, &a, 4, &ctx, SpecVerifyPolicy::Gumbel);
+    let verified = model.run_verify(Some(vec![THINK_START; 4]));
+    let presampled =
+        presample_single_seq_gumbel_with_policy(&model, &a, 0, 4, &ctx, SpecVerifyPolicy::Gumbel)
+            .unwrap();
+    let out = run_dflash_content_accept_at_row_with_presampled(
+        &model,
+        &mut a,
+        0,
+        &[1, 2, 3],
+        &verified,
+        &ctx,
+        presampled.as_deref(),
+    )
+    .expect("content accept outcome");
+    assert_eq!(out.bonus, Some(TRUE_TOK));
+    assert_eq!(a.output_tokens, vec![TRUE_TOK]);
+    assert!(
+        !model.used_1bit(),
+        "think_ended content with think_start/end tokens must forbid 1-bit LM-head"
+    );
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_penalties_and_logit_bias() {
+    let ctx = think_ctx(true, &[], false);
+    for (label, mutate) in [
+        (
+            "repetition_penalty",
+            (|a: &mut ActiveSeq| a.repetition_penalty = 1.1) as fn(&mut ActiveSeq),
+        ),
+        ("presence_penalty", |a: &mut ActiveSeq| {
+            a.presence_penalty = 0.5
+        }),
+        ("logit_bias", |a: &mut ActiveSeq| {
+            a.logit_bias = vec![(10, -2.0)]
+        }),
+    ] {
+        let mut a = make_greedy_seq(0, false);
+        a.think_ended = false;
+        a.tool_call_start_token = None;
+        mutate(&mut a);
+        let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+
+        stage_single_seq_gumbel_if_eligible_with_policy(
+            &model,
+            &a,
+            4,
+            &ctx,
+            SpecVerifyPolicy::Gumbel,
+        );
+        let verified = model.run_verify(None);
+        let out = run_dflash_content_accept_at_row_with_presampled(
+            &model,
+            &mut a,
+            0,
+            &[1, 2, 3],
+            &verified,
+            &ctx,
+            None,
+        )
+        .expect("content accept outcome");
+        assert_eq!(out.bonus, Some(TRUE_TOK), "{label} read poisoned logits");
+        assert_eq!(a.output_tokens, vec![TRUE_TOK], "{label}");
+        assert!(!model.used_1bit(), "{label} must forbid 1-bit LM-head");
+    }
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_thinking_tool_call_start_token() {
+    let ctx = think_ctx(true, &[], false);
+    let mut a = make_greedy_seq(0, true);
+    a.tool_call_start_token = Some(TOOL_CALL);
+    // Raw argmax is TOOL_CALL (+50.0); hard-masked inside `<think>` so host
+    // fallback must read materialized logits and emit TRUE_TOK (+40.0).
+    let row = bf16_row_peak(TOOL_CALL, 50.0, Some((TRUE_TOK, 40.0)));
+    let model = Poisoned1BitVerifyModel::new(vec![row; 4]);
+
+    stage_single_seq_gumbel_if_eligible_with_policy(&model, &a, 4, &ctx, SpecVerifyPolicy::Gumbel);
+    let verified = model.run_verify(None);
+    let out = run_dflash_thinking_accept_at_row_with_presampled(
+        &model,
+        &mut a,
+        0,
+        &[1, 2, 3],
+        &verified,
+        &ctx,
+        None,
+    )
+    .expect("thinking accept outcome");
+    assert_eq!(out.bonus, Some(TRUE_TOK));
+    assert_eq!(a.output_tokens, vec![TRUE_TOK]);
+    assert!(
+        !model.used_1bit(),
+        "tool_call_start_token=Some inside <think> must forbid 1-bit LM-head"
+    );
+}
+
+#[test]
+fn bug4_1bit_lmhead_poisoned_logits_mixed_batch_fast_plus_slow() {
+    let ctx = think_ctx(true, &[], false);
+    // Seq 0: pure fast greedy content (allows 1-bit by itself).
+    // Seq 1: slow greedy thinking at 400 tokens (requires full BF16 logits).
+    let mut s0 = make_greedy_seq(0, false);
+    s0.think_ended = false;
+    s0.tool_call_start_token = None;
+    let mut s1 = make_greedy_seq(1, true);
+    s1.tool_call_start_token = None;
+    s1.thinking_tokens = 400;
+    let mut active = [s0, s1];
+    let idxs = [0usize, 1];
+    let k_per_seq = [4usize, 4];
+    let row_bases = [0usize, 4];
+    let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+
+    let _ = stage_batched_gumbel_frame_if_eligible_with_policy(
+        &model,
+        &active,
+        &idxs,
+        &k_per_seq,
+        &row_bases,
+        8,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    let verified = model.run_verify(None);
+    let out1 = run_dflash_thinking_accept_at_row_with_presampled(
+        &model,
+        &mut active[1],
+        4,
+        &[1, 2, 3],
+        &verified[4..8],
+        &ctx,
+        None,
+    )
+    .expect("thinking accept outcome");
+    assert_eq!(out1.bonus, Some(TRUE_TOK));
+    assert_eq!(active[1].output_tokens, vec![TRUE_TOK]);
+    assert!(
+        !model.used_1bit(),
+        "mixed batch with any slow sequence must forbid 1-bit LM-head for the whole batch"
+    );
+
+    // Also verify fast greedy + slow top_logprobs=Some(5) in a mixed batch.
+    let mut f0 = make_greedy_seq(0, false);
+    f0.think_ended = false;
+    f0.tool_call_start_token = None;
+    let mut f1 = make_greedy_seq(1, false);
+    f1.think_ended = false;
+    f1.tool_call_start_token = None;
+    f1.top_logprobs = Some(5);
+    let mut active2 = [f0, f1];
+    let model2 = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    let _ = stage_batched_gumbel_frame_if_eligible_with_policy(
+        &model2,
+        &active2,
+        &idxs,
+        &k_per_seq,
+        &row_bases,
+        8,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    let verified2 = model2.run_verify(None);
+    assert!(!model2.used_1bit());
+    let out2 = run_dflash_content_accept_at_row_with_presampled(
+        &model2,
+        &mut active2[1],
+        4,
+        &[1, 2, 3],
+        &verified2[4..8],
+        &ctx,
+        None,
+    )
+    .expect("content accept outcome");
+    assert_eq!(out2.bonus, Some(TRUE_TOK));
+    assert_eq!(active2[1].output_tokens, vec![TRUE_TOK]);
+}
+
+#[test]
+fn bug4_1bit_lmhead_positive_fast_path_allows_clean_greedy_and_gumbel() {
+    let ctx = think_ctx(true, &[], false);
+
+    // 1. Pure greedy content without think_ended/tags/logprobs/penalties: 1-bit allowed.
+    let mut g = make_greedy_seq(0, false);
+    g.think_ended = false;
+    g.tool_call_start_token = None;
+    let model_g = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+    stage_single_seq_gumbel_if_eligible_with_policy(
+        &model_g,
+        &g,
+        4,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    let verified_g = model_g.run_verify(None);
+    assert!(
+        model_g.used_1bit(),
+        "clean greedy content seq should remain eligible for 1-bit LM-head"
+    );
+    let out_g = run_dflash_content_accept_at_row_with_presampled(
+        &model_g,
+        &mut g,
+        0,
+        &[1, 2, 3],
+        &verified_g,
+        &ctx,
+        None,
+    )
+    .expect("content accept outcome");
+    assert_eq!(out_g.bonus, Some(TRUE_TOK));
+    assert_eq!(model_g.d2h_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Clean Gumbel content (T=0.8, top_k=20 <= 128, think_ended=false): 1-bit allowed.
+    let mut s = make_gumbel_seq(0, false, 999);
+    s.think_ended = false;
+    s.tool_call_start_token = None;
+    let model_s = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+    stage_single_seq_gumbel_if_eligible_with_policy(
+        &model_s,
+        &s,
+        4,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    let verified_s = model_s.run_verify(Some(vec![TRUE_TOK; 4]));
+    assert!(
+        model_s.used_1bit(),
+        "clean Gumbel T=0.8 top_k=20 content seq should remain eligible for 1-bit LM-head"
+    );
+    let presampled =
+        presample_single_seq_gumbel_with_policy(&model_s, &s, 0, 4, &ctx, SpecVerifyPolicy::Gumbel)
+            .unwrap();
+    let out_s = run_dflash_content_accept_at_row_with_presampled(
+        &model_s,
+        &mut s,
+        0,
+        &[1, 2, 3],
+        &verified_s,
+        &ctx,
+        presampled.as_deref(),
+    )
+    .expect("content accept outcome");
+    assert_eq!(out_s.bonus, Some(TRUE_TOK));
+    assert_eq!(model_s.d2h_calls.load(Ordering::SeqCst), 0);
+
+    // 3. Gumbel with top_k > 128: must NOT allow 1-bit even on clean content.
+    let mut s_big_k = make_gumbel_seq(0, false, 999);
+    s_big_k.think_ended = false;
+    s_big_k.tool_call_start_token = None;
+    s_big_k.top_k = 200;
+    let model_big = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+    stage_single_seq_gumbel_if_eligible_with_policy(
+        &model_big,
+        &s_big_k,
+        4,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    let _ = model_big.run_verify(Some(vec![TRUE_TOK; 4]));
+    assert!(
+        !model_big.used_1bit(),
+        "top_k > 128 must forbid 1-bit LM-head"
+    );
+}
+
+#[test]
+fn bug4_review_a_identical_t1_topk20_prompts_dropped_staging_must_not_run_1bit() {
+    let ctx = think_ctx(true, &[], false);
+    // Two identical clean T=1.0 top_k=20 prompts in one batch:
+    // scheduler stages both Gumbel reqs AND allow_1bit=true, then batched verify
+    // dedup (`unique_leaders.len() != seqs.len()`) filters `staged_gumbel_reqs`
+    // down to `None` (`publish_in_graph_gumbel = false`).
+    let mut s0 = make_gumbel_seq(0, false, 501);
+    s0.temperature = 1.0;
+    s0.top_k = 20;
+    s0.think_ended = false;
+    s0.tool_call_start_token = None;
+    let mut s1 = make_gumbel_seq(1, false, 502);
+    s1.temperature = 1.0;
+    s1.top_k = 20;
+    s1.think_ended = false;
+    s1.tool_call_start_token = None;
+    let active = [s0, s1];
+    let idxs = [0usize, 1];
+    let k_per_seq = [4usize, 4];
+    let row_bases = [0usize, 4];
+
+    let model = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    let staged_mask = stage_batched_gumbel_frame_if_eligible_with_policy(
+        &model,
+        &active,
+        &idxs,
+        &k_per_seq,
+        &row_bases,
+        8,
+        &ctx,
+        SpecVerifyPolicy::Gumbel,
+    );
+    assert_eq!(staged_mask, Some(vec![true, true]));
+
+    // Mirror `verify_qwen4_batched.rs`: consume staged reqs + allow_1bit,
+    // simulate dedup dropping `staged_gumbel_reqs` to `None` (`publish_in_graph_gumbel = false`),
+    // and evaluate the model's REAL `verify_lmhead_1bit_gumbel_reqs_ok` gate.
+    let raw_staged = model.staged_gumbel_reqs.lock().unwrap().take();
+    let raw_had_non_greedy = raw_staged
+        .as_ref()
+        .is_some_and(|reqs| reqs.iter().any(|r| r.temperature != 0.0));
+    let allow_1bit = model
+        .staged_allow_1bit
+        .lock()
+        .unwrap()
+        .take()
+        .unwrap_or(false);
+    assert!(raw_had_non_greedy && allow_1bit);
+
+    let gumbel_1bit_reqs_ok =
+        spark_model::model::TransformerModel::verify_lmhead_1bit_gumbel_reqs_ok(
+            raw_had_non_greedy,
+            false, // dedup dropped in-graph Gumbel -> publish_in_graph_gumbel == false
+            None,  // filtered staged_gumbel_reqs == None
+        );
+    let batched_1bit_used = allow_1bit && gumbel_1bit_reqs_ok;
+    assert!(
+        !batched_1bit_used,
+        "when dedup drops staged T>0 Gumbel reqs, model must materialize full BF16 logits so \
+         fallback sample_gumbel_verify_rows_batched does not hit stale buffers.logits()"
+    );
+}
+
+#[test]
+fn bug4_review_b_t1_accepted_tool_call_draft_mid_frame_must_not_hit_stale_logits() {
+    /// Fail-closed mock whose `copy_logits_to_host` mirrors `ensure_logits_readable`
+    /// after a 1-bit LM-head verify (`buffers_logits_valid == false`).
+    struct StaleLogitsFailModel(Poisoned1BitVerifyModel);
+
+    impl Model for StaleLogitsFailModel {
+        fn prefill(&self, t: &[u32], s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+            self.0.prefill(t, s, st)
+        }
+        fn prefill_chunk(
+            &self,
+            t: &[u32],
+            s: &mut SequenceState,
+            o: usize,
+            l: usize,
+            last: bool,
+            st: u64,
+        ) -> Result<DevicePtr> {
+            self.0.prefill_chunk(t, s, o, l, last, st)
+        }
+        fn decode(&self, t: u32, s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+            self.0.decode(t, s, st)
+        }
+        fn decode_batch(
+            &self,
+            t: &[u32],
+            s: &mut [&mut SequenceState],
+            st: u64,
+        ) -> Result<DevicePtr> {
+            self.0.decode_batch(t, s, st)
+        }
+        fn vocab_size(&self) -> usize {
+            self.0.vocab_size()
+        }
+        fn bind_gpu_to_thread(&self) -> Result<()> {
+            self.0.bind_gpu_to_thread()
+        }
+        fn synchronize_stream(&self, st: u64) -> Result<()> {
+            self.0.synchronize_stream(st)
+        }
+        fn alloc_sequence(&self) -> Result<SequenceState> {
+            self.0.alloc_sequence()
+        }
+        fn free_sequence(&self, s: &mut SequenceState) -> Result<()> {
+            self.0.free_sequence(s)
+        }
+        fn compact_sequence(&self, s: &mut SequenceState, k: usize) -> Result<bool> {
+            self.0.compact_sequence(s, k)
+        }
+        fn cache_sequence(&self, s: &SequenceState) {
+            self.0.cache_sequence(s)
+        }
+        fn logits_buffer_ptr(&self) -> DevicePtr {
+            self.0.logits_buffer_ptr()
+        }
+        fn copy_logits_to_host(&self, ptr: DevicePtr, _out: &mut [u8]) -> Result<()> {
+            anyhow::bail!(
+                "copy_logits_to_host: refused to read stale buffers.logits() (ptr={:#x})",
+                ptr.0
+            )
+        }
+        fn argmax_on_device(&self, p: DevicePtr, st: u64) -> Result<u32> {
+            self.0.argmax_on_device(p, st)
+        }
+        fn argmax_batch(&self, p: DevicePtr, n: usize, st: u64) -> Result<Vec<u32>> {
+            self.0.argmax_batch(p, n, st)
+        }
+        fn hidden_after_norm(&self) -> DevicePtr {
+            self.0.hidden_after_norm()
+        }
+        fn decode_verify(&self, t: &[u32], s: &mut SequenceState, st: u64) -> Result<Vec<u32>> {
+            self.0.decode_verify(t, s, st)
+        }
+        fn checkpoint_ssm_states(&self, s: &mut SequenceState) -> Result<()> {
+            self.0.checkpoint_ssm_states(s)
+        }
+        fn rollback_ssm_states(&self, s: &mut SequenceState, n: usize) -> Result<()> {
+            self.0.rollback_ssm_states(s, n)
+        }
+        fn generate_speculative(
+            &self,
+            p: &[u32],
+            sp: &spark_runtime::sampler::SamplingParams,
+            nd: usize,
+        ) -> Result<spark_model::engine::GenerateResult> {
+            self.0.generate_speculative(p, sp, nd)
+        }
+        fn has_proposer(&self) -> bool {
+            self.0.has_proposer()
+        }
+        fn has_self_speculative(&self) -> bool {
+            self.0.has_self_speculative()
+        }
+        fn decode_draft(&self, t: u32, s: &mut SequenceState, st: u64) -> Result<DevicePtr> {
+            self.0.decode_draft(t, s, st)
+        }
+        fn save_hidden_for_mtp(&self, r: usize, st: u64) -> Result<()> {
+            self.0.save_hidden_for_mtp(r, st)
+        }
+        fn run_mtp_propose(
+            &self,
+            t: u32,
+            p: usize,
+            s: &mut SequenceState,
+            st: u64,
+        ) -> Result<Option<u32>> {
+            self.0.run_mtp_propose(t, p, s, st)
+        }
+        fn run_mtp_propose_multi(
+            &self,
+            tok: u32,
+            pos: usize,
+            k: usize,
+            s: &mut SequenceState,
+            st: u64,
+            mask: Option<&[i32]>,
+        ) -> Result<Vec<u32>> {
+            self.0.run_mtp_propose_multi(tok, pos, k, s, st, mask)
+        }
+        fn trim_proposer_state(&self, s: &mut SequenceState, n: usize, st: u64) -> Result<()> {
+            self.0.trim_proposer_state(s, n, st)
+        }
+        fn decode_verify_graphed(
+            &self,
+            t: &[u32; 2],
+            s: &mut SequenceState,
+            st: u64,
+        ) -> Result<[u32; 2]> {
+            self.0.decode_verify_graphed(t, s, st)
+        }
+        fn decode_verify_graphed_k3(
+            &self,
+            t: &[u32; 3],
+            s: &mut SequenceState,
+            st: u64,
+        ) -> Result<[u32; 3]> {
+            self.0.decode_verify_graphed_k3(t, s, st)
+        }
+        fn decode_verify_graphed_k4(
+            &self,
+            t: &[u32; 4],
+            s: &mut SequenceState,
+            st: u64,
+        ) -> Result<[u32; 4]> {
+            self.0.decode_verify_graphed_k4(t, s, st)
+        }
+    }
+
+    let ctx = think_ctx(true, &[], false);
+    let mut a = make_gumbel_seq(0, false, 601);
+    a.temperature = 1.0;
+    a.top_k = 20;
+    a.think_ended = false;
+    a.inside_tool_body = false;
+    a.tool_call_start_token = Some(TOOL_CALL);
+    let model = StaleLogitsFailModel(Poisoned1BitVerifyModel::new(vec![
+        bf16_row_peak(
+            TRUE_TOK, 10.0, None
+        );
+        4
+    ]));
+
+    // Draft row 0 matches TOOL_CALL, followed by more rows in the same verify frame.
+    // Emitting TOOL_CALL flips `inside_tool_body` from false -> true, which must end
+    // the walk cleanly as a phase boundary instead of continuing to row 1 and hitting
+    // `copy_logits_to_host` on stale 1-bit verify logits.
+    let drafts = [TOOL_CALL, 11, 12];
+    let verified = [TOOL_CALL, 11, 12, 13];
+    let presampled = [TOOL_CALL, 11, 12, 13];
+    let out = run_dflash_content_accept_at_row_with_presampled(
+        &model,
+        &mut a,
+        0,
+        &drafts,
+        &verified,
+        &ctx,
+        Some(&presampled),
+    )
+    .expect("content accept outcome");
+
+    assert!(
+        !a.finished,
+        "mid-frame <tool_call> transition must not fail closed via stale copy_logits_to_host"
+    );
+    assert!(a.inside_tool_body);
+    assert_eq!(out.num_accepted, 0);
+    assert_eq!(out.bonus, Some(TOOL_CALL));
+    assert_eq!(out.consumed_rows, 1);
+    assert_eq!(a.output_tokens, vec![TOOL_CALL]);
+}
+
+#[test]
+fn bug4b_dflash_batched_step_staging_is_strictly_greedy_and_blocks_logits_readers() {
+    use crate::scheduler::verify_dflash_batched_step::stage_dflash_batched_verify_allow_logits_skip;
+
+    let ctx = think_ctx(true, &[], false);
+    let toks_2x4 = vec![vec![1u32, 2, 3, 4], vec![5, 6, 7, 8]];
+    let idxs_2 = [0usize, 1];
+    let clean_greedy = |slot: usize| {
+        let mut a = make_greedy_seq(slot, false);
+        a.think_ended = false;
+        a.tool_call_start_token = None;
+        a
+    };
+
+    // 1. Clean pure greedy content batch (C=2, K=4): allowed!
+    let active_clean = [clean_greedy(0), clean_greedy(1)];
+    let model_clean = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    let allowed = stage_dflash_batched_verify_allow_logits_skip(
+        &model_clean,
+        &active_clean,
+        &idxs_2,
+        &toks_2x4,
+        &ctx,
+    );
+    assert!(
+        allowed,
+        "clean pure greedy C=2 content batch should allow fused argmax logits skip"
+    );
+    assert_eq!(
+        *model_clean.staged_allow_1bit.lock().unwrap(),
+        Some(true),
+        "stage_dflash_batched_verify_allow_logits_skip must stage true on model"
+    );
+
+    // 2. Stochastic Gumbel-eligible sequence (T=0.8, top_k=20): MUST stage false
+    //    because `verify_dflash_batched_step` never stages Gumbel rows.
+    let mut stoch = make_gumbel_seq(1, false, 701);
+    stoch.think_ended = false;
+    stoch.tool_call_start_token = None;
+    let active_stoch = [clean_greedy(0), stoch];
+    let model_stoch = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    assert!(
+        !stage_dflash_batched_verify_allow_logits_skip(
+            &model_stoch,
+            &active_stoch,
+            &idxs_2,
+            &toks_2x4,
+            &ctx,
+        ),
+        "non-greedy sequence in dflash batched verify must forbid fused argmax"
+    );
+    assert_eq!(*model_stoch.staged_allow_1bit.lock().unwrap(), Some(false));
+
+    // 3. `think_ended=true` with `<think>`/`</think>` tags: MUST stage false
+    //    so `dflash_think_mask_verified_at_row` can read resident BF16 logits.
+    let mut te = clean_greedy(1);
+    te.think_ended = true;
+    te.think_start_token = Some(THINK_START);
+    let active_te = [clean_greedy(0), te];
+    let model_te = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    assert!(
+        !stage_dflash_batched_verify_allow_logits_skip(
+            &model_te, &active_te, &idxs_2, &toks_2x4, &ctx,
+        ),
+        "think_ended content with think tags must forbid fused argmax"
+    );
+    assert_eq!(*model_te.staged_allow_1bit.lock().unwrap(), Some(false));
+
+    // 4. `inside_thinking=true` with `tool_call_start_token=Some`: MUST stage false
+    //    so `run_dflash_thinking_accept_at_row` can read resident BF16 logits.
+    let mut th = make_greedy_seq(1, true);
+    th.tool_call_start_token = Some(TOOL_CALL);
+    let active_th = [clean_greedy(0), th];
+    let model_th = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    assert!(
+        !stage_dflash_batched_verify_allow_logits_skip(
+            &model_th, &active_th, &idxs_2, &toks_2x4, &ctx,
+        ),
+        "inside_thinking with tool_call_start_token must forbid fused argmax"
+    );
+    assert_eq!(*model_th.staged_allow_1bit.lock().unwrap(), Some(false));
+
+    // 5. `top_logprobs=Some(5)` on any sequence in the batch: MUST stage false.
+    let mut lp = clean_greedy(1);
+    lp.top_logprobs = Some(5);
+    let active_lp = [clean_greedy(0), lp];
+    let model_lp = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 8]);
+    assert!(
+        !stage_dflash_batched_verify_allow_logits_skip(
+            &model_lp, &active_lp, &idxs_2, &toks_2x4, &ctx,
+        ),
+        "top_logprobs request must forbid fused argmax"
+    );
+    assert_eq!(*model_lp.staged_allow_1bit.lock().unwrap(), Some(false));
+
+    // 6. Empty batch or length mismatch: MUST fail closed to false.
+    let model_empty = Poisoned1BitVerifyModel::new(vec![bf16_row_peak(TRUE_TOK, 10.0, None); 4]);
+    assert!(!stage_dflash_batched_verify_allow_logits_skip(
+        &model_empty,
+        &active_clean,
+        &[],
+        &[],
+        &ctx,
+    ));
+    assert_eq!(*model_empty.staged_allow_1bit.lock().unwrap(), Some(false));
+}

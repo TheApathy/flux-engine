@@ -455,6 +455,24 @@ pub trait Model: Send + Sync {
         None
     }
 
+    /// Stage whether the immediately following verify forward is permitted to
+    /// use the 1-bit LM-head shortlist path (`qwen4_lm_head_1bit`), which does
+    /// NOT materialize full BF16 logits into `buffers.logits()`.
+    ///
+    /// Fail-closed contract: defaults to `false` and is one-shot consumed at
+    /// verify entry (`verify_d.rs` / `verify_qwen4_batched.rs`), so any caller
+    /// that does not explicitly prove every sequence in the verify frame will
+    /// stay on the raw-argmax / in-graph-Gumbel fast path always receives full
+    /// materialized BF16 logits.
+    fn stage_next_verify_allow_1bit_lmhead(&self, _allow: bool) {}
+
+    /// Whether `buffers.logits()` currently holds freshly materialized full
+    /// logits (`false` immediately after a 1-bit LM-head verify that skipped
+    /// writing `buffers.logits()`).
+    fn verify_logits_valid(&self) -> bool {
+        true
+    }
+
     /// Return the hidden state after final norm from the last decode step.
     ///
     /// Used by MTP speculative decoding: the MTP head takes the target model's

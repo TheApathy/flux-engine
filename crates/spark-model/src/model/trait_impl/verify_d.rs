@@ -1011,7 +1011,21 @@ impl TransformerModel {
         &self,
         tokens: &[u32],
         seq: &mut SequenceState,
+        stream: u64,
+    ) -> Result<Vec<u32>> {
+        // Internal callers (K2/K3/K4/dflash_batched fallbacks) never opt into
+        // 1-bit LM-head: clear any leftover permission and force full logits.
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
+        self.decode_verify_graphed_kgamma_dispatch_with_1bit(tokens, seq, stream, false)
+    }
+
+    pub(super) fn decode_verify_graphed_kgamma_dispatch_with_1bit(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
         _stream: u64,
+        allow_1bit_lmhead: bool,
     ) -> Result<Vec<u32>> {
         super::super::final_norm::check_partial_head_admission(
             &self.config,
@@ -2251,6 +2265,9 @@ impl TransformerModel {
             && !receipt_on
             && self.config.pp_rank == 0
             && (1..=spark_runtime::sampler::device_topk::GUMBEL_VERIFY_MAX_ROWS).contains(&k);
+        let raw_staged_gumbel_had_non_greedy = staged_gumbel_reqs
+            .as_ref()
+            .is_some_and(|reqs| reqs.iter().any(|r| r.temperature != 0.0));
         let staged_gumbel_reqs = staged_gumbel_reqs.filter(|reqs| {
             unified_tail_available
                 && reqs.len() == k
@@ -2315,15 +2332,18 @@ impl TransformerModel {
             self.use_target_high_precision_lm_head(),
             crate::layers::qwen4_fast_proj::coalesced_nvfp4_dense_enabled(),
         );
-        let gumbel_1bit_reqs_ok = !staged_gumbel_reqs.as_ref().is_some_and(|reqs| {
-            reqs.iter()
-                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
-        });
-        let use_lmhead_1bit_refine = !serial.lm_head
+        let gumbel_1bit_reqs_ok = Self::verify_lmhead_1bit_gumbel_reqs_ok(
+            raw_staged_gumbel_had_non_greedy,
+            publish_in_graph_gumbel,
+            staged_gumbel_reqs.as_deref(),
+        );
+        let use_lmhead_1bit_refine = allow_1bit_lmhead
+            && !serial.lm_head
             && !dfs_active
             && !stage_capture
             && !receipt_on
             && !kgamma_debug_dump
+            && !layer_resolution_probe_enabled()
             && !rejection_tail_active
             && self.config.pp_rank == 0
             && gumbel_1bit_reqs_ok
@@ -2334,6 +2354,17 @@ impl TransformerModel {
                 self.config.vocab_size,
                 self.config.final_logit_softcapping,
             );
+        Self::record_lmhead_1bit_gate_stat(
+            "verify_d",
+            use_lmhead_1bit_refine,
+            allow_1bit_lmhead,
+            raw_staged_gumbel_had_non_greedy && !publish_in_graph_gumbel,
+        );
+        if use_lmhead_1bit_refine {
+            // Fail-closed immediately before launch/replay: 1-bit LM-head does
+            // not materialize `buffers.logits()`.
+            self.note_buffers_logits_valid(false);
+        }
         let qwen4_layer0_prefix_graph = defer_qwen4_embed
             && qwen4_graph_prefix
             && super::verify_qwen4_batched::qwen4_layer0_prefix_graph_enabled()
@@ -3651,6 +3682,12 @@ impl TransformerModel {
                     self.gpu.launch_graph(graph, stream)?;
                 }
             }
+        }
+
+        // Converge BOTH retained-graph replay and capture/eager execution:
+        // full-head verify materialized `buffers.logits()`, 1-bit verify did not.
+        if self.config.pp_rank == 0 {
+            self.note_buffers_logits_valid(!use_lmhead_1bit_refine);
         }
 
         drop(tc_dense_guard);

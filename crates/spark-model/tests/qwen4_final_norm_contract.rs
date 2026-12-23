@@ -22,8 +22,17 @@ fn compact(source: &str) -> String {
     source.chars().filter(|ch| !ch.is_whitespace()).collect()
 }
 
+fn compact_code(source: &str) -> String {
+    source
+        .lines()
+        .map(|line| line.split("//").next().unwrap_or(line))
+        .flat_map(str::chars)
+        .filter(|ch| !ch.is_whitespace())
+        .collect()
+}
+
 fn admission_is_first_statement(source: &str, function: &str, admission: &str) -> bool {
-    let source = compact(source);
+    let source = compact_code(source);
     let Some((_, signature)) = source.split_once(&format!("fn{function}(")) else {
         return false;
     };
@@ -32,6 +41,8 @@ fn admission_is_first_statement(source: &str, function: &str, admission: &str) -
     };
     body.starts_with(admission)
 }
+
+const VERIFY_KGAMMA_OUTER_WRAPPER_BODY: &str = "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);self.decode_verify_graphed_kgamma_dispatch_with_1bit(tokens,seq,stream,false)}";
 
 fn partial_head_entrypoints() -> [(&'static str, &'static str, &'static str); 3] {
     [
@@ -48,8 +59,10 @@ fn partial_head_entrypoints() -> [(&'static str, &'static str, &'static str); 3]
             "super::final_norm::check_partial_head_admission(&self.config,super::final_norm::PartialHead::EarlyExit,true,)?;",
         ),
         (
+            // Bug #4 moved the admitted body into decode_verify_graphed_kgamma_dispatch_with_1bit;
+            // the outer wrapper is pinned separately to host-only atomic store + delegate.
             "trait_impl/verify_d.rs",
-            "decode_verify_graphed_kgamma_dispatch",
+            "decode_verify_graphed_kgamma_dispatch_with_1bit",
             "super::super::final_norm::check_partial_head_admission(&self.config,super::super::final_norm::PartialHead::LayerResolutionProbe,layer_resolution_probe_enabled(),)?;",
         ),
     ]
@@ -75,13 +88,28 @@ fn unsupported_partial_heads_are_rejected_before_any_entrypoint_effects() {
         ),
         "impl_b3.rs:run_mtp_propose_inner must only run host checks before the admitted body"
     );
+    let verify_wrapper =
+        fs::read_to_string(model.join("trait_impl/verify_d.rs")).expect("read verify_d.rs");
+    assert!(
+        admission_is_first_statement(
+            &verify_wrapper,
+            "decode_verify_graphed_kgamma_dispatch",
+            VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        ),
+        "trait_impl/verify_d.rs:decode_verify_graphed_kgamma_dispatch must only clear staged_verify_allow_1bit_lmhead and delegate with false"
+    );
 }
 
 #[test]
 fn admission_contract_rejects_late_removed_and_ignored_guards() {
     let model = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/model");
     for (relative, function, admission) in partial_head_entrypoints() {
-        let source = compact(&fs::read_to_string(model.join(relative)).expect("read entrypoint"));
+        let raw_source = fs::read_to_string(model.join(relative)).expect("read entrypoint");
+        assert!(
+            admission_is_first_statement(&raw_source, function, admission),
+            "{relative}:{function} unmodified source must satisfy the admission contract before testing mutants"
+        );
+        let source = compact_code(&raw_source);
         for effect in [
             "self.checkpoint_ssm_states(seq)?;",
             "self.k8a_late_replay_if_pending(seq)?;",
@@ -106,6 +134,44 @@ fn admission_contract_rejects_late_removed_and_ignored_guards() {
             );
         }
     }
+
+    let verify_wrapper = compact_code(
+        &fs::read_to_string(model.join("trait_impl/verify_d.rs")).expect("read verify_d.rs"),
+    );
+    assert!(
+        admission_is_first_statement(
+            &verify_wrapper,
+            "decode_verify_graphed_kgamma_dispatch",
+            VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        ),
+        "unmodified verify_d.rs wrapper must satisfy whole-body pin before testing mutants"
+    );
+    let extra_stmt = verify_wrapper.replacen(
+        VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        &format!("self.checkpoint_ssm_states(seq)?;{VERIFY_KGAMMA_OUTER_WRAPPER_BODY}"),
+        1,
+    );
+    assert!(
+        !admission_is_first_statement(
+            &extra_stmt,
+            "decode_verify_graphed_kgamma_dispatch",
+            VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        ),
+        "verify_d.rs outer wrapper accepted an extra statement before delegation"
+    );
+    let trailing_stmt = verify_wrapper.replacen(
+        VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        &VERIFY_KGAMMA_OUTER_WRAPPER_BODY.replace('}', ";Ok(Vec::new())}"),
+        1,
+    );
+    assert!(
+        !admission_is_first_statement(
+            &trailing_stmt,
+            "decode_verify_graphed_kgamma_dispatch",
+            VERIFY_KGAMMA_OUTER_WRAPPER_BODY,
+        ),
+        "verify_d.rs outer wrapper accepted a trailing statement after delegation"
+    );
 }
 
 #[test]

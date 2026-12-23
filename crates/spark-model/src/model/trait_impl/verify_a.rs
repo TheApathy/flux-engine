@@ -34,6 +34,16 @@ impl TransformerModel {
         seq: &mut SequenceState,
         stream: u64,
     ) -> Result<Vec<u32>> {
+        self.decode_verify_dispatch_with_allow_skip(tokens, seq, stream, false)
+    }
+
+    pub(super) fn decode_verify_dispatch_with_allow_skip(
+        &self,
+        tokens: &[u32],
+        seq: &mut SequenceState,
+        stream: u64,
+        allow_logits_skip: bool,
+    ) -> Result<Vec<u32>> {
         let k = tokens.len();
         if k == 0 {
             return Ok(Vec::new());
@@ -211,9 +221,11 @@ impl TransformerModel {
             self.buffers.scratch(),
             k as u32,
             vocab as u32,
+            allow_logits_skip,
             stream,
         )? {
             self.lm_head_batched(normed, k as u32, stream)?;
+            self.note_buffers_logits_valid(true);
             for t in 0..k {
                 let logits_t = self.buffers.logits().offset(t * vocab * bf16);
                 let out_ptr = self.buffers.scratch().offset(t * 4);

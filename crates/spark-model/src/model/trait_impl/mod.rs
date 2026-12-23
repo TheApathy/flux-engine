@@ -74,7 +74,9 @@ impl Model for TransformerModel {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
         self.ep_head_sync_for_prefill(seq, 0)?;
-        self.prefill_dispatch(tokens, seq, stream)
+        let ptr = self.prefill_dispatch(tokens, seq, stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn prefill_chunk(
         &self,
@@ -88,7 +90,16 @@ impl Model for TransformerModel {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
         self.ep_head_sync_for_prefill(seq, chunk_start)?;
-        self.prefill_chunk_dispatch(tokens, seq, chunk_start, chunk_len, is_last_chunk, stream)
+        let ptr = self.prefill_chunk_dispatch(
+            tokens,
+            seq,
+            chunk_start,
+            chunk_len,
+            is_last_chunk,
+            stream,
+        )?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn supports_prefill_twophase(&self) -> bool {
         // Qwen4's fast-prefill lineage is request scoped and must stay on the
@@ -105,7 +116,9 @@ impl Model for TransformerModel {
     ) -> Result<DevicePtr> {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
-        self.prefill_twophase_dispatch(tokens, seq, chunk_size, stream)
+        let ptr = self.prefill_twophase_dispatch(tokens, seq, chunk_size, stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn resume_conversation(&self, seq: &mut SequenceState, prompt: &[u32]) -> Result<usize> {
         self.qwen4_seqstate_cache_resume(prompt, seq)
@@ -117,7 +130,9 @@ impl Model for TransformerModel {
         self.qwen4_seqstate_cache_save_if_due(seq);
         self.qwen4_seqstate_roundtrip_if_due(seq)?;
         self.ep_head_sync_for_decode(seq)?;
-        self.decode_dispatch(token, seq, _stream)
+        let ptr = self.decode_dispatch(token, seq, _stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn decode_batch(
         &self,
@@ -132,7 +147,9 @@ impl Model for TransformerModel {
             self.qwen4_seqstate_cache_save_if_due(seq);
             self.qwen4_seqstate_roundtrip_if_due(seq)?;
         }
-        self.decode_batch_dispatch(tokens, seqs, stream)
+        let ptr = self.decode_batch_dispatch(tokens, seqs, stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn mixed_forward(
         &self,
@@ -148,7 +165,7 @@ impl Model for TransformerModel {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
         self.try_drain_dflash_early_stage1()?;
-        self.mixed_forward_dispatch(
+        let res = self.mixed_forward_dispatch(
             decode_tokens,
             decode_seqs,
             prefill_tokens,
@@ -157,7 +174,10 @@ impl Model for TransformerModel {
             prefill_chunk_len,
             prefill_is_last,
             stream,
-        )
+        )?;
+        self.note_buffers_logits_written_if_in_arena(res.decode_logits);
+        self.note_buffers_logits_written_if_in_arena(res.prefill_logits);
+        Ok(res)
     }
 
     /// Model-level batched prefill. The concrete dispatch owns every safe
@@ -170,7 +190,11 @@ impl Model for TransformerModel {
     ) -> Result<Vec<DevicePtr>> {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
-        self.prefill_batch_chunk_dispatch(streams, stream)
+        let ptrs = self.prefill_batch_chunk_dispatch(streams, stream)?;
+        for &ptr in &ptrs {
+            self.note_buffers_logits_written_if_in_arena(ptr);
+        }
+        Ok(ptrs)
     }
     fn mixed_forward_batch(
         &self,
@@ -203,6 +227,10 @@ impl Model for TransformerModel {
             self.decode_batch_dispatch(decode_tokens, decode_seqs, stream)?
         };
         let prefill_logits = self.prefill_batch_chunk_dispatch(prefill_streams, stream)?;
+        self.note_buffers_logits_written_if_in_arena(decode_logits);
+        for &ptr in &prefill_logits {
+            self.note_buffers_logits_written_if_in_arena(ptr);
+        }
         Ok(crate::traits::MixedBatchResult {
             decode_logits,
             prefill_logits,
@@ -266,6 +294,7 @@ impl Model for TransformerModel {
     }
     fn copy_logits_to_host(&self, logits_ptr: DevicePtr, dst: &mut [u8]) -> Result<()> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_ptr, "copy_logits_to_host")?;
         self.copy_logits_to_host_dispatch(logits_ptr, dst)
     }
     fn logits_ptr_is_fp32(&self, logits_ptr: DevicePtr) -> bool {
@@ -276,10 +305,12 @@ impl Model for TransformerModel {
     }
     fn argmax_on_device(&self, logits_ptr: DevicePtr, _stream: u64) -> Result<u32> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_ptr, "argmax_on_device")?;
         self.argmax_on_device_dispatch(logits_ptr, _stream)
     }
     fn argmax_batch(&self, logits_ptr: DevicePtr, n: usize, _stream: u64) -> Result<Vec<u32>> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_ptr, "argmax_batch")?;
         self.argmax_batch_dispatch(logits_ptr, n, _stream)
     }
     fn device_topk_supported(&self) -> bool {
@@ -294,6 +325,7 @@ impl Model for TransformerModel {
         m: usize,
     ) -> Result<Vec<(u32, f32)>> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_row, "topk_candidates")?;
         self.topk_candidates_dispatch(logits_row, temperature, m)
     }
     fn edited_sum_exp(
@@ -302,6 +334,7 @@ impl Model for TransformerModel {
         edits: &[(u32, spark_runtime::sampler::f2_certify::PreF2Edit)],
     ) -> Result<spark_runtime::sampler::f2_certify::SumExpStats> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_row, "edited_sum_exp")?;
         self.edited_sum_exp_dispatch(logits_row, edits)
     }
     fn sample_gumbel_verify_rows_batched(
@@ -311,6 +344,7 @@ impl Model for TransformerModel {
         reqs: &[spark_runtime::sampler::device_topk::GumbelVerifyRowSpec],
     ) -> Result<Option<Vec<u32>>> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_base, "sample_gumbel_verify_rows_batched")?;
         self.sample_gumbel_verify_rows_batched_dispatch(logits_base, vocab_stride, reqs)
     }
     fn stage_next_verify_gumbel_rows(
@@ -339,6 +373,7 @@ impl Model for TransformerModel {
         reqs: &[crate::model::trait_impl::device_topk::RejectionVerifyRowSpec],
     ) -> Result<Option<Vec<crate::model::trait_impl::device_topk::PackedRejectionWord>>> {
         crate::model::verify_failure::check()?;
+        self.ensure_logits_readable(logits_base, "sample_rejection_verify_rows_batched")?;
         self.sample_rejection_verify_rows_batched_dispatch(logits_base, vocab_stride, reqs)
     }
     fn stage_next_verify_rejection_rows(
@@ -357,6 +392,14 @@ impl Model for TransformerModel {
     ) -> Option<Vec<crate::model::trait_impl::device_topk::PackedRejectionWord>> {
         self.in_graph_rejection_verify_words.lock().take()
     }
+    fn stage_next_verify_allow_1bit_lmhead(&self, allow: bool) {
+        self.staged_verify_allow_1bit_lmhead
+            .store(allow, std::sync::atomic::Ordering::Release);
+    }
+    fn verify_logits_valid(&self) -> bool {
+        self.buffers_logits_valid
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
     fn hidden_after_norm(&self) -> DevicePtr {
         self.hidden_after_norm_dispatch()
     }
@@ -366,13 +409,20 @@ impl Model for TransformerModel {
         seq: &mut SequenceState,
         stream: u64,
     ) -> Result<Vec<u32>> {
+        // Consume one-shot logits-skip permission BEFORE the first `?` so an
+        // early failure can never leak permission into a subsequent verify call.
+        let allow_logits_skip = self
+            .staged_verify_allow_1bit_lmhead
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         self.begin_verify_frame(seq, tokens.len())?;
         if self.loop_runtime.is_some() {
-            return self.decode_verify_looped(tokens, seq, stream);
+            let out = self.decode_verify_looped(tokens, seq, stream)?;
+            self.note_buffers_logits_valid(true);
+            return Ok(out);
         }
-        self.decode_verify_dispatch(tokens, seq, stream)
+        self.decode_verify_dispatch_with_allow_skip(tokens, seq, stream, allow_logits_skip)
     }
     fn checkpoint_ssm_states(&self, seq: &mut SequenceState) -> Result<()> {
         crate::model::verify_failure::check()?;
@@ -460,7 +510,9 @@ impl Model for TransformerModel {
     fn decode_draft(&self, token: u32, seq: &mut SequenceState, stream: u64) -> Result<DevicePtr> {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
-        self.decode_draft_dispatch(token, seq, stream)
+        let ptr = self.decode_draft_dispatch(token, seq, stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn decode_draft_sparse(
         &self,
@@ -471,7 +523,9 @@ impl Model for TransformerModel {
     ) -> Result<DevicePtr> {
         crate::model::verify_failure::check()?;
         self.ensure_verify_healthy()?;
-        self.decode_draft_sparse_dispatch(token, thresh_frac, seq, stream)
+        let ptr = self.decode_draft_sparse_dispatch(token, thresh_frac, seq, stream)?;
+        self.note_buffers_logits_written_if_in_arena(ptr);
+        Ok(ptr)
     }
     fn cache_sequence(&self, seq: &SequenceState) {
         if crate::model::verify_failure::check().is_err() {
@@ -594,15 +648,22 @@ impl Model for TransformerModel {
         seq: &mut SequenceState,
         _stream: u64,
     ) -> Result<[u32; 2]> {
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
         if self.loop_runtime.is_some() {
             let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            self.note_buffers_logits_valid(true);
             return Ok([v[0], v[1]]);
         }
-        self.decode_verify_graphed_dispatch(tokens, seq, _stream)
+        let out = self.decode_verify_graphed_dispatch(tokens, seq, _stream)?;
+        if !self.config.is_qwen4_exp() {
+            self.note_buffers_logits_valid(true);
+        }
+        Ok(out)
     }
     fn decode_verify_graphed_k3(
         &self,
@@ -610,15 +671,22 @@ impl Model for TransformerModel {
         seq: &mut SequenceState,
         _stream: u64,
     ) -> Result<[u32; 3]> {
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
         if self.loop_runtime.is_some() {
             let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            self.note_buffers_logits_valid(true);
             return Ok([v[0], v[1], v[2]]);
         }
-        self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream)
+        let out = self.decode_verify_graphed_k3_dispatch(tokens, seq, _stream)?;
+        if !self.config.is_qwen4_exp() {
+            self.note_buffers_logits_valid(true);
+        }
+        Ok(out)
     }
     fn decode_verify_k3_batched_csk(
         &self,
@@ -626,6 +694,8 @@ impl Model for TransformerModel {
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<[u32; 3]>> {
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::model::verify_failure::check()?;
         if self.config.is_qwen4_exp() {
             anyhow::ensure!(
@@ -641,7 +711,9 @@ impl Model for TransformerModel {
                 None => Ok(Vec::new()),
             };
         }
-        self.decode_verify_k3_batched_csk_dispatch(tokens_per_seq, seqs)
+        let out = self.decode_verify_k3_batched_csk_dispatch(tokens_per_seq, seqs)?;
+        self.note_buffers_logits_valid(true);
+        Ok(out)
     }
     fn decode_verify_k2_batched_csk(
         &self,
@@ -649,6 +721,8 @@ impl Model for TransformerModel {
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<[u32; 2]>> {
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::model::verify_failure::check()?;
         if self.config.is_qwen4_exp() {
             anyhow::ensure!(
@@ -664,7 +738,9 @@ impl Model for TransformerModel {
                 None => Ok(Vec::new()),
             };
         }
-        self.decode_verify_k2_batched_csk_dispatch(tokens_per_seq, seqs)
+        let out = self.decode_verify_k2_batched_csk_dispatch(tokens_per_seq, seqs)?;
+        self.note_buffers_logits_valid(true);
+        Ok(out)
     }
     fn decode_verify_graphed_k4(
         &self,
@@ -672,15 +748,22 @@ impl Model for TransformerModel {
         seq: &mut SequenceState,
         _stream: u64,
     ) -> Result<[u32; 4]> {
+        self.staged_verify_allow_1bit_lmhead
+            .store(false, std::sync::atomic::Ordering::Release);
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
         if self.loop_runtime.is_some() {
             let v = self.decode_verify_looped(tokens, seq, _stream)?;
+            self.note_buffers_logits_valid(true);
             return Ok([v[0], v[1], v[2], v[3]]);
         }
-        self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)
+        let out = self.decode_verify_graphed_k4_dispatch(tokens, seq, _stream)?;
+        if !self.config.is_qwen4_exp() {
+            self.note_buffers_logits_valid(true);
+        }
+        Ok(out)
     }
     fn decode_verify_dflash_batched(
         &self,
@@ -688,6 +771,11 @@ impl Model for TransformerModel {
         seqs: &mut [&mut SequenceState],
         _stream: u64,
     ) -> Result<Vec<Vec<u32>>> {
+        // Consume one-shot logits-skip permission BEFORE the first `?` so an
+        // early failure (or Qwen4 C=1 delegation) can never leak permission.
+        let allow_logits_skip = self
+            .staged_verify_allow_1bit_lmhead
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         crate::model::verify_failure::check()?;
         self.try_drain_dflash_early_stage1()?;
         if self.config.is_qwen4_exp() {
@@ -704,14 +792,22 @@ impl Model for TransformerModel {
                 None => Ok(Vec::new()),
             };
         }
-        self.decode_verify_dflash_batched_dispatch(tokens_per_seq, seqs)
+        self.decode_verify_dflash_batched_dispatch_with_allow_skip(
+            tokens_per_seq,
+            seqs,
+            allow_logits_skip,
+        )
     }
     fn decode_verify_qwen4_batched(
         &self,
         tokens_per_seq: &[Vec<u32>],
         seqs: &mut [&mut SequenceState],
     ) -> Result<Vec<Vec<u32>>> {
-        self.try_drain_dflash_early_stage1()?;
+        if let Err(err) = self.try_drain_dflash_early_stage1() {
+            self.staged_verify_allow_1bit_lmhead
+                .store(false, std::sync::atomic::Ordering::Release);
+            return Err(err);
+        }
         self.decode_verify_qwen4_batched_dispatch(tokens_per_seq, seqs)
     }
     fn begin_verify_qwen4_batch(&self, seqs: &mut [&mut SequenceState], k: usize) -> Result<()> {
@@ -776,14 +872,27 @@ impl Model for TransformerModel {
         seq: &mut SequenceState,
         _stream: u64,
     ) -> Result<Vec<u32>> {
+        // Consume one-shot 1-bit permission BEFORE the first `?` so an early
+        // failure (verify_failure / ep_head_sync / begin_verify_frame / looped)
+        // can never leak permission into a later verify call.
+        let allow_1bit_lmhead = self
+            .staged_verify_allow_1bit_lmhead
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         crate::model::verify_failure::check()?;
         self.ep_head_sync_for_verify(seq)?;
         self.begin_verify_frame(seq, tokens.len())?;
         if self.loop_runtime.is_some() {
             self.try_drain_dflash_early_stage1()?;
-            return self.decode_verify_looped(tokens, seq, _stream);
+            let out = self.decode_verify_looped(tokens, seq, _stream)?;
+            self.note_buffers_logits_valid(true);
+            return Ok(out);
         }
-        self.decode_verify_graphed_kgamma_dispatch(tokens, seq, _stream)
+        self.decode_verify_graphed_kgamma_dispatch_with_1bit(
+            tokens,
+            seq,
+            _stream,
+            allow_1bit_lmhead,
+        )
     }
     fn k1_stage_diag_requested(&self, pre_verify_len: usize, tokens: &[u32]) -> Result<bool> {
         crate::model::k1_stage_diag::requested_at(pre_verify_len, tokens)

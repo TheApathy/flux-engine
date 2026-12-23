@@ -52,6 +52,7 @@ pub(super) fn stage_batched_gumbel_frame_if_eligible_with_policy(
 ) -> Option<Vec<bool>> {
     use crate::scheduler::spec_policy_accept::{
         VerifyTailRowMode, classify_verify_tail_row_mode, push_verify_tail_row_specs,
+        seq_allows_1bit_verify_lmhead,
     };
     if total_rows == 0
         || total_rows > spark_model::layer::QWEN4_CROSS_SEQ_MAX_ROWS
@@ -59,12 +60,19 @@ pub(super) fn stage_batched_gumbel_frame_if_eligible_with_policy(
         || idxs.len() != k_per_seq.len()
         || idxs.len() != row_bases.len()
     {
+        model.stage_next_verify_allow_1bit_lmhead(false);
         return None;
     }
     let logits_base = model.logits_buffer_ptr();
     if model.decode_logits_fp32() || model.logits_ptr_is_fp32(logits_base) {
+        model.stage_next_verify_allow_1bit_lmhead(false);
         return None;
     }
+    let allow_1bit = !idxs.is_empty()
+        && idxs.iter().enumerate().all(|(s, &idx)| {
+            seq_allows_1bit_verify_lmhead(&active[idx], k_per_seq[s], think, policy)
+        });
+    model.stage_next_verify_allow_1bit_lmhead(allow_1bit);
     let mut modes = [VerifyTailRowMode::GreedyArgmax; spark_model::layer::QWEN4_CROSS_SEQ_MAX_ROWS];
     let mut any_non_greedy = false;
     for (s, &idx) in idxs.iter().enumerate() {

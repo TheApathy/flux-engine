@@ -2949,6 +2949,9 @@ impl TransformerModel {
         *self.in_graph_gumbel_verify_tokens.lock() = None;
         let staged_rejection_reqs = self.staged_verify_rejection_rows.lock().take();
         *self.in_graph_rejection_verify_words.lock() = None;
+        let allow_1bit_lmhead = self
+            .staged_verify_allow_1bit_lmhead
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         crate::model::verify_failure::check()?;
         let views: Vec<&SequenceState> = seqs.iter().map(|seq| &**seq).collect();
         let frame = self.qwen4_cross_seq_admission(tokens_per_seq, &views)?;
@@ -3034,6 +3037,7 @@ impl TransformerModel {
             seqs,
             staged_gumbel_reqs,
             staged_rejection_reqs,
+            allow_1bit_lmhead,
         );
         if result.is_err() {
             self.poison_owned_batch(seqs);
@@ -3053,12 +3057,16 @@ impl TransformerModel {
         *self.in_graph_gumbel_verify_tokens.lock() = None;
         let staged_rejection_reqs = self.staged_verify_rejection_rows.lock().take();
         *self.in_graph_rejection_verify_words.lock() = None;
+        let allow_1bit_lmhead = self
+            .staged_verify_allow_1bit_lmhead
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         self.decode_verify_qwen4_batched_unowned_inner(
             frame,
             tokens_per_seq,
             seqs,
             staged_gumbel_reqs,
             staged_rejection_reqs,
+            allow_1bit_lmhead,
         )
     }
 
@@ -3069,6 +3077,7 @@ impl TransformerModel {
         seqs: &mut [&mut SequenceState],
         staged_gumbel_reqs: Option<Vec<spark_runtime::sampler::device_topk::GumbelVerifyRowSpec>>,
         staged_rejection_reqs: Option<Vec<super::device_topk::RejectionVerifyRowSpec>>,
+        allow_1bit_lmhead: bool,
     ) -> Result<Vec<Vec<u32>>> {
         let _ragged_scope = crate::layers::Qwen4CrossSeqRaggedScopeGuard::enter(
             frame.is_ragged() || frame.min_k() == 1,
@@ -3262,6 +3271,9 @@ impl TransformerModel {
             && !receipt_on
             && (vocab as usize) == self.config.vocab_size
             && (1..=spark_runtime::sampler::device_topk::GUMBEL_VERIFY_MAX_ROWS).contains(&u_rows);
+        let raw_staged_gumbel_had_non_greedy = staged_gumbel_reqs
+            .as_ref()
+            .is_some_and(|reqs| reqs.iter().any(|r| r.temperature != 0.0));
         let staged_gumbel_reqs = staged_gumbel_reqs.filter(|reqs| {
             unified_tail_available
                 && reqs.len() == u_rows
@@ -3294,11 +3306,13 @@ impl TransformerModel {
             && staged_gumbel_reqs
                 .as_ref()
                 .is_some_and(|reqs| reqs.iter().any(|r| r.temperature > 0.0));
-        let gumbel_1bit_reqs_ok = !staged_gumbel_reqs.as_ref().is_some_and(|reqs| {
-            reqs.iter()
-                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
-        });
-        let batched_1bit_ready = self.config.pp_rank == 0
+        let gumbel_1bit_reqs_ok = Self::verify_lmhead_1bit_gumbel_reqs_ok(
+            raw_staged_gumbel_had_non_greedy,
+            publish_in_graph_gumbel,
+            staged_gumbel_reqs.as_deref(),
+        );
+        let batched_1bit_ready = allow_1bit_lmhead
+            && self.config.pp_rank == 0
             && !receipt_on
             && gumbel_1bit_reqs_ok
             && self.verify_lmhead_vocab() as usize == self.config.vocab_size
@@ -3321,6 +3335,21 @@ impl TransformerModel {
         } else {
             BatchedVerifyTailMode::Argmax
         };
+        let lmhead_1bit_used = matches!(
+            tail_mode,
+            BatchedVerifyTailMode::Gumbel1Bit | BatchedVerifyTailMode::Argmax1Bit
+        );
+        Self::record_lmhead_1bit_gate_stat(
+            "verify_qwen4_batched",
+            lmhead_1bit_used,
+            allow_1bit_lmhead,
+            raw_staged_gumbel_had_non_greedy && !publish_in_graph_gumbel,
+        );
+        if lmhead_1bit_used {
+            // Fail-closed immediately before launch/replay: 1-bit LM-head does
+            // not materialize `buffers.logits()`.
+            self.note_buffers_logits_valid(false);
+        }
         // Stage `flat_tokens` into `buffers.scratch()` (disjoint from
         // `qwen4_verify_attn_meta`, SSM descriptor tables, and tail staging
         // buffers) alongside the unified tail params in ONE
@@ -4071,6 +4100,9 @@ impl TransformerModel {
                 .map(|s| vec![0u32; frame.seq_k(s)])
                 .collect());
         }
+        // Converge BOTH retained-graph replay and capture/eager execution:
+        // full-head verify materialized `buffers.logits()`, 1-bit verify did not.
+        self.note_buffers_logits_valid(!lmhead_1bit_used);
         if unique_leaders.len() < seqs.len() {
             let vocab_row_bytes = vocab as usize * 2;
             for s in (0..seqs.len()).rev() {
@@ -4085,12 +4117,14 @@ impl TransformerModel {
                         k_s * row_bytes,
                         stream,
                     )?;
-                    self.gpu.copy_d2d_async(
-                        self.buffers.logits().offset(src_row * vocab_row_bytes),
-                        self.buffers.logits().offset(dst_row * vocab_row_bytes),
-                        k_s * vocab_row_bytes,
-                        stream,
-                    )?;
+                    if !lmhead_1bit_used {
+                        self.gpu.copy_d2d_async(
+                            self.buffers.logits().offset(src_row * vocab_row_bytes),
+                            self.buffers.logits().offset(dst_row * vocab_row_bytes),
+                            k_s * vocab_row_bytes,
+                            stream,
+                        )?;
+                    }
                 }
             }
         }

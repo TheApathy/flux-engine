@@ -15,8 +15,9 @@ const STANDARD_SCHEDULER: &str =
     include_str!("../../spark-server/src/scheduler/phase_continue_prefills/run_standard.rs");
 const BATCH_SCHEDULER: &str =
     include_str!("../../spark-server/src/scheduler/phase_continue_prefills/run_batched_prefill.rs");
-// 295a6aaa1 added the two host-only health checks ahead of the direct dispatch.
-const PARENT_DIRECT: &str = "fnprefill_batch_chunk(&self,streams:&mut[PrefillSlice<'_>],stream:u64,)->Result<Vec<DevicePtr>>{crate::model::verify_failure::check()?;self.ensure_verify_healthy()?;self.prefill_batch_chunk_dispatch(streams,stream)}";
+// 295a6aaa1 added the two host-only health checks ahead of the direct dispatch;
+// Bug #4 added the arena logits-validity bookkeeping on returned pointers.
+const PARENT_DIRECT: &str = "fnprefill_batch_chunk(&self,streams:&mut[PrefillSlice<'_>],stream:u64,)->Result<Vec<DevicePtr>>{crate::model::verify_failure::check()?;self.ensure_verify_healthy()?;letptrs=self.prefill_batch_chunk_dispatch(streams,stream)?;for&ptrin&ptrs{self.note_buffers_logits_written_if_in_arena(ptr);}Ok(ptrs)}";
 const SINGLE_HOOKS: &[&str] = &[
     "self.prefill_b_embed_chunk(",
     "self.prefill_b_prefix_lookup(",

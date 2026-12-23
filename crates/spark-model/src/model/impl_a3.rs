@@ -1445,12 +1445,34 @@ impl TransformerModel {
         out_tokens: DevicePtr,
         rows: u32,
         vocab: u32,
+        allow_logits_skip: bool,
         stream: u64,
     ) -> Result<bool> {
-        if self.lm_head_peel.is_some() {
+        let policy = ops::LmHeadInt8Block32Policy::from_env()?;
+        self.try_lm_head_int8_block32_fused_argmax_with_policy(
+            hidden,
+            out_tokens,
+            rows,
+            vocab,
+            allow_logits_skip,
+            policy,
+            stream,
+        )
+    }
+
+    pub(super) fn try_lm_head_int8_block32_fused_argmax_with_policy(
+        &self,
+        hidden: DevicePtr,
+        out_tokens: DevicePtr,
+        rows: u32,
+        vocab: u32,
+        allow_logits_skip: bool,
+        policy: ops::LmHeadInt8Block32Policy,
+        stream: u64,
+    ) -> Result<bool> {
+        if !allow_logits_skip || self.lm_head_peel.is_some() {
             return Ok(false);
         }
-        let policy = ops::LmHeadInt8Block32Policy::from_env()?;
         if policy == ops::LmHeadInt8Block32Policy::Disabled {
             return Ok(false);
         }
@@ -1504,6 +1526,10 @@ impl TransformerModel {
             out_tokens,
             stream,
         )?;
+        // Fused argmax reused `self.buffers.logits()` as compact partial-reduction
+        // scratch instead of materializing full BF16 logits; mark it stale so any
+        // post-verify logits reader fails closed.
+        self.note_buffers_logits_valid(false);
         static LOGGED: std::sync::Once = std::sync::Once::new();
         LOGGED.call_once(|| {
             tracing::info!(
@@ -1647,15 +1673,51 @@ impl TransformerModel {
         out_tokens: DevicePtr,
         rows: u32,
         vocab: u32,
+        allow_logits_skip: bool,
         stream: u64,
     ) -> Result<bool> {
-        if self.lm_head_peel.is_some() {
+        if !allow_logits_skip || self.lm_head_peel.is_some() {
             return Ok(false);
         }
-        if self.try_lm_head_int8_block32_fused_argmax(hidden, out_tokens, rows, vocab, stream)? {
+        let int8_policy = ops::LmHeadInt8Block32Policy::from_env()?;
+        let nvfp4_policy = ops::FusedLmHeadArgmaxPolicy::from_env()?;
+        self.try_lm_head_fused_argmax_with_policies(
+            hidden,
+            out_tokens,
+            rows,
+            vocab,
+            allow_logits_skip,
+            int8_policy,
+            nvfp4_policy,
+            stream,
+        )
+    }
+
+    pub(super) fn try_lm_head_fused_argmax_with_policies(
+        &self,
+        hidden: DevicePtr,
+        out_tokens: DevicePtr,
+        rows: u32,
+        vocab: u32,
+        allow_logits_skip: bool,
+        int8_policy: ops::LmHeadInt8Block32Policy,
+        policy: ops::FusedLmHeadArgmaxPolicy,
+        stream: u64,
+    ) -> Result<bool> {
+        if !allow_logits_skip || self.lm_head_peel.is_some() {
+            return Ok(false);
+        }
+        if self.try_lm_head_int8_block32_fused_argmax_with_policy(
+            hidden,
+            out_tokens,
+            rows,
+            vocab,
+            allow_logits_skip,
+            int8_policy,
+            stream,
+        )? {
             return Ok(true);
         }
-        let policy = ops::FusedLmHeadArgmaxPolicy::from_env()?;
         if policy == ops::FusedLmHeadArgmaxPolicy::Disabled {
             return Ok(false);
         }
@@ -1729,6 +1791,10 @@ impl TransformerModel {
             out_tokens,
             stream,
         )?;
+        // Fused argmax reused `self.buffers.logits()` as compact partial-reduction
+        // scratch instead of materializing full BF16 logits; mark it stale so any
+        // post-verify logits reader fails closed.
+        self.note_buffers_logits_valid(false);
         static FUSED_LOGGED: std::sync::Once = std::sync::Once::new();
         FUSED_LOGGED.call_once(|| {
             tracing::info!(

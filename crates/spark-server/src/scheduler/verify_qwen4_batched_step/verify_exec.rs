@@ -328,6 +328,7 @@ pub(super) fn verify_frame(
     let (seq_in_graph_gumbel, seq_in_graph_rejection) =
         if policy == crate::scheduler::stochastic_verify_walk::SpecVerifyPolicy::Rejection {
             model.stage_next_verify_gumbel_rows(&[]);
+            model.stage_next_verify_allow_1bit_lmhead(false);
             (
                 None,
                 stage_batched_rejection_frame_if_eligible(

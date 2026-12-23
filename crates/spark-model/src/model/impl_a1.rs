@@ -1372,6 +1372,8 @@ impl TransformerModel {
             target_rejection_q_buf,
             staged_verify_rejection_rows: Mutex::new(None),
             in_graph_rejection_verify_words: Mutex::new(None),
+            staged_verify_allow_1bit_lmhead: std::sync::atomic::AtomicBool::new(false),
+            buffers_logits_valid: std::sync::atomic::AtomicBool::new(true),
             batched_embed_kernel,
             fill_slots_kernel,
             decode_graph: Mutex::new(std::collections::HashMap::new()),

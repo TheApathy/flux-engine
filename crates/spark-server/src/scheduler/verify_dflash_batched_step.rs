@@ -69,6 +69,42 @@ fn batch_indices_valid(idxs: &[usize], len: usize) -> bool {
         .all(|(i, &idx)| idx < len && !idxs[..i].contains(&idx))
 }
 
+/// Stage fail-closed permission for fused LM-head argmax (which uses
+/// `buffers.logits()` as scratch instead of materializing full BF16 logits)
+/// before `Model::decode_verify_dflash_batched`.
+///
+/// Batched flat DFlash never stages in-graph Gumbel sampling rows, so skipping
+/// full logits is sound ONLY when every sequence in the batch is strictly greedy
+/// (`temperature == 0.0`) AND satisfies
+/// [`spec_policy_accept::seq_allows_1bit_verify_lmhead`] under
+/// [`stochastic_verify_walk::SpecVerifyPolicy::Argmax`] (no `<think>`
+/// interventions, no `think_ended` tag masking, no logprobs/penalties/grammar).
+pub(super) fn stage_dflash_batched_verify_allow_logits_skip(
+    model: &dyn Model,
+    active: &[ActiveSeq],
+    batched_idxs: &[usize],
+    tokens_per_seq: &[Vec<u32>],
+    think: &ThinkSpecCtx<'_>,
+) -> bool {
+    let logits_base = model.logits_buffer_ptr();
+    let is_fp32 = model.decode_logits_fp32() || model.logits_ptr_is_fp32(logits_base);
+    let allow = !is_fp32
+        && !batched_idxs.is_empty()
+        && batched_idxs.len() == tokens_per_seq.len()
+        && batched_idxs.iter().enumerate().all(|(pos, &idx)| {
+            let a = &active[idx];
+            a.temperature == 0.0
+                && super::spec_policy_accept::seq_allows_1bit_verify_lmhead(
+                    a,
+                    tokens_per_seq[pos].len(),
+                    think,
+                    super::stochastic_verify_walk::SpecVerifyPolicy::Argmax,
+                )
+        });
+    model.stage_next_verify_allow_1bit_lmhead(allow);
+    allow
+}
+
 /// Run the batched DFlash verify over `batched_idxs` (indices into `active`),
 /// then finalize each sequence per-seq. Caller guarantees every listed
 /// sequence satisfies the eligibility rules above and shares the same K.
@@ -152,6 +188,17 @@ pub(super) fn step_verify_dflash_batched(
     }
 
     // ── ONE batched verify forward: FFN weights read ONCE for all c seqs ──
+    // Stage greedy-only fail-closed permission for fused LM-head argmax so
+    // `buffers.logits()` is materialized whenever any sequence in the batch may
+    // read resident BF16 logits post-verify (`dflash_think_mask_verified_at_row`,
+    // `run_dflash_thinking_accept_at_row`, stochastic sampling, logprobs, etc.).
+    stage_dflash_batched_verify_allow_logits_skip(
+        model,
+        active,
+        batched_idxs,
+        &tokens_per_seq,
+        think,
+    );
     let t_verify = Instant::now();
     let mut verified_per_seq = {
         let mut seq_refs =

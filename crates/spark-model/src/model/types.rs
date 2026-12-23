@@ -295,6 +295,17 @@ pub struct TransformerModel {
     /// forward when `staged_verify_rejection_rows` was consumed in-graph.
     pub(crate) in_graph_rejection_verify_words:
         Mutex<Option<Vec<crate::model::trait_impl::device_topk::PackedRejectionWord>>>,
+    /// One-shot scheduler permission for the immediately following verify
+    /// forward (`verify_d` / `verify_qwen4_batched`) to use the 1-bit LM-head
+    /// shortlist path (`qwen4_lm_head_1bit`), which does NOT materialize
+    /// `buffers.logits()`. Fail-closed default `false`; atomically swapped back
+    /// to `false` at verify entry so unlisted callers always get full logits.
+    pub(super) staged_verify_allow_1bit_lmhead: std::sync::atomic::AtomicBool,
+    /// Runtime safety guard tracking whether `buffers.logits()` holds freshly
+    /// materialized full logits (`false` immediately after a 1-bit LM-head
+    /// verify skipped writing `buffers.logits()`, reset to `true` on every
+    /// full-logits writer and full-head verify capture/replay).
+    pub(super) buffers_logits_valid: std::sync::atomic::AtomicBool,
     pub(super) batched_embed_kernel: KernelHandle,
     pub(super) fill_slots_kernel: KernelHandle,
     /// Cached CUDA graph for single-sequence decode (layer loop + norm + LM head).
@@ -1030,5 +1041,436 @@ mod layer_skip_tests {
 
         model.free_sequence(&mut seq).expect("free seq");
         model.free_sequence(&mut seq2).expect("free seq2");
+    }
+
+    #[test]
+    fn bug4_model_1bit_staging_defaults_false_and_logits_valid_guard_blocks_stale_reads() {
+        let model = build_synthetic_model(2);
+        let dyn_model: &dyn Model = &model;
+
+        // 1. Fail-closed default: 1-bit LM-head permission starts false,
+        //    stages true when requested, and one-shot resets to false on consume.
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .swap(false, std::sync::atomic::Ordering::AcqRel),
+            "staged_verify_allow_1bit_lmhead must default to false"
+        );
+        dyn_model.stage_next_verify_allow_1bit_lmhead(true);
+        assert!(
+            model
+                .staged_verify_allow_1bit_lmhead
+                .swap(false, std::sync::atomic::Ordering::AcqRel),
+            "first verify consume must observe staged true"
+        );
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .swap(false, std::sync::atomic::Ordering::AcqRel),
+            "second verify consume without restaging must fail closed to false"
+        );
+
+        // 2. buffers_logits_valid starts true and ptr_in_buffers_logits covers
+        //    both base and row offsets inside buffers.logits() while excluding
+        //    external device pointers and out-of-range bounds.
+        assert!(dyn_model.verify_logits_valid());
+        let base = dyn_model.logits_buffer_ptr();
+        let row_bytes = model.config.vocab_size * 2;
+        let row1 = base.offset(row_bytes);
+        let end = base.offset(model.buffers.sizes().logits);
+        let external = model.buffers.hidden_states();
+        assert!(model.ptr_in_buffers_logits(base));
+        assert!(model.ptr_in_buffers_logits(row1));
+        assert!(!model.ptr_in_buffers_logits(DevicePtr::NULL));
+        assert!(!model.ptr_in_buffers_logits(end));
+        assert!(!model.ptr_in_buffers_logits(external));
+
+        // 3. Simulate a 1-bit LM-head verify leaving buffers.logits() stale.
+        model.note_buffers_logits_valid(false);
+        assert!(!dyn_model.verify_logits_valid());
+
+        // Every Model logits reader must reject BOTH base and nonzero row offset.
+        let mut host_buf = vec![0u8; row_bytes];
+        for (label, ptr) in [("base", base), ("row1", row1)] {
+            let err = dyn_model
+                .copy_logits_to_host(ptr, &mut host_buf)
+                .expect_err("copy_logits_to_host must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} copy_logits_to_host error: {err:#}"
+            );
+            let err = dyn_model
+                .argmax_on_device(ptr, 0)
+                .expect_err("argmax_on_device must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} argmax_on_device error: {err:#}"
+            );
+            let err = dyn_model
+                .argmax_batch(ptr, 1, 0)
+                .expect_err("argmax_batch must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} argmax_batch error: {err:#}"
+            );
+            let err = dyn_model
+                .topk_candidates(ptr, 1.0, 8)
+                .expect_err("topk_candidates must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} topk_candidates error: {err:#}"
+            );
+            let err = dyn_model
+                .edited_sum_exp(ptr, &[])
+                .expect_err("edited_sum_exp must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} edited_sum_exp error: {err:#}"
+            );
+            let err = dyn_model
+                .sample_gumbel_verify_rows_batched(ptr, model.config.vocab_size, &[])
+                .expect_err("sample_gumbel_verify_rows_batched must reject stale buffers.logits()");
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} sample_gumbel_verify_rows_batched error: {err:#}"
+            );
+            let err = dyn_model
+                .sample_rejection_verify_rows_batched(ptr, model.config.vocab_size, &[])
+                .expect_err(
+                    "sample_rejection_verify_rows_batched must reject stale buffers.logits()",
+                );
+            assert!(
+                err.to_string().contains("stale buffers.logits()"),
+                "{label} sample_rejection_verify_rows_batched error: {err:#}"
+            );
+        }
+
+        // External device buffers (e.g. Marconi leaf logits cache or FP32 scratch)
+        // must remain readable while buffers_logits_valid is false.
+        let mut small_ext = vec![0u8; 16];
+        dyn_model
+            .copy_logits_to_host(external, &mut small_ext)
+            .expect("external DevicePtr outside buffers.logits() must remain readable");
+
+        // 4. Full-logits materialization resets buffers_logits_valid back to true
+        //    (and an external pointer does NOT falsely mark buffers.logits() valid).
+        model.note_buffers_logits_written_if_in_arena(external);
+        assert!(
+            !dyn_model.verify_logits_valid(),
+            "external ptr must not falsely mark buffers.logits() valid"
+        );
+        model.note_buffers_logits_written_if_in_arena(base);
+        assert!(dyn_model.verify_logits_valid());
+        dyn_model
+            .copy_logits_to_host(base, &mut host_buf)
+            .expect("copy_logits_to_host must succeed once buffers_logits_valid is restored");
+    }
+
+    /// Re-execute a test that intentionally triggers `verify_failure::poison_owner()`
+    /// inside an isolated child process (`--exact <name> --test-threads=1`) so the
+    /// one-way process-global `atlas_core::fault::global()` latch never poisons
+    /// sibling tests in the parent test binary. Matches `verify_failure.rs:92-116`.
+    fn run_in_isolated_child_if_parent(test_fn: &str) -> bool {
+        const CHILD_MARKER: &str = "FLUX_MODEL_TYPES_FAULT_TEST_CHILD";
+        let (_, module) = module_path!()
+            .split_once("::")
+            .expect("test module must have a crate prefix");
+        let name = format!("{module}::{test_fn}");
+        if std::env::var(CHILD_MARKER).as_deref() == Ok(name.as_str()) {
+            assert!(
+                !atlas_core::fault::global().is_faulted(),
+                "isolated child process must start with an unfaulted global latch"
+            );
+            return false;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", name.as_str(), "--test-threads=1", "--nocapture"])
+            .env(CHILD_MARKER, &name)
+            .output()
+            .expect("isolated fault regression child must start");
+        assert!(
+            output.status.success(),
+            "isolated fault regression `{name}` failed: {output:?}"
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout)
+                .contains("test result: ok. 1 passed; 0 failed;"),
+            "isolated fault regression `{name}` did not run exactly one passing test: {output:?}"
+        );
+        true
+    }
+
+    #[test]
+    fn bug4_review_c_failed_verify_before_consumption_must_clear_1bit_permission() {
+        if run_in_isolated_child_if_parent(
+            "bug4_review_c_failed_verify_before_consumption_must_clear_1bit_permission",
+        ) {
+            return;
+        }
+        let mut model = build_synthetic_model(2);
+        model.config.model_type = "qwen4_exp".to_string();
+        let dyn_model: &dyn Model = &model;
+        let mut seq = dyn_model.alloc_sequence().expect("alloc seq");
+
+        // Occupy the active verify frame so the next verify fails in
+        // `begin_verify_frame` BEFORE reaching `decode_verify_graphed_kgamma_dispatch`.
+        model
+            .begin_verify_frame(&mut seq, 2)
+            .expect("initial begin_verify_frame");
+
+        // 1. Stage 1-bit permission = true, then fail before dispatch consumption.
+        dyn_model.stage_next_verify_allow_1bit_lmhead(true);
+        let err = dyn_model
+            .decode_verify_graphed_kgamma(&[1, 2], &mut seq, 0)
+            .expect_err("second overlapping verify frame must fail in begin_verify_frame");
+        assert!(
+            !err.to_string().is_empty(),
+            "expected non-empty begin_verify_frame error"
+        );
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .load(std::sync::atomic::Ordering::Acquire),
+            "early failure before kgamma dispatch must clear staged_verify_allow_1bit_lmhead"
+        );
+
+        // 2. Stage 1-bit permission = true, then enter `decode_verify_graphed`:
+        //    the non-kgamma wrapper must clear 1-bit permission immediately on entry
+        //    so any fallback/delegation uses the full LM head.
+        dyn_model.stage_next_verify_allow_1bit_lmhead(true);
+        let _ = dyn_model.decode_verify_graphed(&[1, 2], &mut seq, 0);
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .load(std::sync::atomic::Ordering::Acquire),
+            "decode_verify_graphed must clear staged_verify_allow_1bit_lmhead at entry"
+        );
+
+        // Best-effort cleanup: overlapping `begin_verify_frame` intentionally
+        // poisons the verify owner, so abort/free may report Poisoned.
+        let _ = model.abort_verify_state(&mut seq, 2);
+        let _ = dyn_model.free_sequence(&mut seq);
+    }
+
+    #[test]
+    fn bug4b_fused_argmax_int8_and_nvfp4_require_permission_and_mark_logits_stale() {
+        let mut model = build_synthetic_model(2);
+        let vocab = model.config.vocab_size as u32;
+        let hidden = model.config.hidden_size as u32;
+
+        // Populate both INT8 Block-32 and NVFP4 LM-head weights on the mock GPU
+        // so both fused argmax paths are admissible whenever policy=Enabled.
+        let i8_w_bytes = (vocab as usize) * (hidden as usize);
+        let i8_s_bytes = (vocab as usize) * ((hidden as usize) / 32) * 2;
+        model.lm_head_int8_block32 = Some(ops::Int8Block32DeviceWeight {
+            w_i8: model.gpu.alloc(i8_w_bytes).expect("alloc i8 weight"),
+            scales_bf16: model.gpu.alloc(i8_s_bytes).expect("alloc i8 scales"),
+            rows: vocab,
+            cols: hidden,
+            weight_bytes: i8_w_bytes,
+            scales_bytes: i8_s_bytes,
+        });
+        model.lm_head_nvfp4 = Some(QuantizedWeight {
+            weight: model
+                .gpu
+                .alloc((vocab as usize) * (hidden as usize) / 2)
+                .expect("alloc nvfp4 weight"),
+            weight_scale: model
+                .gpu
+                .alloc((vocab as usize) * ((hidden as usize) / 16))
+                .expect("alloc nvfp4 scale"),
+            weight_scale_2: 1.0,
+            input_scale: DevicePtr::NULL,
+        });
+
+        let dyn_model: &dyn Model = &model;
+        let normed = model.buffers.norm_output();
+        let out_tokens = model.buffers.scratch();
+        let base = dyn_model.logits_buffer_ptr();
+        let mut host_buf = vec![0u8; (vocab as usize) * 2];
+
+        // 1. INT8 Block-32 fused argmax MUST fail closed when allow_logits_skip == false.
+        let ran_denied_i8 = model
+            .try_lm_head_int8_block32_fused_argmax_with_policy(
+                normed,
+                out_tokens,
+                4,
+                vocab,
+                false,
+                ops::LmHeadInt8Block32Policy::Enabled,
+                0,
+            )
+            .expect("denied int8 fused argmax must not error");
+        assert!(
+            !ran_denied_i8,
+            "INT8 Block-32 fused argmax must NOT run without scheduler permission"
+        );
+        assert!(dyn_model.verify_logits_valid());
+
+        // 2. INT8 Block-32 fused argmax with allow_logits_skip == true runs,
+        //    writes scratch into buffers.logits(), and MUST mark buffers_logits_valid = false.
+        let ran_allowed_i8 = model
+            .try_lm_head_int8_block32_fused_argmax_with_policy(
+                normed,
+                out_tokens,
+                4,
+                vocab,
+                true,
+                ops::LmHeadInt8Block32Policy::Enabled,
+                0,
+            )
+            .expect("allowed int8 fused argmax");
+        assert!(ran_allowed_i8, "allowed int8 fused argmax should execute");
+        assert!(
+            !dyn_model.verify_logits_valid(),
+            "INT8 Block-32 fused argmax must mark buffers_logits_valid = false"
+        );
+        let err = dyn_model
+            .copy_logits_to_host(base, &mut host_buf)
+            .expect_err(
+                "copy_logits_to_host must reject stale buffers.logits() after int8 fused argmax",
+            );
+        assert!(
+            err.to_string().contains("stale buffers.logits()"),
+            "unexpected error: {err:#}"
+        );
+
+        // Restore valid logits state before testing NVFP4 fused argmax.
+        model.note_buffers_logits_valid(true);
+        assert!(dyn_model.verify_logits_valid());
+
+        // 3. NVFP4 fused argmax MUST fail closed when allow_logits_skip == false.
+        let ran_denied_fp4 = model
+            .try_lm_head_fused_argmax_with_policies(
+                normed,
+                out_tokens,
+                4,
+                vocab,
+                false,
+                ops::LmHeadInt8Block32Policy::Disabled,
+                ops::FusedLmHeadArgmaxPolicy::Enabled,
+                0,
+            )
+            .expect("denied nvfp4 fused argmax must not error");
+        assert!(
+            !ran_denied_fp4,
+            "NVFP4 fused argmax must NOT run without scheduler permission"
+        );
+        assert!(dyn_model.verify_logits_valid());
+
+        // 4. NVFP4 fused argmax with allow_logits_skip == true runs and MUST
+        //    mark buffers_logits_valid = false so any post-verify logits reader refuses.
+        let ran_allowed_fp4 = model
+            .try_lm_head_fused_argmax_with_policies(
+                normed,
+                out_tokens,
+                4,
+                vocab,
+                true,
+                ops::LmHeadInt8Block32Policy::Disabled,
+                ops::FusedLmHeadArgmaxPolicy::Enabled,
+                0,
+            )
+            .expect("allowed nvfp4 fused argmax");
+        assert!(ran_allowed_fp4, "allowed nvfp4 fused argmax should execute");
+        assert!(
+            !dyn_model.verify_logits_valid(),
+            "NVFP4 fused argmax must mark buffers_logits_valid = false"
+        );
+        let err = dyn_model
+            .copy_logits_to_host(base, &mut host_buf)
+            .expect_err(
+                "copy_logits_to_host must reject stale buffers.logits() after nvfp4 fused argmax",
+            );
+        assert!(
+            err.to_string().contains("stale buffers.logits()"),
+            "unexpected error: {err:#}"
+        );
+
+        // 5. dflash_batched_finalize_single_pass_gpu_with_policies propagates the
+        //    exact stale/valid state back to buffers_logits_valid.
+        let hidden_ptr = model.buffers.hidden_states();
+        let used_fused_denied = model
+            .dflash_batched_finalize_single_pass_gpu_with_policies(
+                hidden_ptr,
+                4,
+                false,
+                ops::LmHeadInt8Block32Policy::Enabled,
+                ops::FusedLmHeadArgmaxPolicy::Disabled,
+                0,
+            )
+            .expect("finalize with allow_logits_skip=false");
+        assert!(!used_fused_denied);
+        assert!(
+            dyn_model.verify_logits_valid(),
+            "full lm_head_batched finalize must restore buffers_logits_valid = true"
+        );
+
+        let used_fused_allowed = model
+            .dflash_batched_finalize_single_pass_gpu_with_policies(
+                hidden_ptr,
+                4,
+                true,
+                ops::LmHeadInt8Block32Policy::Enabled,
+                ops::FusedLmHeadArgmaxPolicy::Disabled,
+                0,
+            )
+            .expect("finalize with allow_logits_skip=true");
+        assert!(used_fused_allowed);
+        assert!(
+            !dyn_model.verify_logits_valid(),
+            "fused argmax finalize must leave buffers_logits_valid = false"
+        );
+    }
+
+    #[test]
+    fn bug4b_decode_verify_and_dflash_batched_clear_permission_on_early_error() {
+        if run_in_isolated_child_if_parent(
+            "bug4b_decode_verify_and_dflash_batched_clear_permission_on_early_error",
+        ) {
+            return;
+        }
+        let mut model = build_synthetic_model(2);
+        model.config.model_type = "qwen4_exp".to_string();
+        let dyn_model: &dyn Model = &model;
+        let mut seq0 = dyn_model.alloc_sequence().expect("alloc seq0");
+        let mut seq1 = dyn_model.alloc_sequence().expect("alloc seq1");
+
+        // 1. decode_verify_dflash_batched on Qwen4 C=2 fails before dispatch:
+        //    must consume/clear staged permission before returning Err.
+        dyn_model.stage_next_verify_allow_1bit_lmhead(true);
+        let toks = vec![vec![1u32, 2], vec![3, 4]];
+        {
+            let mut refs = [&mut seq0, &mut seq1];
+            assert!(
+                dyn_model
+                    .decode_verify_dflash_batched(&toks, &mut refs, 0)
+                    .is_err()
+            );
+        }
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .load(std::sync::atomic::Ordering::Acquire),
+            "decode_verify_dflash_batched early error must clear staged_verify_allow_1bit_lmhead"
+        );
+
+        // 2. decode_verify overlapping begin_verify_frame fails before dispatch:
+        //    must consume/clear staged permission before returning Err.
+        model
+            .begin_verify_frame(&mut seq0, 2)
+            .expect("initial begin_verify_frame");
+        dyn_model.stage_next_verify_allow_1bit_lmhead(true);
+        assert!(dyn_model.decode_verify(&[1, 2], &mut seq0, 0).is_err());
+        assert!(
+            !model
+                .staged_verify_allow_1bit_lmhead
+                .load(std::sync::atomic::Ordering::Acquire),
+            "decode_verify early error must clear staged_verify_allow_1bit_lmhead"
+        );
+
+        let _ = model.abort_verify_state(&mut seq0, 2);
+        let _ = dyn_model.free_sequence(&mut seq0);
+        let _ = dyn_model.free_sequence(&mut seq1);
     }
 }

@@ -1250,6 +1250,7 @@ pub fn step_verify_dflash(
     if serial_oracle.is_none() && a.pending_tree_payload.is_none() {
         if rejection_policy {
             model.stage_next_verify_gumbel_rows(&[]);
+            model.stage_next_verify_allow_1bit_lmhead(false);
             super::spec_policy_accept::stage_single_seq_rejection_if_eligible(
                 model,
                 a,
@@ -1268,6 +1269,7 @@ pub fn step_verify_dflash(
         }
     } else {
         model.stage_next_verify_rejection_rows(&[]);
+        model.stage_next_verify_allow_1bit_lmhead(false);
     }
     let t_verify = Instant::now();
     let mut verified = match model.decode_verify_dflash(&tokens, &mut a.seq, 0) {

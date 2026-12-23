@@ -42,6 +42,12 @@ use crate::traits::{Model, SequenceState};
 /// `TransformerModel::drop`.
 const DFLASH_BATCHED_VERIFY_GRAPH_TAG: usize = 1usize << (usize::BITS - 3);
 
+/// Bit 56 in `pack_dflash_batched_graph_meta` separating CUDA graphs captured
+/// with `allow_logits_skip=true` (fused LM-head argmax writing compact scratch
+/// into `buffers.logits()`) from graphs captured with `allow_logits_skip=false`
+/// (full BF16 logits materialized in `buffers.logits()`).
+const DFLASH_BATCHED_FUSED_ARGMAX_BIT: usize = 1usize << 56;
+
 /// Maximum cached flat batched DFlash verify graphs per model instance.
 const DFLASH_BATCHED_VERIFY_GRAPH_CAP: usize = 24;
 
@@ -62,8 +68,9 @@ type DflashGraphKey = (Vec<usize>, usize);
 #[derive(Default)]
 struct DflashBatchedGraphTrackerState {
     last_slab_base: u64,
-    warmed_shapes: HashMap<(usize, usize), ()>,
+    warmed_shapes: HashMap<(usize, usize, bool), ()>,
     buckets: HashMap<DflashGraphKey, Vec<u32>>,
+    fused_argmax: HashMap<DflashGraphKey, bool>,
     lru: HashMap<DflashGraphKey, u64>,
     tick: u64,
     poison_count: u32,
@@ -131,9 +138,23 @@ fn paged_decode_splitk_env_enabled() -> bool {
 
 #[inline]
 #[must_use]
-fn pack_dflash_batched_graph_meta(k: usize, c: usize, buckets: &[u32]) -> usize {
+fn pack_dflash_batched_graph_meta(
+    k: usize,
+    c: usize,
+    buckets: &[u32],
+    allow_logits_skip: bool,
+) -> usize {
     let bucket_sig = (hash_seq_len_buckets(buckets) as usize) & 0x00FF_FFFF_FFFF;
-    DFLASH_BATCHED_VERIFY_GRAPH_TAG | ((k & 0xFF) << 48) | ((c & 0xFF) << 40) | bucket_sig
+    let fused_bit = if allow_logits_skip {
+        DFLASH_BATCHED_FUSED_ARGMAX_BIT
+    } else {
+        0
+    };
+    DFLASH_BATCHED_VERIFY_GRAPH_TAG
+        | fused_bit
+        | ((k & 0xFF) << 48)
+        | ((c & 0xFF) << 40)
+        | bucket_sig
 }
 
 #[inline]
@@ -229,6 +250,7 @@ impl TransformerModel {
             && let Some(state) = tracker.lock().get_mut(&self.dflash_batched_tracker_id())
         {
             state.buckets.clear();
+            state.fused_argmax.clear();
             state.lru.clear();
         }
         Ok(())
@@ -243,6 +265,7 @@ impl TransformerModel {
             let state = map.entry(model_id).or_default();
             state.lru.retain(|k, _| graphs.contains_key(k));
             state.buckets.retain(|k, _| graphs.contains_key(k));
+            state.fused_argmax.retain(|k, _| graphs.contains_key(k));
             let mut to_destroy = Vec::new();
             while state.lru.len() >= DFLASH_BATCHED_VERIFY_GRAPH_CAP {
                 let Some(oldest_key) = state
@@ -255,6 +278,7 @@ impl TransformerModel {
                 };
                 state.lru.remove(&oldest_key);
                 state.buckets.remove(&oldest_key);
+                state.fused_argmax.remove(&oldest_key);
                 if let Some(handle) = graphs.remove(&oldest_key)
                     && handle.0 != 0
                 {
@@ -291,6 +315,15 @@ impl TransformerModel {
         &self,
         tokens_per_seq: &[Vec<u32>],
         seqs: &mut [&mut SequenceState],
+    ) -> Result<Vec<Vec<u32>>> {
+        self.decode_verify_dflash_batched_dispatch_with_allow_skip(tokens_per_seq, seqs, false)
+    }
+
+    pub(super) fn decode_verify_dflash_batched_dispatch_with_allow_skip(
+        &self,
+        tokens_per_seq: &[Vec<u32>],
+        seqs: &mut [&mut SequenceState],
+        allow_logits_skip: bool,
     ) -> Result<Vec<Vec<u32>>> {
         let c = seqs.len();
         if c == 0 {
@@ -476,7 +509,8 @@ impl TransformerModel {
             && poison_ok;
 
         let all_argmax = if graph_eligible {
-            let meta_key = pack_dflash_batched_graph_meta(k, c, &seq_len_buckets);
+            let meta_key =
+                pack_dflash_batched_graph_meta(k, c, &seq_len_buckets, allow_logits_skip);
             let graph_key: DflashGraphKey = (slot_ids.clone(), meta_key);
 
             // Check cache hit with exact seq_len_buckets verification.
@@ -490,11 +524,17 @@ impl TransformerModel {
                     if state.buckets.get(&graph_key) == Some(&seq_len_buckets) && handle.0 != 0 {
                         state.tick = state.tick.saturating_add(1);
                         state.lru.insert(graph_key.clone(), state.tick);
-                        Some(handle)
+                        let used_fused_argmax = state
+                            .fused_argmax
+                            .get(&graph_key)
+                            .copied()
+                            .unwrap_or(allow_logits_skip);
+                        Some((handle, used_fused_argmax))
                     } else {
                         // Bucket hash collision or null handle: evict and recapture.
                         let stale = graphs.remove(&graph_key);
                         state.buckets.remove(&graph_key);
+                        state.fused_argmax.remove(&graph_key);
                         state.lru.remove(&graph_key);
                         drop(map);
                         drop(graphs);
@@ -511,21 +551,20 @@ impl TransformerModel {
                 }
             };
 
-            if let Some(graph) = cached_graph {
-                self.gpu.launch_graph(graph, stream)?;
-                self.gpu.synchronize(stream)?;
+            if let Some((graph, used_fused_argmax)) = cached_graph {
+                self.replay_dflash_batched_graph(graph, used_fused_argmax, stream)?;
                 self.dflash_copy_argmax(self.buffers.scratch(), total_rows)?
             } else {
-                // First time seeing shape `(c, k)`: run 1 eager warmup step so
-                // cuBLASLt weight scales, workspaces, and kernel caches are
-                // populated outside capture.
+                // First time seeing shape `(c, k, allow_logits_skip)`: run 1 eager
+                // warmup step so cuBLASLt weight scales, lazy INT8 LM-head weights,
+                // workspaces, and kernel caches are populated outside capture.
                 let warmed = {
                     let tracker =
                         DFLASH_BATCHED_GRAPH_TRACKER.get_or_init(|| Mutex::new(HashMap::new()));
                     tracker
                         .lock()
                         .get(&model_id)
-                        .is_some_and(|s| s.warmed_shapes.contains_key(&(c, k)))
+                        .is_some_and(|s| s.warmed_shapes.contains_key(&(c, k, allow_logits_skip)))
                 };
                 if !warmed {
                     self.execute_dflash_batched_body(
@@ -542,7 +581,12 @@ impl TransformerModel {
                         false,
                         stream,
                     )?;
-                    self.dflash_batched_finalize_single_pass_gpu(hidden, total_rows, stream)?;
+                    let _ = self.dflash_batched_finalize_single_pass_gpu(
+                        hidden,
+                        total_rows,
+                        allow_logits_skip,
+                        stream,
+                    )?;
                     self.gpu.synchronize(stream)?;
                     let argmax = self.dflash_copy_argmax(self.buffers.scratch(), total_rows)?;
                     let tracker =
@@ -552,11 +596,11 @@ impl TransformerModel {
                         .entry(model_id)
                         .or_default()
                         .warmed_shapes
-                        .insert((c, k), ());
+                        .insert((c, k, allow_logits_skip), ());
                     argmax
                 } else {
                     self.evict_dflash_batched_graphs_if_full(stream)?;
-                    let capture_res: Result<GraphHandle> = (|| {
+                    let capture_res: Result<(GraphHandle, bool)> = (|| {
                         let capture = super::capture_guard::CaptureGuard::begin(
                             self.gpu.as_ref(),
                             stream,
@@ -576,11 +620,16 @@ impl TransformerModel {
                             true,
                             stream,
                         )?;
-                        self.dflash_batched_finalize_single_pass_gpu(hidden, total_rows, stream)?;
-                        capture.end()
+                        let used_fused_argmax = self.dflash_batched_finalize_single_pass_gpu(
+                            hidden,
+                            total_rows,
+                            allow_logits_skip,
+                            stream,
+                        )?;
+                        Ok((capture.end()?, used_fused_argmax))
                     })();
                     match capture_res {
-                        Ok(graph) if graph.0 != 0 => {
+                        Ok((graph, used_fused_argmax)) if graph.0 != 0 => {
                             {
                                 let mut graphs = self.batch_decode_graphs.lock();
                                 let tracker = DFLASH_BATCHED_GRAPH_TRACKER
@@ -590,6 +639,9 @@ impl TransformerModel {
                                 state.tick = state.tick.saturating_add(1);
                                 state.lru.insert(graph_key.clone(), state.tick);
                                 state.buckets.insert(graph_key.clone(), seq_len_buckets);
+                                state
+                                    .fused_argmax
+                                    .insert(graph_key.clone(), used_fused_argmax);
                                 graphs.insert(graph_key, graph);
                             }
                             static CAPTURED_LOG: std::sync::Once = std::sync::Once::new();
@@ -602,13 +654,13 @@ impl TransformerModel {
                                     "DFLASH_BATCHED_VERIFY_GRAPH_CAPTURED"
                                 );
                             });
-                            self.gpu.launch_graph(graph, stream)?;
-                            self.gpu.synchronize(stream)?;
+                            self.replay_dflash_batched_graph(graph, used_fused_argmax, stream)?;
                             self.dflash_copy_argmax(self.buffers.scratch(), total_rows)?
                         }
-                        Ok(_) => {
+                        Ok((_, used_fused_argmax)) => {
                             // Null handle (e.g. mock backend): ops already executed during capture.
                             self.gpu.synchronize(stream)?;
+                            self.note_buffers_logits_valid(!used_fused_argmax);
                             self.dflash_copy_argmax(self.buffers.scratch(), total_rows)?
                         }
                         Err(err) => {
@@ -1202,6 +1254,26 @@ impl TransformerModel {
         Ok(ptr)
     }
 
+    /// Replay a cached DFlash batched verify graph while failing closed on
+    /// `buffers_logits_valid`: marks `buffers_logits_valid = false` BEFORE
+    /// `launch_graph` (so a failed launch or sync cannot leave a stale `true`),
+    /// and sets `!used_fused_argmax` only after `synchronize` succeeds.
+    fn replay_dflash_batched_graph(
+        &self,
+        graph: GraphHandle,
+        used_fused_argmax: bool,
+        stream: u64,
+    ) -> Result<()> {
+        execute_graph_replay_with_logits_guard(
+            |valid| self.note_buffers_logits_valid(valid),
+            || {
+                self.gpu.launch_graph(graph, stream)?;
+                self.gpu.synchronize(stream)
+            },
+            used_fused_argmax,
+        )
+    }
+
     fn batched_verify_ctx_full(
         &self,
         attn_metadata: Option<AttnMetadataDev>,
@@ -1224,6 +1296,24 @@ impl TransformerModel {
             ffn_defer,
         }
     }
+}
+
+/// Fail-closed ordering guard for CUDA graph replay: marks `buffers_logits_valid`
+/// `false` BEFORE launching so a failed launch/sync never leaves a stale `true`,
+/// and updates to `!used_fused_argmax` only after replay completes.
+fn execute_graph_replay_with_logits_guard<F, G>(
+    mut set_valid: F,
+    launch_and_sync: G,
+    used_fused_argmax: bool,
+) -> Result<()>
+where
+    F: FnMut(bool),
+    G: FnOnce() -> Result<()>,
+{
+    set_valid(false);
+    launch_and_sync()?;
+    set_valid(!used_fused_argmax);
+    Ok(())
 }
 
 /// Returns `true` only when `decode_multi_seq_qkv_batched` declined because
@@ -1284,8 +1374,8 @@ mod tests {
     fn graph_meta_tag_is_disjoint_from_decode_and_qwen4_verify_tags() {
         let qwen4_tag = 1usize << (usize::BITS - 1);
         let qwen4_l0_tag = 1usize << (usize::BITS - 2);
-        let m1 = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 2]);
-        let m2 = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 3]);
+        let m1 = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 2], false);
+        let m2 = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 3], false);
         assert!(is_dflash_batched_graph_meta(m1));
         assert_eq!(m1 & qwen4_tag, 0);
         assert_eq!(m1 & qwen4_l0_tag, 0);
@@ -1294,6 +1384,54 @@ mod tests {
             "distinct seq_len buckets must yield distinct meta keys"
         );
         assert!(!is_dflash_batched_graph_meta(64));
+    }
+
+    #[test]
+    fn bug4b_graph_meta_separates_fused_argmax_from_full_logits() {
+        let qwen4_tag = 1usize << (usize::BITS - 1);
+        let qwen4_l0_tag = 1usize << (usize::BITS - 2);
+        let full = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 2], false);
+        let fused = pack_dflash_batched_graph_meta(8, 4, &[0, 0, 1, 2], true);
+        assert!(is_dflash_batched_graph_meta(full));
+        assert!(is_dflash_batched_graph_meta(fused));
+        assert_eq!(full & qwen4_tag, 0);
+        assert_eq!(full & qwen4_l0_tag, 0);
+        assert_eq!(fused & qwen4_tag, 0);
+        assert_eq!(fused & qwen4_l0_tag, 0);
+        assert_ne!(
+            full, fused,
+            "dflash batched CUDA graph key must separate allow_logits_skip=false (full logits) \
+             from allow_logits_skip=true (fused argmax scratch)"
+        );
+    }
+
+    #[test]
+    fn bug4b_followup_b_graph_replay_clears_logits_valid_before_launch_and_on_error() {
+        // 1. Failed launch/sync must clear valid=false BEFORE launching and keep it false.
+        let mut events = Vec::new();
+        let err = execute_graph_replay_with_logits_guard(
+            |v| events.push(v),
+            || bail!("simulated launch_graph failure"),
+            false,
+        );
+        assert!(err.is_err());
+        assert_eq!(
+            events,
+            vec![false],
+            "replay must set buffers_logits_valid=false before launch and leave false on error"
+        );
+
+        // 2. Successful fused-argmax replay clears before launch and keeps false after sync.
+        let mut fused_events = Vec::new();
+        execute_graph_replay_with_logits_guard(|v| fused_events.push(v), || Ok(()), true)
+            .expect("fused replay");
+        assert_eq!(fused_events, vec![false, false]);
+
+        // 3. Successful full-logits replay clears before launch and restores true after sync.
+        let mut full_events = Vec::new();
+        execute_graph_replay_with_logits_guard(|v| full_events.push(v), || Ok(()), false)
+            .expect("full replay");
+        assert_eq!(full_events, vec![false, true]);
     }
 
     #[test]

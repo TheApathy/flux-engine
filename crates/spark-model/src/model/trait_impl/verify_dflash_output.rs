@@ -204,26 +204,57 @@ impl TransformerModel {
     /// Graph-capturable single-pass final norm + LM head + 1-launch argmax
     /// into `self.buffers.scratch()[0..total_rows]` (requires
     /// `total_rows <= dflash_batched_lm_chunk_rows()`, no sync or D2H).
+    ///
+    /// Returns `Ok(true)` when fused LM-head argmax ran (writing scratch into
+    /// `self.buffers.logits()` and marking `buffers_logits_valid = false`), or
+    /// `Ok(false)` when full BF16 logits were materialized (`buffers_logits_valid = true`).
     pub(super) fn dflash_batched_finalize_single_pass_gpu(
         &self,
         hidden: DevicePtr,
         total_rows: usize,
+        allow_logits_skip: bool,
         stream: u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let int8_policy = ops::LmHeadInt8Block32Policy::from_env()?;
+        let nvfp4_policy = ops::FusedLmHeadArgmaxPolicy::from_env()?;
+        self.dflash_batched_finalize_single_pass_gpu_with_policies(
+            hidden,
+            total_rows,
+            allow_logits_skip,
+            int8_policy,
+            nvfp4_policy,
+            stream,
+        )
+    }
+
+    pub(in crate::model) fn dflash_batched_finalize_single_pass_gpu_with_policies(
+        &self,
+        hidden: DevicePtr,
+        total_rows: usize,
+        allow_logits_skip: bool,
+        int8_policy: ops::LmHeadInt8Block32Policy,
+        nvfp4_policy: ops::FusedLmHeadArgmaxPolicy,
+        stream: u64,
+    ) -> Result<bool> {
         let normed = self.buffers.norm_output();
         let vocab = self.verify_lmhead_vocab() as usize;
         self.final_norm_rows(hidden, normed, total_rows as u32, stream)?;
-        if self.try_lm_head_fused_argmax(
+        if self.try_lm_head_fused_argmax_with_policies(
             normed,
             self.buffers.scratch(),
             total_rows as u32,
             vocab as u32,
+            allow_logits_skip,
+            int8_policy,
+            nvfp4_policy,
             stream,
         )? {
-            return Ok(());
+            return Ok(true);
         }
         self.lm_head_batched(normed, total_rows as u32, stream)?;
-        self.dflash_argmax_logits_rows(self.buffers.scratch(), total_rows, vocab, stream)
+        self.note_buffers_logits_valid(true);
+        self.dflash_argmax_logits_rows(self.buffers.scratch(), total_rows, vocab, stream)?;
+        Ok(false)
     }
 
     pub(super) fn dflash_batched_finalize(
@@ -246,6 +277,7 @@ impl TransformerModel {
 
         if serial_lm_head {
             let (argmax_out, _) = self.dflash_k1_lm_head_argmax(normed, total_rows, stream)?;
+            self.note_buffers_logits_valid(dflash_finalize_logits_fully_resident(total_rows, 1));
             self.gpu.synchronize(stream)?;
             return self.dflash_copy_argmax(argmax_out, total_rows);
         }
@@ -282,6 +314,7 @@ impl TransformerModel {
             all_argmax[chunk_start..chunk_start + rows].copy_from_slice(&chunk);
             chunk_start += rows;
         }
+        self.note_buffers_logits_valid(dflash_finalize_logits_fully_resident(total_rows, lm_chunk));
         Ok(all_argmax)
     }
 
@@ -311,13 +344,21 @@ pub(super) fn resolve_dflash_batched_lm_chunk(logits_bytes: usize, vocab: usize)
     (logits_bytes / row_bytes).clamp(1, MAX_LM_CHUNK)
 }
 
+/// Whether `dflash_batched_finalize` left all `total_rows` resident in
+/// `buffers.logits()` (true only when all rows fit in a single chunk).
+#[inline]
+#[must_use]
+const fn dflash_finalize_logits_fully_resident(total_rows: usize, lm_chunk: usize) -> bool {
+    total_rows > 0 && total_rows <= lm_chunk
+}
+
 #[cfg(test)]
 #[path = "verify_dflash_output_tests.rs"]
 mod tests;
 
 #[cfg(test)]
 mod lm_chunk_tests {
-    use super::resolve_dflash_batched_lm_chunk;
+    use super::{dflash_finalize_logits_fully_resident, resolve_dflash_batched_lm_chunk};
 
     #[test]
     fn lm_chunk_scales_to_128_when_logits_arena_has_capacity() {
@@ -341,5 +382,19 @@ mod lm_chunk_tests {
         // Zero/degenerate safely floors at 1.
         assert_eq!(resolve_dflash_batched_lm_chunk(0, vocab), 1);
         assert_eq!(resolve_dflash_batched_lm_chunk(1024, 0), 1);
+    }
+
+    #[test]
+    fn bug4b_followup_a_finalize_marks_valid_only_when_all_rows_fit_one_chunk() {
+        assert!(dflash_finalize_logits_fully_resident(1, 1));
+        assert!(dflash_finalize_logits_fully_resident(64, 128));
+        assert!(dflash_finalize_logits_fully_resident(128, 128));
+        // Multi-chunk finalize overwrites `buffers.logits()` with only the last chunk.
+        assert!(!dflash_finalize_logits_fully_resident(129, 128));
+        assert!(!dflash_finalize_logits_fully_resident(33, 32));
+        // Serial K=1 LM-head overwrites row 0 on each row when total_rows > 1.
+        assert!(!dflash_finalize_logits_fully_resident(2, 1));
+        // Zero rows writes nothing.
+        assert!(!dflash_finalize_logits_fully_resident(0, 128));
     }
 }

@@ -576,6 +576,7 @@ pub(super) fn dflash_content_accept_routed(
         };
 
         let was_inside_thinking = a.inside_thinking;
+        let was_inside_tool_body = a.inside_tool_body;
         let draft_match = i < drafts.len() && i + 1 < verified.len() && drafts[i] == target;
         let receipt = super::logits_row_receipt::current_verify_row(a, i, target);
         if !emit_token_for_verify(a, target, lp) {
@@ -590,6 +591,7 @@ pub(super) fn dflash_content_accept_routed(
         }
         consumed_rows += 1;
         let phase_boundary = was_inside_thinking != a.inside_thinking
+            || (!was_inside_tool_body && a.inside_tool_body)
             || a.think_start_token == Some(target)
             || a.think_end_token == Some(target);
 
@@ -866,6 +868,101 @@ pub(super) fn stage_single_seq_gumbel_if_eligible(
     );
 }
 
+/// Strict fail-closed eligibility predicate for permitting the 1-bit LM-head
+/// shortlist path (`qwen4_lm_head_1bit`) on sequence `a` over `k_verify` rows.
+///
+/// `qwen4_lm_head_1bit` computes only raw argmax / top-128 Gumbel samples and
+/// skips materializing full BF16 logits into `buffers.logits()`. Therefore this
+/// returns `true` ONLY when `a` is guaranteed never to read `buffers.logits()`
+/// during post-verify acceptance across all `k_verify` rows (no logprobs,
+/// grammar, penalties, logit_bias, adaptive sampling, F2 window or boundary
+/// crossing, reflection suppression, `tool_call_start_token` masking inside
+/// `<think>`, `think_ended` tag masking in content, or `top_k > 128`).
+pub(super) fn seq_allows_1bit_verify_lmhead(
+    a: &ActiveSeq,
+    k_verify: usize,
+    think: &ThinkSpecCtx<'_>,
+    policy: super::stochastic_verify_walk::SpecVerifyPolicy,
+) -> bool {
+    if k_verify == 0
+        || policy == super::stochastic_verify_walk::SpecVerifyPolicy::Rejection
+        || a.top_logprobs.is_some()
+        || a.grammar_state.is_some()
+        || think.adaptive_sampling
+        || super::decode_logits_seq::logits_fnv_requires_row()
+        || super::logits_row_receipt::enabled()
+        || crate::dsv41::serving()
+        || crate::dsv41::repetition::active()
+        || super::think_nudge::forced_token(a).is_some()
+        || super::think_budget_nudge::forced_token(a).is_some()
+    {
+        return false;
+    }
+
+    if a.temperature == 0.0 {
+        if !accept_fast_argmax_enabled() || !fast_path_seq_eligible(a) {
+            return false;
+        }
+    } else if a.temperature > 0.0 && a.temperature.is_finite() {
+        if policy != super::stochastic_verify_walk::SpecVerifyPolicy::Gumbel
+            || !batched_gumbel_seq_eligible(a, k_verify, think)
+            || a.top_k == 0
+            || (a.top_k as usize) > 128
+        {
+            return false;
+        }
+    } else {
+        return false;
+    }
+
+    if a.inside_thinking {
+        if !think.enabled
+            || !think.reflection_suppress_ids.is_empty()
+            || a.tool_call_start_token.is_some()
+            || crate::scheduler::think_efficiency_config().is_active()
+            || a.think_ended
+            || a.force_end_thinking
+            || a.budget_nudge.is_some()
+            || super::think_budget_nudge::close_allowed(a)
+            || super::think_spec_accept::f2_window_active(a)
+        {
+            return false;
+        }
+        let floor = crate::scheduler::helpers::min_thinking_floor();
+        if floor > 0 && a.thinking_tokens < floor && a.think_end_token.is_some() {
+            return false;
+        }
+        if let Some(budget) = a.thinking_budget
+            && (a.thinking_tokens as usize).saturating_add(k_verify) > budget as usize
+        {
+            return false;
+        }
+        if a.thinking_budget.is_none()
+            && a.max_output_tokens > 0
+            && a.output_tokens.len().saturating_add(k_verify)
+                > a.max_output_tokens
+                    .saturating_sub(super::confidence::min_answer_runway(a.max_output_tokens))
+        {
+            return false;
+        }
+        if crate::scheduler::helpers::watchdog_params().confidence_early_stop
+            && (a.thinking_tokens as usize).saturating_add(k_verify)
+                > super::confidence::CONFIDENCE_EARLY_STOP_MIN_THINKING as usize
+        {
+            return false;
+        }
+        true
+    } else {
+        !a.think_just_ended
+            && !a.suppress_tool_call
+            && !a.require_tool_call
+            && !a.inside_tool_body
+            && !super::think_budget_nudge::has_post_close_ban(a)
+            && a.output_tokens.len() >= a.min_tokens
+            && !(a.think_ended && (a.think_start_token.is_some() || a.think_end_token.is_some()))
+    }
+}
+
 pub(super) fn stage_single_seq_gumbel_if_eligible_with_policy(
     model: &dyn Model,
     a: &ActiveSeq,
@@ -873,14 +970,19 @@ pub(super) fn stage_single_seq_gumbel_if_eligible_with_policy(
     think: &ThinkSpecCtx<'_>,
     policy: super::stochastic_verify_walk::SpecVerifyPolicy,
 ) {
+    let logits_base = model.logits_buffer_ptr();
+    let is_fp32 = model.decode_logits_fp32() || model.logits_ptr_is_fp32(logits_base);
+    let allow_1bit = k_verify > 0
+        && k_verify <= spark_model::layer::QWEN4_CROSS_SEQ_MAX_ROWS
+        && !is_fp32
+        && seq_allows_1bit_verify_lmhead(a, k_verify, think, policy);
+    model.stage_next_verify_allow_1bit_lmhead(allow_1bit);
+
     if policy != super::stochastic_verify_walk::SpecVerifyPolicy::Gumbel
         || k_verify == 0
         || k_verify > spark_model::layer::QWEN4_CROSS_SEQ_MAX_ROWS
+        || is_fp32
     {
-        return;
-    }
-    let logits_base = model.logits_buffer_ptr();
-    if model.decode_logits_fp32() || model.logits_ptr_is_fp32(logits_base) {
         return;
     }
     // For C=1 greedy (`T == 0.0`), leave un-staged so `verify_d` auto-stages

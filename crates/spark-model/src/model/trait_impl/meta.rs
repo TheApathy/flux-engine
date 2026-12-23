@@ -613,6 +613,126 @@ impl TransformerModel {
         self.buffers.logits()
     }
 
+    /// Returns `true` when `ptr` falls anywhere inside `self.buffers.logits()`
+    /// (base pointer or any row offset within the arena allocation).
+    #[inline]
+    pub(crate) fn ptr_in_buffers_logits(&self, ptr: DevicePtr) -> bool {
+        let base = self.buffers.logits().0;
+        let len = self.buffers.sizes().logits as u64;
+        base != 0 && len > 0 && ptr.0 >= base && ptr.0 < base.saturating_add(len)
+    }
+
+    /// Record whether `self.buffers.logits()` currently holds freshly
+    /// materialized full logits.
+    #[inline]
+    pub(crate) fn note_buffers_logits_valid(&self, valid: bool) {
+        self.buffers_logits_valid
+            .store(valid, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Mark `self.buffers.logits()` valid when a forward call materialized full
+    /// logits inside the arena (ignoring `DevicePtr::NULL`, Marconi leaf-cache
+    /// pointers, or Gemma-4 FP32 scratch pointers).
+    #[inline]
+    pub(crate) fn note_buffers_logits_written_if_in_arena(&self, ptr: DevicePtr) {
+        if self.ptr_in_buffers_logits(ptr) {
+            self.note_buffers_logits_valid(true);
+        }
+    }
+
+    /// Decide whether staged Gumbel verify specs permit the 1-bit LM-head
+    /// shortlist path (`qwen4_lm_head_1bit`) for the current verify frame.
+    ///
+    /// If the scheduler staged any non-greedy (`temperature != 0.0`) rows and
+    /// the model filtered/dropped in-graph Gumbel publishing (e.g. dedup on
+    /// identical prompts in one batch, `!unified_tail_available`, or rejection
+    /// tail override), the scheduler will fall back to
+    /// `sample_gumbel_verify_rows_batched` against `buffers.logits()`, so we
+    /// must materialize full BF16 logits (`return false`).
+    #[inline]
+    pub fn verify_lmhead_1bit_gumbel_reqs_ok(
+        raw_staged_had_non_greedy: bool,
+        publish_in_graph_gumbel: bool,
+        filtered_staged_reqs: Option<&[spark_runtime::sampler::device_topk::GumbelVerifyRowSpec]>,
+    ) -> bool {
+        if raw_staged_had_non_greedy && !publish_in_graph_gumbel {
+            return false;
+        }
+        !filtered_staged_reqs.is_some_and(|reqs| {
+            reqs.iter()
+                .any(|r| r.temperature < 0.0 || (r.temperature > 0.0 && r.top_k > 128))
+        })
+    }
+
+    /// Record and periodically log 1-bit vs full-head verify frame counts when
+    /// `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1` is enabled so benchmarks clearly show
+    /// how many verify frames actually ran 1-bit vs fell back to the full head.
+    pub(super) fn record_lmhead_1bit_gate_stat(
+        site: &'static str,
+        used_1bit: bool,
+        allow_1bit: bool,
+        dropped_staging: bool,
+    ) {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        if !crate::model::qwen4_lm_head_1bit::enabled() {
+            return;
+        }
+        static USED_1BIT: AtomicU64 = AtomicU64::new(0);
+        static FULL_HEAD: AtomicU64 = AtomicU64::new(0);
+        static DENIED_BY_SCHEDULER: AtomicU64 = AtomicU64::new(0);
+        static DROPPED_STAGING: AtomicU64 = AtomicU64::new(0);
+
+        let used = if used_1bit {
+            USED_1BIT.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            USED_1BIT.load(Ordering::Relaxed)
+        };
+        let full = if !used_1bit {
+            FULL_HEAD.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            FULL_HEAD.load(Ordering::Relaxed)
+        };
+        let denied = if !used_1bit && !allow_1bit {
+            DENIED_BY_SCHEDULER.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            DENIED_BY_SCHEDULER.load(Ordering::Relaxed)
+        };
+        let dropped = if !used_1bit && dropped_staging {
+            DROPPED_STAGING.fetch_add(1, Ordering::Relaxed) + 1
+        } else {
+            DROPPED_STAGING.load(Ordering::Relaxed)
+        };
+        let total = used + full;
+        if (used_1bit && used == 1) || (!used_1bit && full == 1) || total.is_multiple_of(256) {
+            tracing::info!(
+                site,
+                used_1bit = used,
+                full_head = full,
+                denied_by_scheduler = denied,
+                dropped_staging = dropped,
+                "QWEN4_LMHEAD_1BIT_GATE_STATS"
+            );
+        }
+    }
+
+    /// Fail closed before reading `ptr` if it points inside `buffers.logits()`
+    /// after a 1-bit LM-head verify skipped writing full BF16 logits.
+    #[inline]
+    pub(crate) fn ensure_logits_readable(&self, ptr: DevicePtr, op: &str) -> Result<()> {
+        if self.ptr_in_buffers_logits(ptr)
+            && !self
+                .buffers_logits_valid
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            bail!(
+                "{op}: refused to read stale buffers.logits() (ptr={:#x}) after 1-bit LM-head \
+                 verify skipped full logits materialization",
+                ptr.0
+            );
+        }
+        Ok(())
+    }
+
     pub(super) fn argmax_on_device_dispatch(
         &self,
         logits_ptr: DevicePtr,
