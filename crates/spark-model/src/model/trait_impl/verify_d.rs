@@ -5753,6 +5753,37 @@ mod qwen4_verify_route_tests {
     }
 
     #[test]
+    fn c1_coalesced_lm_head_blocked_when_int8_block32_loaded() {
+        use super::c1_coalesced_lm_head_eligible;
+        use crate::model::impl_a3::target_high_precision_lm_head_selected;
+
+        // INT8 Block-32 loaded with fp8=false and bf16=false (covers both qwen4_exp
+        // without TARGET_LMHEAD_MODE=bf16 and non-qwen4_exp models): blocks 4-bit
+        // coalesced NVFP4 under gumbel T>0, rejection T>0, and C1_TC_VERIFY greedy.
+        let int8_only = target_high_precision_lm_head_selected(false, false, true);
+        assert!(int8_only);
+        assert!(!c1_coalesced_lm_head_eligible(
+            true, false, true, false, false, false, false, false, 4, true, false, int8_only, true,
+        ));
+        assert!(!c1_coalesced_lm_head_eligible(
+            false, true, true, false, false, false, false, false, 4, true, false, int8_only, true,
+        ));
+        assert!(!c1_coalesced_lm_head_eligible(
+            true, false, false, true, false, false, false, false, 8, true, false, int8_only, true,
+        ));
+
+        // Unchanged cases: no high-precision head stays eligible for gumbel T>0 k=4;
+        // FP8 and BF16 continue to block the 4-bit coalesced shortcut.
+        let none_hp = target_high_precision_lm_head_selected(false, false, false);
+        assert!(!none_hp);
+        assert!(c1_coalesced_lm_head_eligible(
+            true, false, true, false, false, false, false, false, 4, true, false, none_hp, true,
+        ));
+        assert!(target_high_precision_lm_head_selected(true, false, false));
+        assert!(target_high_precision_lm_head_selected(false, true, false));
+    }
+
+    #[test]
     fn verify_d_inter_layer_hc_defer_protects_layer0_taps_diag_and_final_mixer() {
         use super::qwen4_verify_d_layer_should_defer_mlp_tail;
 

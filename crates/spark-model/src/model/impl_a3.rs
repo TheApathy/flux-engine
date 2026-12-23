@@ -132,6 +132,20 @@ pub(crate) fn qwen4_target_lmhead_bf16_enabled() -> bool {
     qwen4_target_lmhead_mode() == Qwen4TargetLmHeadMode::Bf16
 }
 
+/// Pure predicate deciding whether target logits bypass the 4-bit coalesced
+/// NVFP4 `lm_head` shortcut in favor of a higher-precision target head
+/// (FP8 E4M3, BF16, or startup-loaded INT8 Block-32 `8.50 bpw`).
+///
+/// Unlike FP8/BF16, `int8_block32_loaded` does not require `is_qwen4_exp()`.
+#[must_use]
+pub(crate) const fn target_high_precision_lm_head_selected(
+    use_fp8: bool,
+    use_bf16: bool,
+    int8_block32_loaded: bool,
+) -> bool {
+    use_fp8 || use_bf16 || int8_block32_loaded
+}
+
 fn log_qwen4_target_fp8_lm_head_engagement(
     route_bit: u8,
     route: &'static str,
@@ -1023,9 +1037,13 @@ impl TransformerModel {
     }
 
     /// True whenever target logits bypass the 4-bit NVFP4 `lm_head` in favor
-    /// of the higher-precision FP8 E4M3 or BF16 target head.
+    /// of a higher-precision target head (FP8 E4M3, BF16, or INT8 Block-32).
     pub(super) fn use_target_high_precision_lm_head(&self) -> bool {
-        self.use_target_fp8_lm_head() || self.use_target_bf16_lm_head()
+        target_high_precision_lm_head_selected(
+            self.use_target_fp8_lm_head(),
+            self.use_target_bf16_lm_head(),
+            self.lm_head_int8_block32.is_some(),
+        )
     }
 
     /// Per-row scaled FP8 E4M3 target LM-head projection (`hidden[num_tokens, h]
