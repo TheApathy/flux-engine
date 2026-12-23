@@ -27,6 +27,8 @@ use super::Qwen4HyperConnection;
 use super::pending::{MoeCombine, PendingInject};
 use super::prefill_inject::disjoint;
 use super::prefill_upmix_roof::UpmixLaunch;
+#[cfg(test)]
+pub(crate) use super::prefill_upmix_roof::note_prequant_mxfp8_for_test;
 #[allow(dead_code, unused_imports)]
 pub(crate) use super::prefill_upmix_roof::{
     PreQuantizedMxfp8, UpmixMxfp8Arm, UpmixMxfp8Request, clear_prequant_mxfp8,

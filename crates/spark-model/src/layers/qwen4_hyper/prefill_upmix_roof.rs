@@ -133,6 +133,11 @@ pub(super) fn note_prequant_mxfp8(ready: PreQuantizedMxfp8) {
     MXFP8_READY.with(|r| r.set(Some(ready)));
 }
 
+#[cfg(test)]
+pub(crate) fn note_prequant_mxfp8_for_test(ready: PreQuantizedMxfp8) {
+    note_prequant_mxfp8(ready);
+}
+
 /// Consumer side: consume and return the pre-quantized MXFP8 record iff it
 /// matches `(mixed, xq, xs, rows, stream)` exactly. Any mismatch also clears
 /// the slot so a stale record never survives.

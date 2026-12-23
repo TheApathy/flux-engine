@@ -2199,35 +2199,23 @@ impl MoeLayer {
                         crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
                         None
                     };
-                    if let Some((a_amax, a8_out, a_scale_out)) = fused_fp8 {
-                        w4a4::launch_w4a4_quant_fp8(
-                            ctx.gpu,
-                            &w4a4_k,
-                            input,
-                            w4_xq,
-                            w4_xs,
-                            w4_xscale2,
-                            sg_arg,
-                            ss_arg,
-                            rows,
-                            a_amax,
-                            a8_out,
-                            a_scale_out,
-                            stream,
-                        )?;
-                        crate::layers::qwen4_fast_proj::note_prequant_fp8_act(
-                            input,
-                            rows,
-                            shape.hidden,
-                            stream,
-                        );
-                    } else {
-                        w4a4::launch_w4a4_quant(
-                            ctx.gpu, &w4a4_k, input, w4_xq, w4_xs, w4_xscale2, sg_arg, ss_arg,
-                            rows, stream,
-                        )?;
-                    }
-                    w4a4::note_w4a4_xq(input, rows, w4_in_base);
+                    launch_shared_w4a4_quant_into_expert_up_out(
+                        ctx.gpu,
+                        &w4a4_k,
+                        input,
+                        w4_in_base,
+                        w4_xq,
+                        w4_xs,
+                        w4_xscale2,
+                        sg_arg,
+                        ss_arg,
+                        rows,
+                        shape.hidden,
+                        fused_fp8,
+                        stream,
+                    )?;
+                } else {
+                    super::qwen4_compact_ops::clear_mxfp8_xq_ready();
                 }
                 let gate_table = super::ExpertPtrTable {
                     packed_ptrs: tables,
@@ -2711,6 +2699,54 @@ impl MoeLayer {
         log_shared_engaged(w4a8_selected(), rows, wide.w4a8_tag);
         Ok(None)
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_shared_w4a4_quant_into_expert_up_out(
+    gpu: &dyn spark_runtime::gpu::GpuBackend,
+    w4a4_k: &super::qwen4_prefill_compact::qwen4_moe_w4a4::W4a4V32Kernels,
+    input: DevicePtr,
+    w4_in_base: DevicePtr,
+    w4_xq: DevicePtr,
+    w4_xs: DevicePtr,
+    w4_xscale2: DevicePtr,
+    sg_arg: DevicePtr,
+    ss_arg: DevicePtr,
+    rows: usize,
+    hidden: usize,
+    fused_fp8: Option<(DevicePtr, DevicePtr, DevicePtr)>,
+    stream: u64,
+) -> Result<()> {
+    use super::qwen4_prefill_compact::qwen4_moe_w4a4 as w4a4;
+    // Overwriting `expert_up_out` with 4-bit NVFP4 destroys any MXFP8 `(xq, xs)`
+    // left there by `upmix_roof` (`MXFP8_READY`) or prior shared W4A8 (`XQ_READY`).
+    // Clear both without disturbing `GATE_SCALARS_READY` (disjoint `moe_gate_scalars`),
+    // so protected boundary layers falling back to routed W4A8 re-quantize MXFP8.
+    super::qwen4_compact_ops::clear_mxfp8_xq_ready();
+    if let Some((a_amax, a8_out, a_scale_out)) = fused_fp8 {
+        w4a4::launch_w4a4_quant_fp8(
+            gpu,
+            w4a4_k,
+            input,
+            w4_xq,
+            w4_xs,
+            w4_xscale2,
+            sg_arg,
+            ss_arg,
+            rows,
+            a_amax,
+            a8_out,
+            a_scale_out,
+            stream,
+        )?;
+        crate::layers::qwen4_fast_proj::note_prequant_fp8_act(input, rows, hidden, stream);
+    } else {
+        w4a4::launch_w4a4_quant(
+            gpu, w4a4_k, input, w4_xq, w4_xs, w4_xscale2, sg_arg, ss_arg, rows, stream,
+        )?;
+    }
+    w4a4::note_w4a4_xq(input, rows, w4_in_base);
+    Ok(())
 }
 
 #[cfg(test)]
@@ -3875,5 +3911,301 @@ mod tests {
             DeterministicBatchPolicy::Disabled,
             2048,
         ));
+    }
+
+    struct RecordingLaunchGpu {
+        inner: spark_runtime::gpu::mock::MockGpuBackend,
+        launched: parking_lot::Mutex<Vec<u64>>,
+    }
+
+    impl RecordingLaunchGpu {
+        fn new() -> Self {
+            Self {
+                inner: spark_runtime::gpu::mock::MockGpuBackend::new(),
+                launched: parking_lot::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn launched_handles(&self) -> Vec<u64> {
+            self.launched.lock().clone()
+        }
+    }
+
+    impl spark_runtime::gpu::GpuBackend for RecordingLaunchGpu {
+        fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+            self.inner.alloc(bytes)
+        }
+
+        fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+            self.inner.alloc_managed(bytes)
+        }
+
+        fn free(&self, ptr: DevicePtr) -> Result<()> {
+            self.inner.free(ptr)
+        }
+
+        fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+            self.inner.copy_h2d(src, dst)
+        }
+
+        fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+            self.inner.copy_d2h(src, dst)
+        }
+
+        fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+            self.inner.copy_d2d(src, dst, bytes)
+        }
+
+        fn launch(
+            &self,
+            func: KernelHandle,
+            grid: [u32; 3],
+            block: [u32; 3],
+            shared_mem: u32,
+            stream: u64,
+            params: &mut [*mut std::ffi::c_void],
+        ) -> Result<()> {
+            self.launched.lock().push(func.0);
+            self.inner
+                .launch(func, grid, block, shared_mem, stream, params)
+        }
+
+        fn synchronize(&self, stream: u64) -> Result<()> {
+            self.inner.synchronize(stream)
+        }
+
+        fn default_stream(&self) -> u64 {
+            self.inner.default_stream()
+        }
+
+        fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+            self.inner.kernel(module, func_name)
+        }
+
+        fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+            self.inner.memset(ptr, value, bytes)
+        }
+
+        fn memset_async(&self, ptr: DevicePtr, value: u8, bytes: usize, stream: u64) -> Result<()> {
+            self.inner.memset_async(ptr, value, bytes, stream)
+        }
+
+        fn total_memory(&self) -> Result<usize> {
+            self.inner.total_memory()
+        }
+
+        fn free_memory(&self) -> Result<usize> {
+            self.inner.free_memory()
+        }
+    }
+
+    #[test]
+    fn shared_w4a4_overwriting_expert_up_out_forces_routed_w4a8_requant_and_preserves_gate_scalars()
+    {
+        use super::super::qwen4_compact_contract::Qwen4MoeShape;
+        use super::super::qwen4_compact_ops::{
+            forget_xq, launch_xq_quant, note_gate_scalars, note_xq, peek_gate_scalars, take_xq,
+        };
+        use super::super::qwen4_prefill_compact::{
+            SlotStorage, WideKernels, qwen4_moe_w4a4 as w4a4,
+        };
+        use crate::layers::qwen4_hyper::prefill_fused::{
+            PreQuantizedMxfp8, clear_prequant_mxfp8, note_prequant_mxfp8_for_test,
+        };
+
+        const H_W4A4_QUANT: u64 = 0x101;
+        const H_W4A4_QUANT_FP8: u64 = 0x102;
+        const H_W4A8_QUANT: u64 = 0x201;
+        const H_W4A8_QUANT_GATE: u64 = 0x202;
+
+        let shape = Qwen4MoeShape::QWEN4_35B;
+        let rows = 512usize;
+        let stream = 7u64;
+
+        let w4a4_k = w4a4::W4a4V32Kernels {
+            quant_gate: KernelHandle(H_W4A4_QUANT),
+            quant_gate_fp8: Some(KernelHandle(H_W4A4_QUANT_FP8)),
+            gateup_flat: KernelHandle(1),
+            gateup_ts4e: KernelHandle(2),
+            gateup_oq4_flat: KernelHandle(3),
+            gateup_oq4_ts4e: KernelHandle(4),
+            down_mxfp8_flat: KernelHandle(5),
+            down_mxfp8_ts4e: KernelHandle(6),
+            down_mxfp4_flat: None,
+            down_mxfp4_ts4e: None,
+            down_bf16_flat: KernelHandle(7),
+            down_bf16_ts4e: KernelHandle(8),
+            down_bf16_gated: Some(KernelHandle(9)),
+            scatter_sorted_weights: None,
+            down_accum_flat: None,
+            down_accum_ts4e: None,
+            down_accum_fka_flat: None,
+            down_accum_fka_ts4e: None,
+            router_w4a4_gemm: None,
+            router_w4a4_topk_256_k8: None,
+            shape,
+        };
+        let wide = WideKernels {
+            plan: KernelHandle(10),
+            gemm: KernelHandle(11),
+            gateup: KernelHandle(12),
+            gemm_b12xw: KernelHandle(13),
+            gateup_b12xw: KernelHandle(14),
+            w4a8_quant: KernelHandle(H_W4A8_QUANT),
+            xq_fused: false,
+            w4a8_quant_gate: Some(KernelHandle(H_W4A8_QUANT_GATE)),
+            w4a8_gateup: KernelHandle(15),
+            w4a8_gemm: KernelHandle(16),
+            w4a8_tag: "v28",
+            v28q_level: 0,
+            v28_m64: false,
+            w4a8_block: 256,
+            w4a8_smem: 0,
+            w4a8_smem_nopf: 0,
+            w4a8_smem_gemm: 0,
+            slot_storage: SlotStorage::Bf16,
+            w4a8_down_mxfp8: None,
+            w4a8_smem_down_mxfp8: 0,
+            unpermute_mxfp8: None,
+            unpermute_blend_mxfp8: None,
+            w4a8_gateup_nopf: None,
+            w4a8_down_mxfp8_nopf: None,
+            w4a8_smem_down_mxfp8_nopf: 0,
+            plan_order: None,
+            v29_m256: None,
+            v30_2cta: None,
+            v31_ws: None,
+            w4a4_v32: Some(w4a4_k),
+            shape,
+        };
+
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen4_exp".to_string();
+        cfg.hidden_size = 64;
+        cfg.intermediate_size = 128;
+        cfg.num_attention_heads = 2;
+        cfg.num_key_value_heads = 1;
+        cfg.head_dim = 32;
+        cfg.num_experts = 2;
+        cfg.num_experts_per_tok = 1;
+        cfg.moe_intermediate_size = 64;
+
+        for (label, fused_fp8, expected_shared_handle) in [
+            ("quant_only", None, H_W4A4_QUANT),
+            (
+                "quant_fp8",
+                Some((DevicePtr(0xA000), DevicePtr(0xB000), DevicePtr(0xC000))),
+                H_W4A4_QUANT_FP8,
+            ),
+        ] {
+            let gpu = RecordingLaunchGpu::new();
+            let buffers = spark_runtime::buffers::BufferArena::new(&cfg, rows, 64, 16, 1, &gpu)
+                .expect("mock arena");
+            let input = DevicePtr(0x4000_0000);
+            let expert_up_out = buffers.expert_up_out();
+            assert!(
+                !expert_up_out.is_null(),
+                "mock arena must allocate expert_up_out"
+            );
+            let xq = expert_up_out;
+            let xs = expert_up_out.offset(rows * shape.hidden);
+            let shared_gate = DevicePtr(0x5000_0000);
+            let ss_out = buffers.moe_gate_scalars();
+            assert!(
+                !ss_out.is_null(),
+                "mock arena must allocate moe_gate_scalars"
+            );
+
+            forget_xq();
+            clear_prequant_mxfp8();
+
+            // Simulate upmix_roof having pre-quantized MXFP8 (xq, xs) into expert_up_out,
+            // plus a stale XQ_READY and an active GATE_SCALARS_READY in moe_gate_scalars.
+            note_prequant_mxfp8_for_test(PreQuantizedMxfp8 {
+                mixed: input.0,
+                xq: xq.0,
+                xs: xs.0,
+                shared_gate: shared_gate.0,
+                ss_out: ss_out.0,
+                rows,
+                stream,
+            });
+            note_xq(input, rows);
+            note_gate_scalars(input, shared_gate, rows, ss_out);
+
+            // SHARED_W4A4 overwrites expert_up_out with 4-bit NVFP4 (xq, xs, x_scale2).
+            super::launch_shared_w4a4_quant_into_expert_up_out(
+                &gpu,
+                &w4a4_k,
+                input,
+                expert_up_out,
+                expert_up_out,
+                expert_up_out.offset(rows * shape.hidden / 2),
+                expert_up_out.offset(rows * (shape.hidden / 2 + shape.hidden / 16)),
+                shared_gate,
+                ss_out,
+                rows,
+                shape.hidden,
+                fused_fp8,
+                stream,
+            )
+            .expect("shared w4a4 quant launch");
+
+            // Gate scalars live in moe_gate_scalars (disjoint from expert_up_out) and
+            // must remain intact for routed W4A4 / fused blend consumers.
+            assert_eq!(
+                peek_gate_scalars(input, shared_gate, rows),
+                Some(ss_out),
+                "{label}: SHARED_W4A4 must not wipe GATE_SCALARS_READY"
+            );
+            assert!(
+                w4a4::w4a4_xq_ready(input, rows, expert_up_out),
+                "{label}: SHARED_W4A4 must note W4A4_XQ_READY for expert_up_out"
+            );
+
+            // Protected boundary layer falls back to routed W4A8: launch_xq_quant must
+            // NOT consume stale MXFP8_READY and MUST launch the MXFP8 quantizer after
+            // SHARED_W4A4 so routed W4A8 does not read 4-bit NVFP4 bytes as MXFP8.
+            launch_xq_quant(
+                &gpu,
+                &buffers,
+                &wide,
+                input,
+                shared_gate,
+                xq,
+                xs,
+                rows,
+                stream,
+                false,
+            )
+            .expect("routed w4a8 xq quant");
+
+            let launched = gpu.launched_handles();
+            assert_eq!(
+                launched.len(),
+                2,
+                "{label}: expected [SHARED_W4A4_QUANT, ROUTED_W4A8_QUANT], got {launched:#x?}"
+            );
+            assert_eq!(
+                launched[0], expected_shared_handle,
+                "{label}: shared handle"
+            );
+            assert!(
+                launched[1] == H_W4A8_QUANT || launched[1] == H_W4A8_QUANT_GATE,
+                "{label}: routed W4A8 quantizer must launch after SHARED_W4A4, got {:#x}",
+                launched[1]
+            );
+            assert!(
+                !take_xq(input, rows),
+                "{label}: SHARED_W4A4 overwriting expert_up_out must clear XQ_READY"
+            );
+            assert!(
+                !w4a4::w4a4_xq_ready(input, rows, expert_up_out),
+                "{label}: routed W4A8 overwriting expert_up_out must clear W4A4_XQ_READY"
+            );
+
+            forget_xq();
+            clear_prequant_mxfp8();
+        }
     }
 }

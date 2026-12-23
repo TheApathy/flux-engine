@@ -1854,6 +1854,9 @@ pub(super) fn launch_xq_quant(
             }
             return Ok(());
         }
+        // Overwriting `xq` (`expert_up_out`) with MXFP8 invalidates any cached
+        // 4-bit NVFP4 `W4A4_XQ_READY` without touching `GATE_SCALARS_READY`.
+        super::qwen4_prefill_compact::qwen4_moe_w4a4::forget_w4a4_xq();
         let (a_amax, a8_out, a_scale_out) =
             fused_fp8.unwrap_or((DevicePtr::NULL, DevicePtr::NULL, DevicePtr::NULL));
         let grid_x = xq_quant_gate_grid_for_sm(rows, atlas_core::device::active_sm_count());
@@ -1910,6 +1913,9 @@ pub(super) fn launch_xq_quant(
         }
         return Ok(());
     }
+    // Overwriting `xq` (`expert_up_out`) with MXFP8 invalidates any cached
+    // 4-bit NVFP4 `W4A4_XQ_READY`.
+    super::qwen4_prefill_compact::qwen4_moe_w4a4::forget_w4a4_xq();
     KernelLaunch::new(gpu, wide.w4a8_quant)
         .grid([1024, 1, 1])
         .block([256, 1, 1])
@@ -1953,6 +1959,14 @@ pub(super) fn forget_xq() {
     GATE_SCALARS_READY.with(|c| c.set(None));
     super::qwen4_prefill_compact::qwen4_moe_w4a4::forget_w4a4_xq();
     crate::layers::qwen4_fast_proj::clear_prequant_fp8_act();
+}
+
+/// Invalidate cached MXFP8 `expert_up_out` readiness (`XQ_READY` + `MXFP8_READY`)
+/// before overwriting `expert_up_out` with non-MXFP8 data (e.g. 4-bit NVFP4 `W4A4`),
+/// while preserving `GATE_SCALARS_READY` (which lives in disjoint `moe_gate_scalars`).
+pub(super) fn clear_mxfp8_xq_ready() {
+    XQ_READY.with(|c| c.set(None));
+    crate::layers::qwen4_hyper::prefill_fused::clear_prequant_mxfp8();
 }
 
 /// True when `GATE_SCALARS_READY` already holds precomputed `ss[rows]` for `(input, shared_gate, rows)`.
@@ -1999,7 +2013,7 @@ pub(super) fn take_gate_scalars(
 }
 
 /// True (once) when expert_up_out still holds the MXFP8 x of exactly this input and row count.
-fn take_xq(input: DevicePtr, rows: usize) -> bool {
+pub(super) fn take_xq(input: DevicePtr, rows: usize) -> bool {
     XQ_READY.with(|c| c.take()) == Some((input, rows))
 }
 
@@ -2767,6 +2781,9 @@ impl MoeLayer {
                     (DevicePtr::NULL, DevicePtr::NULL)
                 };
                 if !w4a4::take_w4a4_xq(input, rows, w4_in_base) {
+                    if !shared_overlap_active {
+                        clear_mxfp8_xq_ready();
+                    }
                     w4a4::launch_w4a4_quant(
                         ctx.gpu,
                         &w4a4_kernels,

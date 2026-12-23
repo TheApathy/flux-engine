@@ -164,6 +164,7 @@ impl MoeLayer {
             && super::qwen4_prefill_compact::v2_level().unwrap_or(0) > 0;
         if !skip_memset {
             super::qwen4_compact_ops::forget_xq();
+            crate::layers::qwen4_hyper::prefill_fused::clear_prequant_mxfp8();
             let buf_sizes = ctx.buffers.sizes();
             let gate_bytes =
                 (total_expanded as usize * inter as usize * 2).min(buf_sizes.expert_gate_out);
