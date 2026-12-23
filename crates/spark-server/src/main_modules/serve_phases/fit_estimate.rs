@@ -929,10 +929,7 @@ pub(crate) fn run_preload(
                 super::speculative_draft_count(args).is_some(),
             )?,
             lm_head_elems: config.vocab_size.saturating_mul(config.hidden_size),
-            pools_bytes: breakdown
-                .ssm_pool_bytes
-                .saturating_add(breakdown.ssm_snapshot_bytes)
-                .saturating_add(breakdown.ple_history_bytes),
+            pools_bytes: breakdown.model_state_pools_bytes(),
             arena_bytes: buffer_arena_bytes,
             kv_bytes: super::preflight::kv_cache_projected_bytes(
                 addressable,

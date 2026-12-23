@@ -18,6 +18,7 @@ mod prefill_fast_attn;
 mod prefill_inner;
 mod prefill_moe_admit;
 mod prefill_moe_attn16;
+pub(crate) use prefill_moe_attn16::fullrow_selected;
 mod prefill_moe_attn16_device;
 mod prefill_moe_only;
 mod prefill_qsa_sparse;

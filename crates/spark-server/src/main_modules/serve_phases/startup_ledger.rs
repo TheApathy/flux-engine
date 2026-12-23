@@ -532,8 +532,8 @@ pub(crate) fn audit_startup_budget(
     let preflight_requested: Vec<(&str, usize, &str)> = vec![
         (
             "model-state-pools",
-            breakdown.ssm_pool_bytes + breakdown.ssm_snapshot_bytes + breakdown.ple_history_bytes,
-            "SSM pool + snapshot + PLE history (preflight)",
+            breakdown.model_state_pools_bytes(),
+            "SSM pool + snapshot + PLE history/prefill + batched-K5 staging + 1-bit LM-head (preflight)",
         ),
         (
             "gdn-two-phase-reserve",

@@ -28,6 +28,78 @@ fn parse(value: Option<&str>) -> Result<bool> {
     }
 }
 
+/// Snapshot of the five process-env full-row fused attention prep prerequisites
+/// required whenever `ATLAS_QWEN4_PREFILL_ATTN_CORE16=1` runs with YaRN scaling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct YarnAttn16Prereqs {
+    pub core16: bool,
+    pub fast_proj_attn: bool,
+    pub flash_attn: bool,
+    pub fullrow: bool,
+    pub device16: bool,
+    pub prep_fused: bool,
+}
+
+impl YarnAttn16Prereqs {
+    /// Reads the live process-env selectors once (same cached readers used on
+    /// the hot prefill path).
+    pub fn from_env() -> Result<Self> {
+        Ok(Self {
+            core16: crate::layers::qwen4_prefill_moe::attn16::selected()?,
+            fast_proj_attn: crate::layers::qwen4_fast_proj::selection()?.attn,
+            flash_attn: crate::layers::qwen4_flash_attn::selected(),
+            fullrow: crate::layers::qwen3_attention::fullrow_selected(),
+            device16: crate::layers::qwen4_prefill_moe::attn16::device_selected()?,
+            prep_fused: selected()?,
+        })
+    }
+
+    /// Returns every missing full-row fused attention prep prerequisite flag.
+    #[must_use]
+    pub fn missing_flags(&self) -> Vec<&'static str> {
+        let mut missing = Vec::new();
+        if !self.fast_proj_attn {
+            missing.push("ATLAS_QWEN4_PREFILL_FAST_PROJ=all (or attn)");
+        }
+        if !self.flash_attn {
+            missing.push("ATLAS_QWEN4_PREFILL_ATTN_FLASH=1");
+        }
+        if !self.fullrow {
+            missing.push("ATLAS_QWEN4_PREFILL_ATTN_FULLROW=1");
+        }
+        if !self.device16 {
+            missing.push("ATLAS_QWEN4_PREFILL_ATTN_DEVICE16=1");
+        }
+        if !self.prep_fused {
+            missing.push("ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1");
+        }
+        missing
+    }
+}
+
+/// Shared fail-fast validator for `ATLAS_QWEN4_PREFILL_ATTN_CORE16=1` with YaRN
+/// scaling, called by BOTH startup preflight (`spark-server::preflight_reserve`)
+/// and attention-layer prefill admission (`prefill_moe_admit.rs`) so broken
+/// YaRN + CORE16 recipes fail before weight load instead of HTTP 500 on request 1.
+pub fn validate_attn16_yarn_prereqs(
+    yarn_scaling_active: bool,
+    prereqs: YarnAttn16Prereqs,
+) -> Result<()> {
+    if !yarn_scaling_active || !prereqs.core16 {
+        return Ok(());
+    }
+    let missing = prereqs.missing_flags();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    anyhow::bail!(
+        "{} with YaRN scaling requires full-row fused attention prep; missing: {}. \
+         Set those env flags or lower --max-seq-len to <= native max_position_embeddings.",
+        crate::layers::qwen4_prefill_moe::attn16::SELECTOR,
+        missing.join(", "),
+    );
+}
+
 /// Whether the fused prep is selected (read once per process).
 pub fn selected() -> Result<bool> {
     static S: OnceLock<Result<bool, String>> = OnceLock::new();
@@ -168,5 +240,88 @@ mod tests {
         assert!(!parse(Some("0")).unwrap());
         assert!(parse(Some("1")).unwrap());
         assert!(parse(Some("yes")).is_err());
+    }
+
+    #[test]
+    fn yarn_attn16_prereqs_refuses_missing_flags_and_passes_when_complete_or_inactive() {
+        let complete = YarnAttn16Prereqs {
+            core16: true,
+            fast_proj_attn: true,
+            flash_attn: true,
+            fullrow: true,
+            device16: true,
+            prep_fused: true,
+        };
+        assert!(validate_attn16_yarn_prereqs(true, complete).is_ok());
+        assert!(validate_attn16_yarn_prereqs(false, complete).is_ok());
+
+        // Missing ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1 (the v1.3.6 Flash-Next recipe bug).
+        let missing_prep = YarnAttn16Prereqs {
+            prep_fused: false,
+            ..complete
+        };
+        // Native context (no YaRN): allowed.
+        assert!(validate_attn16_yarn_prereqs(false, missing_prep).is_ok());
+        // CORE16 disabled: allowed even under YaRN.
+        assert!(
+            validate_attn16_yarn_prereqs(
+                true,
+                YarnAttn16Prereqs {
+                    core16: false,
+                    ..missing_prep
+                }
+            )
+            .is_ok()
+        );
+        // CORE16 + YaRN without PREP_FUSED: must fail fast naming the missing flag.
+        let err = validate_attn16_yarn_prereqs(true, missing_prep)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("ATLAS_QWEN4_PREFILL_ATTN_CORE16 with YaRN scaling requires full-row fused attention prep"),
+            "{err}"
+        );
+        assert!(
+            err.contains("ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1"),
+            "{err}"
+        );
+
+        // Each of the five prerequisites individually triggers refusal when absent.
+        for (mutated, expected_flag) in [
+            (
+                YarnAttn16Prereqs {
+                    fast_proj_attn: false,
+                    ..complete
+                },
+                "ATLAS_QWEN4_PREFILL_FAST_PROJ",
+            ),
+            (
+                YarnAttn16Prereqs {
+                    flash_attn: false,
+                    ..complete
+                },
+                "ATLAS_QWEN4_PREFILL_ATTN_FLASH=1",
+            ),
+            (
+                YarnAttn16Prereqs {
+                    fullrow: false,
+                    ..complete
+                },
+                "ATLAS_QWEN4_PREFILL_ATTN_FULLROW=1",
+            ),
+            (
+                YarnAttn16Prereqs {
+                    device16: false,
+                    ..complete
+                },
+                "ATLAS_QWEN4_PREFILL_ATTN_DEVICE16=1",
+            ),
+            (missing_prep, "ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1"),
+        ] {
+            let e = validate_attn16_yarn_prereqs(true, mutated)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains(expected_flag), "missing {expected_flag} in {e}");
+        }
     }
 }

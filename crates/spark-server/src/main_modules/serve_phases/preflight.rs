@@ -6,7 +6,9 @@ use anyhow::{Context, Result};
 
 use atlas_core::config::ModelConfig;
 use spark_model::model::ssm_pool_geometry::{
+    CompactSpecModeInput, QWEN4_COMPACT_MAX_INTERMEDIATES, Qwen4CompactSsmStatus,
     SsmPoolGeometryInput, checked_ssm_pool_geometry, checked_ssm_speculative_geometry,
+    compact_spec_mode, qwen4_compact_ssm_status_with,
 };
 
 use crate::cli;
@@ -30,12 +32,90 @@ pub(crate) struct ReserveBreakdown {
     pub(crate) ssm_snapshot_bytes: usize,
     pub(crate) gdn_two_phase_bytes: usize,
     pub(crate) ple_history_bytes: usize,
+    pub(crate) ple_prefill_scratch_bytes: usize,
+    pub(crate) batched_k5_staging_bytes: usize,
+    pub(crate) lm_head_1bit_bytes: usize,
     pub(crate) cuda_headroom_bytes: usize,
     pub(crate) qsa_side_cache_bytes: usize,
     pub(crate) qsa_fp8_shadow_bytes: usize,
     pub(crate) batched_k5_lane_bytes: usize,
     pub(crate) merged_gate_up_bytes: usize,
     pub(crate) dsv41_seq_state_bytes: usize,
+}
+
+impl ReserveBreakdown {
+    /// Total modelled device bytes for the `model-state-pools` startup ledger row,
+    /// pre-construction projection, and fit estimate.
+    #[must_use]
+    pub(crate) const fn model_state_pools_bytes(&self) -> usize {
+        self.ssm_pool_bytes
+            .saturating_add(self.ssm_snapshot_bytes)
+            .saturating_add(self.ple_history_bytes)
+            .saturating_add(self.ple_prefill_scratch_bytes)
+            .saturating_add(self.batched_k5_staging_bytes)
+            .saturating_add(self.lm_head_1bit_bytes)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Qwen4CompactSsmWarning {
+    missing_flags: Vec<&'static str>,
+    ssm_pool_mib: usize,
+    compact_ssm_pool_mib: usize,
+    extra_mib: usize,
+}
+
+impl Qwen4CompactSsmWarning {
+    fn message(&self) -> String {
+        let missing_list = self.missing_flags.join(", ");
+        let set_hint = self
+            .missing_flags
+            .iter()
+            .map(|flag| format!("{flag}=1"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        format!(
+            "QWEN4_COMPACT_SSM_DISABLED: compact lazy-H SSM pool is inactive because required env flag(s) are unset ({missing_list}); allocating +{} MiB extra device memory in model-state-pools ({} MiB vs {} MiB compact). Set {set_hint} to reclaim.",
+            self.extra_mib, self.ssm_pool_mib, self.compact_ssm_pool_mib,
+        )
+    }
+}
+
+fn qwen4_compact_ssm_warning_with<F>(
+    config: &ModelConfig,
+    pool_input: SsmPoolGeometryInput,
+    pool_total_bytes: usize,
+    compact_lazy_h: bool,
+    compact_spec_candidate: bool,
+    get_env: F,
+) -> Option<Qwen4CompactSsmWarning>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if compact_lazy_h || !compact_spec_candidate {
+        return None;
+    }
+    let Qwen4CompactSsmStatus::MissingFlags(missing_flags) = qwen4_compact_ssm_status_with(
+        config,
+        pool_input.has_mtp,
+        pool_input.num_intermediates,
+        get_env,
+    ) else {
+        return None;
+    };
+    let compact_bytes = checked_ssm_pool_geometry(SsmPoolGeometryInput {
+        compact_lazy_h: true,
+        ..pool_input
+    })
+    .ok()?
+    .total_bytes;
+    let extra_bytes = pool_total_bytes.saturating_sub(compact_bytes);
+    Some(Qwen4CompactSsmWarning {
+        missing_flags,
+        ssm_pool_mib: pool_total_bytes / MIB,
+        compact_ssm_pool_mib: compact_bytes / MIB,
+        extra_mib: extra_bytes / MIB,
+    })
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -309,11 +389,17 @@ fn qwen4_ple_allocation_reserve(args: &cli::ServeArgs, config: &ModelConfig) -> 
     )
 }
 
-/// Extra device bytes for ATLAS_QWEN4_BATCHED_K5 verify lanes: QSA undo
-/// journals and GDN lazy-commit retain buffers owned per physical slot.
-fn qwen4_batched_k5_lane_reserve(args: &cli::ServeArgs, config: &ModelConfig) -> Result<usize> {
+/// Extra device bytes for ATLAS_QWEN4_BATCHED_K5 verify lanes: returns
+/// `(lazy_lane_bytes, eager_staging_bytes)` where `lazy_lane_bytes` covers QSA
+/// undo journals and GDN lazy-commit retain buffers, and `eager_staging_bytes`
+/// covers `Qwen4CrossSeqStaging` allocated inside `TransformerModel::new`
+/// (`phase=model-state-pools`).
+fn qwen4_batched_k5_lane_reserve(
+    args: &cli::ServeArgs,
+    config: &ModelConfig,
+) -> Result<(usize, usize)> {
     if !config.is_qwen4_exp() {
-        return Ok(0);
+        return Ok((0, 0));
     }
     let batched = spark_model::layers::qwen4_verify_lanes::batched_k5_selected()?;
     let batched_spec =
@@ -344,14 +430,15 @@ fn qwen4_batched_k5_lane_reserve(args: &cli::ServeArgs, config: &ModelConfig) ->
         config.num_ssm_layers(),
         gdn_lane_bytes,
     )?;
+    let lane_bytes = reserve.total()?;
     // The frame's row staging is allocated once at model construction
-    // whenever lanes are configured.
+    // whenever lanes are configured (`phase=model-state-pools`).
     let staging_bytes = if lanes > 1 {
         spark_model::layer::Qwen4CrossSeqStaging::total_bytes_for(config)?
     } else {
         0
     };
-    let total = checked_preflight_add(reserve.total()?, staging_bytes, "batched-K5 staging")?;
+    let total = checked_preflight_add(lane_bytes, staging_bytes, "batched-K5 staging")?;
     if total > 0 {
         tracing::info!(
             lanes,
@@ -361,7 +448,7 @@ fn qwen4_batched_k5_lane_reserve(args: &cli::ServeArgs, config: &ModelConfig) ->
             "Qwen4 batched-K5 verify lane reserve"
         );
     }
-    Ok(total)
+    Ok((lane_bytes, staging_bytes))
 }
 
 /// Pure checked estimate of per-sequence `DflashProposerState` device buffers
@@ -736,6 +823,9 @@ fn preflight_reserve_dsv41(
             ssm_snapshot_bytes: 0,
             gdn_two_phase_bytes: 0,
             ple_history_bytes: 0,
+            ple_prefill_scratch_bytes: 0,
+            batched_k5_staging_bytes: 0,
+            lm_head_1bit_bytes: 0,
             cuda_headroom_bytes,
             qsa_side_cache_bytes: 0,
             qsa_fp8_shadow_bytes: 0,
@@ -819,6 +909,9 @@ fn preflight_reserve_glm53(
             ssm_snapshot_bytes: 0,
             gdn_two_phase_bytes: 0,
             ple_history_bytes: 0,
+            ple_prefill_scratch_bytes: 0,
+            batched_k5_staging_bytes: 0,
+            lm_head_1bit_bytes: 0,
             cuda_headroom_bytes: inference_reserve,
             qsa_side_cache_bytes: 0,
             qsa_fp8_shadow_bytes: 0,
@@ -883,7 +976,8 @@ pub(crate) fn preflight_reserve(
         qsa_fp8_shadow_bytes,
         "QSA side cache + FP8 shadow",
     )?;
-    let batched_k5_lane_bytes = qwen4_batched_k5_lane_reserve(args, config)?;
+    let (batched_k5_lane_bytes, batched_k5_staging_bytes) =
+        qwen4_batched_k5_lane_reserve(args, config)?;
     let qsa_total_bytes = checked_preflight_add(
         qsa_total_bytes,
         batched_k5_lane_bytes,
@@ -935,24 +1029,47 @@ pub(crate) fn preflight_reserve(
         } else {
             0
         };
-    let qwen4_compact_spec = (args.speculative
+    let qwen4_compact_spec = compact_spec_mode(CompactSpecModeInput {
+        is_qwen4_exp: config.is_qwen4_exp(),
+        has_loop_config: config.loop_config.is_some(),
+        native_mtp_active: args.speculative,
+        dflash_enabled: args.dflash,
+        self_speculative: args.self_speculative,
+        ngram_speculative: args.ngram_speculative,
+        num_intermediates: speculative_geometry.num_intermediates,
+    });
+    let qwen4_compact_spec_candidate = (args.speculative
         || (args.dflash
-            && ((config.is_qwen4_exp()
-                && speculative_geometry.num_intermediates <= 10
-                && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1"))
-                || !config.is_qwen4_exp())))
+            && speculative_geometry.num_intermediates <= QWEN4_COMPACT_MAX_INTERMEDIATES))
         && !args.self_speculative
         && !args.ngram_speculative;
-    let pool_geometry = checked_ssm_pool_geometry(
-        SsmPoolGeometryInput::from_config(
-            config,
-            args.max_batch_size,
-            has_mtp,
-            speculative_geometry.num_intermediates,
-            spark_model::layers::wy17_lazy_commit(),
-        )?
-        .with_qwen4_native_mtp(config, qwen4_compact_spec),
+    let pool_base_input = SsmPoolGeometryInput::from_config(
+        config,
+        args.max_batch_size,
+        has_mtp,
+        speculative_geometry.num_intermediates,
+        spark_model::layers::wy17_lazy_commit(),
     )?;
+    let pool_geometry = checked_ssm_pool_geometry(
+        pool_base_input.with_qwen4_native_mtp(config, qwen4_compact_spec),
+    )?;
+    if let Some(warning) = qwen4_compact_ssm_warning_with(
+        config,
+        pool_base_input,
+        pool_geometry.total_bytes,
+        pool_geometry.compact_lazy_h,
+        qwen4_compact_spec_candidate,
+        |name| std::env::var(name).ok(),
+    ) {
+        tracing::warn!(
+            missing_flags = %warning.missing_flags.join(","),
+            extra_mib = warning.extra_mib,
+            ssm_pool_mib = warning.ssm_pool_mib,
+            compact_ssm_pool_mib = warning.compact_ssm_pool_mib,
+            "{}",
+            warning.message(),
+        );
+    }
     let ssm_capacity = checked_ssm_preflight_capacity(
         pool_geometry.total_bytes,
         args.max_batch_size,
@@ -975,6 +1092,15 @@ pub(crate) fn preflight_reserve(
     // arena allocation, especially at C128.
     let resolved_prefill = super::resolve_prefill_budget(args, ssm_prefill_chunk)?;
     super::validate_qwen4_prefill_geometry(config, resolved_prefill.prefill_budget)?;
+    if config.is_qwen4_exp() {
+        let yarn_active = config.yarn_factor > 0.0
+            || (config.max_position_embeddings > 0
+                && args.max_seq_len > config.max_position_embeddings);
+        spark_model::layers::qwen4_attn_prep::validate_attn16_yarn_prereqs(
+            yarn_active,
+            spark_model::layers::qwen4_attn_prep::YarnAttn16Prereqs::from_env()?,
+        )?;
+    }
     let prefill_budget = resolved_prefill.prefill_budget;
     let max_batch_tokens = resolved_prefill.max_batch_tokens;
     spark_runtime::buffers::set_qwen4_fi_gdn_compiled(spark_model::qwen4_fi_gdn_compiled());
@@ -987,6 +1113,21 @@ pub(crate) fn preflight_reserve(
     )?
     .total_bytes()?;
     let gdn_two_phase_bytes: usize = checked_gdn_two_phase_bytes(config, max_batch_tokens)?;
+    let ple_prefill_scratch_bytes =
+        spark_model::factory::step6_reserve::qwen4_ple_prefill_scratch_bytes(
+            config,
+            max_batch_tokens,
+        )?;
+    let lm_head_1bit_bytes = spark_model::factory::step6_reserve::qwen4_lm_head_1bit_bytes(config);
+    let qwen4_step6_aux_bytes = checked_preflight_add(
+        checked_preflight_add(
+            ple_prefill_scratch_bytes,
+            batched_k5_staging_bytes,
+            "Qwen4 PLE prefill scratch + batched-K5 staging",
+        )?,
+        lm_head_1bit_bytes,
+        "Qwen4 Step-6 auxiliary pools",
+    )?;
     let merged_gate_up_bytes = cublaslt_merged_gate_up_reserve_bytes(
         config,
         cublaslt_merged_gate_up_explicitly_enabled(),
@@ -995,7 +1136,11 @@ pub(crate) fn preflight_reserve(
         ssm_pool_bytes,
         ssm_snapshot_bytes,
         gdn_two_phase_bytes,
-        ple_allocation_bytes,
+        checked_preflight_add(
+            ple_allocation_bytes,
+            qwen4_step6_aux_bytes,
+            "PLE history + Step-6 auxiliary pools",
+        )?,
         cuda_headroom,
         buffer_arena_bytes,
     )?;
@@ -1138,6 +1283,9 @@ pub(crate) fn preflight_reserve(
             ssm_snapshot_bytes,
             gdn_two_phase_bytes,
             ple_history_bytes: ple_allocation_bytes,
+            ple_prefill_scratch_bytes,
+            batched_k5_staging_bytes,
+            lm_head_1bit_bytes,
             // `cuda_headroom` already folds the QSA + batched-K5 reserves in;
             // report the speculative/CUDA headroom on its own so no term appears twice.
             cuda_headroom_bytes: cuda_headroom.saturating_sub(qsa_total_bytes),
@@ -1606,9 +1754,7 @@ pub(crate) fn startup_projection(
             super::speculative_draft_count(args).is_some(),
         )?,
         pools_bytes: breakdown
-            .ssm_pool_bytes
-            .saturating_add(breakdown.ssm_snapshot_bytes)
-            .saturating_add(breakdown.ple_history_bytes)
+            .model_state_pools_bytes()
             .saturating_add(breakdown.dsv41_seq_state_bytes),
         buffer_arena_bytes,
         kv_projected_bytes: kv_projected,

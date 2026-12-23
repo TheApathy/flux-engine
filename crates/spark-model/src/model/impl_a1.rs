@@ -230,17 +230,22 @@ impl TransformerModel {
         // or lm_head quantization — its K=γ verify path checkpoints SSM state
         // for partial-accept rollback. Force `has_mtp` on whenever DFlash is
         // active so the checkpoint pools exist.
-        let multi_rank_worker_mtp = (use_native_mtp || dflash_enabled)
-            && comm
-                .as_ref()
-                .is_some_and(|c| c.world_size() > 1 && c.rank() != 0);
-        let has_mtp = self_speculative
-            || crate::factory::active_quant_self_verify()
-            || (use_native_mtp && !mtp_weights.is_empty() && lm_head_nvfp4.is_some())
-            || (use_native_mtp && mtp_dense_weights.is_some() && lm_head_nvfp4.is_some())
-            || qwen4_mtp_proposer.is_some()
-            || multi_rank_worker_mtp
-            || dflash_enabled;
+        let is_multi_rank_worker = comm
+            .as_ref()
+            .is_some_and(|c| c.world_size() > 1 && c.rank() != 0);
+        let multi_rank_worker_mtp = (use_native_mtp || dflash_enabled) && is_multi_rank_worker;
+        let has_mtp =
+            super::ssm_pool_geometry::ssm_has_mtp(super::ssm_pool_geometry::SsmMtpActiveInput {
+                self_speculative,
+                quant_self_verify: crate::factory::active_quant_self_verify(),
+                use_native_mtp,
+                has_mtp_weights: !mtp_weights.is_empty(),
+                has_mtp_dense_weights: mtp_dense_weights.is_some(),
+                has_lm_head_nvfp4: lm_head_nvfp4.is_some(),
+                has_qwen4_mtp_proposer: qwen4_mtp_proposer.is_some(),
+                is_multi_rank_worker,
+                dflash_enabled,
+            });
         let requested_ddtree_capacity = std::env::var("ATLAS_DDTREE_MAX_NODES")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok());
@@ -280,20 +285,17 @@ impl TransformerModel {
                  (flat width dflash_kgamma = {dflash_kgamma}, kernel K_MAX = {DDTREE_KERNEL_KMAX})"
             );
         }
-        let compact_qwen4_dflash = config.is_qwen4_exp()
-            && dflash_enabled
-            && !self_speculative
-            && num_intermediates <= crate::layers::QWEN4_HYBRID_MAX_ROWS + 1
-            && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1")
-            && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
-                .ok()
-                .as_deref()
-                != Some("1");
-        let compact_dense_dflash = !config.is_qwen4_exp() && dflash_enabled && !self_speculative;
-        let native_qwen4_mtp = config.loop_config.is_none()
-            && ((qwen4_mtp_proposer.is_some() && !dflash_enabled && !self_speculative)
-                || compact_qwen4_dflash
-                || compact_dense_dflash);
+        let native_qwen4_mtp = super::ssm_pool_geometry::compact_spec_mode(
+            super::ssm_pool_geometry::CompactSpecModeInput {
+                is_qwen4_exp: config.is_qwen4_exp(),
+                has_loop_config: config.loop_config.is_some(),
+                native_mtp_active: qwen4_mtp_proposer.is_some(),
+                dflash_enabled,
+                self_speculative,
+                ngram_speculative: false,
+                num_intermediates,
+            },
+        );
         let ssm_pool = SsmStatePool::new_with_mode(
             &config,
             max_batch_size,
@@ -1244,33 +1246,20 @@ impl TransformerModel {
         };
 
         // GDN prefill buffers: sized for max_batch_tokens (the prefill chunk size),
-        // NOT max_seq_len. For prompts longer than this, prefill_twophase falls back
-        // to standard chunked prefill which carries h_state/conv_state between chunks.
-        // The GDN recurrence is sequential anyway, so chunking is mathematically identical.
-        let key_dim = config.linear_num_key_heads * config.linear_key_head_dim;
-        let value_dim = config.linear_num_value_heads * config.linear_value_head_dim;
-        let nv = config.linear_num_value_heads;
-        let conv_dim = key_dim * 2 + value_dim;
-        // GDN buffers only needed when GDN linear attention layers exist
-        // (conv_dim > 0). Mamba-2 models (Nemotron) have conv_dim=0 — skip alloc
-        // to avoid cuMemAlloc(0) error.
-        let skip_qwen4_gdn_bufs = config.is_qwen4_exp()
-            && std::env::var("ATLAS_QWEN4_RELEASE_BF16_QKVZ")
-                .ok()
-                .as_deref()
-                == Some("1");
-        let gdn_buf_len = if skip_qwen4_gdn_bufs {
-            0
-        } else {
-            max_batch_tokens.min(max_seq_len)
-        };
-        let (gdn_qkv, gdn_gate_beta, gdn_out, gdn_z) = if conv_dim > 0 && gdn_buf_len > 0 {
-            let qkv = gpu.alloc(gdn_buf_len * conv_dim * 2)?;
-            let gb = gpu.alloc(gdn_buf_len * nv * 2 * 4)?;
-            let o = gpu.alloc(gdn_buf_len * value_dim * 2)?;
-            let z = gpu.alloc(gdn_buf_len * value_dim * 2)?;
-            let total_mb =
-                (gdn_buf_len * (conv_dim * 2 + nv * 2 * 4 + value_dim * 2 * 2)) / (1024 * 1024);
+        // NOT max_seq_len. Uses the shared geometry helper with `factory::step6_reserve`
+        // so Step-5 KV sizing and Step-6 allocation always agree.
+        let gdn_prefill = super::ssm_pool_geometry::checked_gdn_prefill_buffer_geometry(
+            &config,
+            max_batch_tokens,
+            max_seq_len,
+        )?;
+        let gdn_buf_len = gdn_prefill.buf_len;
+        let (gdn_qkv, gdn_gate_beta, gdn_out, gdn_z) = if gdn_prefill.total_bytes > 0 {
+            let qkv = gpu.alloc(gdn_prefill.qkv_bytes)?;
+            let gb = gpu.alloc(gdn_prefill.gate_beta_bytes)?;
+            let o = gpu.alloc(gdn_prefill.out_bytes)?;
+            let z = gpu.alloc(gdn_prefill.z_bytes)?;
+            let total_mb = gdn_prefill.total_bytes / (1024 * 1024);
             tracing::info!(
                 "GDN prefill buffers: {total_mb} MB for {gdn_buf_len} tokens (chunked SSM prefill)"
             );

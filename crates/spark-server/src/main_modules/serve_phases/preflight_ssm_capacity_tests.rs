@@ -301,3 +301,224 @@ fn raw_mamba_product_add_and_fp32_boundaries_fail_closed() {
         linear_conv_kernel_dim = usize::MAX / 4 + 1
     );
 }
+
+#[test]
+fn qwen4_compact_ssm_warning_reports_missing_flags_and_exact_extra_mib() {
+    use std::collections::HashMap;
+
+    let mut config = qwen4_qsa_config();
+    config.linear_num_key_heads = 16;
+    config.linear_key_head_dim = 128;
+    config.linear_num_value_heads = 48;
+    config.linear_value_head_dim = 128;
+    config.linear_conv_kernel_dim = 4;
+
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    };
+
+    // Flash-Next batch=8, num_drafts=4 -> num_intermediates=6: missing K5_BATCH_SSM & K5_BATCH_GDN
+    // adds +6,819 MiB (8,181 MiB vs 1,361 MiB compact).
+    let input_b8 = SsmPoolGeometryInput::from_config(&config, 8, true, 6, false).unwrap();
+    let full_b8 = checked_ssm_pool_geometry(input_b8).unwrap();
+    let warn_b8 = qwen4_compact_ssm_warning_with(
+        &config,
+        input_b8,
+        full_b8.total_bytes,
+        false,
+        true,
+        lookup(&[
+            ("ATLAS_QWEN4_K5_HYBRID", "1"),
+            ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+        ]),
+    )
+    .expect("missing K5_BATCH_SSM/GDN must emit a warning");
+    assert_eq!(
+        warn_b8.missing_flags,
+        vec!["ATLAS_QWEN4_K5_BATCH_SSM", "ATLAS_QWEN4_K5_BATCH_GDN"]
+    );
+    assert_eq!(warn_b8.ssm_pool_mib, 8181);
+    assert_eq!(warn_b8.compact_ssm_pool_mib, 1361);
+    assert_eq!(warn_b8.extra_mib, 6819);
+    let msg = warn_b8.message();
+    assert!(msg.contains("QWEN4_COMPACT_SSM_DISABLED"), "{msg}");
+    assert!(
+        msg.contains("ATLAS_QWEN4_K5_BATCH_SSM=1 ATLAS_QWEN4_K5_BATCH_GDN=1"),
+        "{msg}"
+    );
+    assert!(msg.contains("+6819 MiB"), "{msg}");
+
+    // Flash-Next batch=4, num_drafts=4 -> +3,807 MiB (4,545 MiB vs 737 MiB compact).
+    let input_b4 = SsmPoolGeometryInput::from_config(&config, 4, true, 6, false).unwrap();
+    let full_b4 = checked_ssm_pool_geometry(input_b4).unwrap();
+    let warn_b4 = qwen4_compact_ssm_warning_with(
+        &config,
+        input_b4,
+        full_b4.total_bytes,
+        false,
+        true,
+        lookup(&[
+            ("ATLAS_QWEN4_K5_HYBRID", "1"),
+            ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+        ]),
+    )
+    .expect("batch=4 missing flags must emit a warning");
+    assert_eq!(warn_b4.extra_mib, 3807);
+
+    // No warning when compact_lazy_h is already active, explicitly opted out, or non-speculative.
+    assert!(
+        qwen4_compact_ssm_warning_with(
+            &config,
+            input_b8,
+            full_b8.total_bytes,
+            true,
+            true,
+            lookup(&[]),
+        )
+        .is_none()
+    );
+    assert!(
+        qwen4_compact_ssm_warning_with(
+            &config,
+            input_b8,
+            full_b8.total_bytes,
+            false,
+            true,
+            lookup(&[("ATLAS_QWEN4_REPLAY_SSM", "0")]),
+        )
+        .is_none()
+    );
+    assert!(
+        qwen4_compact_ssm_warning_with(
+            &config,
+            input_b8,
+            full_b8.total_bytes,
+            false,
+            false,
+            lookup(&[]),
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn ledger_model_state_pools_covers_both_measured_requested_receipts() {
+    use spark_model::factory::step6_reserve::{
+        Qwen4Step6ReserveInput, qwen4_step6_pools_breakdown_with,
+    };
+    use std::collections::HashMap;
+
+    let mut config = qwen4_qsa_config();
+    config.hidden_size = 2_560;
+    config.vocab_size = 248_077;
+    config.num_attention_heads = 24;
+    config.num_key_value_heads = 2;
+    config.head_dim = 256;
+    config.hc_count = 4;
+    config.ple_embed_dim = 2_560;
+    config.linear_num_key_heads = 16;
+    config.linear_key_head_dim = 128;
+    config.linear_num_value_heads = 48;
+    config.linear_value_head_dim = 128;
+    config.linear_conv_kernel_dim = 4;
+
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    };
+
+    // Dec 10 compact batch=8 (requested_mib=2879.3): ledger model must be >= requested receipt.
+    let dec10 = qwen4_step6_pools_breakdown_with(
+        &config,
+        Qwen4Step6ReserveInput {
+            max_batch_size: 8,
+            max_batch_tokens: 16_424,
+            max_seq_len: 270_336,
+            ssm_cache_slots: 8,
+            mtp_active: spark_model::model::ssm_pool_geometry::SsmMtpActiveInput {
+                has_qwen4_mtp_proposer: true,
+                ..Default::default()
+            },
+            ngram_speculative: false,
+            num_drafts: 4,
+            wy17_lazy_commit: false,
+        },
+        lookup(&[
+            ("ATLAS_QWEN4_K5_HYBRID", "1"),
+            ("ATLAS_QWEN4_K5_BATCH_SSM", "1"),
+            ("ATLAS_QWEN4_K5_BATCH_GDN", "1"),
+            ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+            ("ATLAS_QWEN4_BATCHED_K5", "1"),
+            ("ATLAS_QWEN4_PLE_PREFILL_BATCH", "1"),
+            ("ATLAS_QWEN4_PLE_PREFILL_FUSED", "1"),
+            ("ATLAS_QWEN4_RELEASE_BF16_QKVZ", "1"),
+        ]),
+    )
+    .unwrap();
+    let mut args = serve_args();
+    args.max_batch_size = 8;
+    let dec10_breakdown = ReserveBreakdown {
+        ssm_pool_bytes: dec10.ssm_pool_bytes,
+        ssm_snapshot_bytes: dec10.ssm_snapshot_bytes,
+        ple_history_bytes: qwen4_ple_allocation_reserve(&args, &config).unwrap(),
+        ple_prefill_scratch_bytes: dec10.ple_prefill_scratch_bytes,
+        batched_k5_staging_bytes: dec10.batched_k5_staging_bytes,
+        lm_head_1bit_bytes: dec10.lm_head_1bit_bytes,
+        ..ReserveBreakdown::default()
+    };
+    assert!(
+        dec10_breakdown.model_state_pools_bytes() >= 2_880 * MIB,
+        "Dec 10 compact batch=8 ledger model {} MiB < requested receipt 2880 MiB",
+        dec10_breakdown.model_state_pools_bytes() / MIB
+    );
+
+    // Dec 23 non-compact batch=4 b0/b2 (requested_mib=6165.6): ledger model >= requested receipt.
+    let b2 = qwen4_step6_pools_breakdown_with(
+        &config,
+        Qwen4Step6ReserveInput {
+            max_batch_size: 4,
+            max_batch_tokens: 16_404,
+            max_seq_len: 65_536,
+            ssm_cache_slots: 8,
+            mtp_active: spark_model::model::ssm_pool_geometry::SsmMtpActiveInput {
+                has_qwen4_mtp_proposer: true,
+                ..Default::default()
+            },
+            ngram_speculative: false,
+            num_drafts: 4,
+            wy17_lazy_commit: false,
+        },
+        lookup(&[
+            ("ATLAS_QWEN4_K5_HYBRID", "1"),
+            ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+            ("ATLAS_QWEN4_BATCHED_K5", "1"),
+            ("ATLAS_QWEN4_PLE_PREFILL_BATCH", "1"),
+            ("ATLAS_QWEN4_PLE_PREFILL_FUSED", "1"),
+            ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "1"),
+            ("ATLAS_QWEN4_RELEASE_BF16_QKVZ", "1"),
+        ]),
+    )
+    .unwrap();
+    args.max_batch_size = 4;
+    let b2_breakdown = ReserveBreakdown {
+        ssm_pool_bytes: b2.ssm_pool_bytes,
+        ssm_snapshot_bytes: b2.ssm_snapshot_bytes,
+        ple_history_bytes: qwen4_ple_allocation_reserve(&args, &config).unwrap(),
+        ple_prefill_scratch_bytes: b2.ple_prefill_scratch_bytes,
+        batched_k5_staging_bytes: b2.batched_k5_staging_bytes,
+        lm_head_1bit_bytes: b2.lm_head_1bit_bytes,
+        ..ReserveBreakdown::default()
+    };
+    assert!(
+        b2_breakdown.model_state_pools_bytes() >= 6_166 * MIB,
+        "Dec 23 non-compact batch=4 ledger model {} MiB < requested receipt 6166 MiB",
+        b2_breakdown.model_state_pools_bytes() / MIB
+    );
+}

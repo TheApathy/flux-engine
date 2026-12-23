@@ -13,7 +13,7 @@ use crate::layers::{ops, qwen4_prefill_moe};
 
 /// `ATLAS_QWEN4_PREFILL_ATTN_FULLROW=1` (with the flash core): run the
 /// per-tile QSA / MRoPE / KV-write stages once over the whole chunk.
-pub(super) fn fullrow_selected() -> bool {
+pub(crate) fn fullrow_selected() -> bool {
     static SEL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *SEL.get_or_init(|| {
         std::env::var("ATLAS_QWEN4_PREFILL_ATTN_FULLROW")

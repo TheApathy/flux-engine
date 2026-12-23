@@ -171,6 +171,7 @@ mod m2_setup;
 mod qwen4_prefill_reserve;
 mod qwen4_stream_t;
 mod source;
+pub mod step6_reserve;
 
 pub use build::build_model;
 pub use glm53::{AdmittedGlm53Features, Glm53FeatureRequest, PreparedGlm53Target};

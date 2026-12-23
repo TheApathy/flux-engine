@@ -9,7 +9,10 @@ container different policies under the same mode name.
 """
 
 from pathlib import Path
+import re
 import unittest
+
+NATIVE_QWEN4_MAX_CONTEXT = 262_144
 
 KIT = Path(__file__).resolve().parents[1]
 CANONICAL = KIT / "recipes"
@@ -68,6 +71,57 @@ def parse_yaml_atlas_env(path):
             k, v = stripped.split(":", 1)
             env_map[k.strip()] = v.strip().strip('"').strip("'")
     return env_map
+
+
+def parse_yaml_max_model_len(path):
+    for line in path.read_text(encoding="utf-8").splitlines():
+        m = re.match(r"^\s+max_model_len:\s*(\d+)\s*(?:#.*)?$", line)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def parse_env_max_context(path):
+    max_ctx = None
+    for line in path.read_text(encoding="utf-8").splitlines():
+        for m in re.finditer(
+            r"(?:--max-seq-len|--max-model-len|FLUX_MAX_MODEL_LEN|MAX_SEQ_LEN)\s*[=\s]\s*(\d+)",
+            line,
+        ):
+            val = int(m.group(1))
+            max_ctx = val if max_ctx is None else max(max_ctx, val)
+    return max_ctx
+
+
+def assert_qwen4_yarn_core16_prereqs(test_case, label, env_map, max_context):
+    if max_context is None or max_context <= NATIVE_QWEN4_MAX_CONTEXT:
+        return
+    if env_map.get("ATLAS_QWEN4_PREFILL_ATTN_CORE16") != "1":
+        return
+    fast_proj = env_map.get("ATLAS_QWEN4_PREFILL_FAST_PROJ", "")
+    fast_proj_tokens = {tok.strip().lower() for tok in fast_proj.split(",") if tok.strip()}
+    test_case.assertTrue(
+        bool(fast_proj_tokens & {"all", "attn"}),
+        f"{label}: CORE16=1 with context {max_context} > {NATIVE_QWEN4_MAX_CONTEXT} (YaRN) "
+        f"requires ATLAS_QWEN4_PREFILL_FAST_PROJ=all|attn (got {fast_proj!r})",
+    )
+    test_case.assertIn(
+        env_map.get("ATLAS_QWEN4_PREFILL_ATTN_FLASH"),
+        ("1", "2"),
+        f"{label}: CORE16=1 with context {max_context} > {NATIVE_QWEN4_MAX_CONTEXT} (YaRN) "
+        f"requires ATLAS_QWEN4_PREFILL_ATTN_FLASH=1|2",
+    )
+    for req in (
+        "ATLAS_QWEN4_PREFILL_ATTN_FULLROW",
+        "ATLAS_QWEN4_PREFILL_ATTN_DEVICE16",
+        "ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED",
+    ):
+        test_case.assertEqual(
+            env_map.get(req),
+            "1",
+            f"{label}: CORE16=1 with context {max_context} > {NATIVE_QWEN4_MAX_CONTEXT} (YaRN) "
+            f"requires {req}=1 (prefill_moe_admit.rs)",
+        )
 
 
 def assert_qwen4_prefill_preconditions(test_case, label, env_map):
@@ -163,6 +217,17 @@ def assert_qwen4_prefill_preconditions(test_case, label, env_map):
             ("1", "2"),
             f"{label}: ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1 requires ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8=1",
         )
+    if (
+        env_map.get("ATLAS_QWEN4_K5_HYBRID") == "1"
+        and env_map.get("ATLAS_QWEN4_HYBRID_ALL_K") == "1"
+    ):
+        for req in ("ATLAS_QWEN4_K5_BATCH_SSM", "ATLAS_QWEN4_K5_BATCH_GDN"):
+            test_case.assertEqual(
+                env_map.get(req),
+                "1",
+                f"{label}: ATLAS_QWEN4_K5_HYBRID=1 + ATLAS_QWEN4_HYBRID_ALL_K=1 requires {req}=1 "
+                f"(otherwise qwen4_compact_ssm_eligible() silently falls back to compact_h=false)",
+            )
 
 
 class RecipeMirrorParityTests(unittest.TestCase):
@@ -188,8 +253,10 @@ class RecipeMirrorParityTests(unittest.TestCase):
             self.skipTest("builtin recipes directory not present in exported repro-kit")
         for path in sorted(builtin_dir.glob("*.yaml")):
             env_map = parse_yaml_atlas_env(path)
+            max_ctx = parse_yaml_max_model_len(path)
             with self.subTest(recipe=path.name):
                 assert_qwen4_prefill_preconditions(self, path.name, env_map)
+                assert_qwen4_yarn_core16_prereqs(self, path.name, env_map, max_ctx)
 
     def test_every_env_recipe_and_mirror_satisfies_qwen4_prefill_preconditions(self):
         for tree_label, tree_root in (("repro-kit/recipes", CANONICAL), ("recipes", MIRROR)):
@@ -200,13 +267,20 @@ class RecipeMirrorParityTests(unittest.TestCase):
                 if base_name is not None:
                     merged = parse_env_file(tree_root / base_name)
                     merged.update(parse_env_file(path))
+                    max_ctx = parse_env_max_context(path) or parse_env_max_context(
+                        tree_root / base_name
+                    )
                     label = f"{tree_label}/{path.name} (layered on {base_name})"
                     with self.subTest(recipe=label):
                         assert_qwen4_prefill_preconditions(self, label, merged)
+                        assert_qwen4_yarn_core16_prereqs(self, label, merged, max_ctx)
                 else:
                     label = f"{tree_label}/{path.name}"
+                    env_map = parse_env_file(path)
+                    max_ctx = parse_env_max_context(path)
                     with self.subTest(recipe=label):
-                        assert_qwen4_prefill_preconditions(self, label, parse_env_file(path))
+                        assert_qwen4_prefill_preconditions(self, label, env_map)
+                        assert_qwen4_yarn_core16_prereqs(self, label, env_map, max_ctx)
 
     def test_synced_qwen4_env_recipes_match_builtin_yamls(self):
         builtin_dir = KIT.parent / "crates" / "spark-server" / "src" / "recipe" / "builtin"

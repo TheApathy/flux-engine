@@ -33,6 +33,7 @@ mod qwen4_device_attention;
 mod sphere_sparse;
 pub(crate) mod subspace_kv;
 mod trait_impl;
+pub(crate) use trait_impl::fullrow_selected;
 mod types;
 mod yarn;
 #[cfg(test)]

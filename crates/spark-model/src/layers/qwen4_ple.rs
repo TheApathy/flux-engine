@@ -8,6 +8,7 @@ use anyhow::{Context, Result, ensure};
 pub mod d4s4;
 
 pub const QWEN4_PLE_HEADS: usize = 16;
+pub const QWEN4_PLE_RECORD_BYTES: usize = 90;
 
 const PLE_CONV_HISTORY: usize = 9;
 const PLE_MAX_SPEC_ROWS: usize = 32;
@@ -492,7 +493,7 @@ mod runtime {
     const DEFAULT_OFFLOAD_PLE_EMBED: usize = 2560;
     const PLE_NUM_SHARDS: usize = 128;
     const PLE_RESIDENT_SEL_BYTES: usize = 8;
-    const PLE_RECORD_BYTES: usize = 90;
+    const PLE_RECORD_BYTES: usize = super::QWEN4_PLE_RECORD_BYTES;
     const PLE_IO_QUEUE_DEPTH: usize = 256;
     const PLE_IO_QUEUE_DEPTH_ENV: &str = "ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH";
     const PLE_IO_TIMEOUT_MS_ENV: &str = "ATLAS_QWEN4_PLE_IO_TIMEOUT_MS";

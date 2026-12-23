@@ -239,15 +239,22 @@ impl Qwen3AttentionLayer {
                 .as_ref()
                 .ok_or_else(|| anyhow::anyhow!("attention16 requires QSA"))?
                 .validate_exact_group4()?;
-            let yarn_fused_ok = crate::layers::qwen4_fast_proj::selection()?.attn
-                && crate::layers::qwen4_flash_attn::selected()
-                && self.prefill_attn_k.0 != 0
-                && super::prefill_moe_attn16::fullrow_selected()
-                && qwen4_prefill_moe::attn16::device_selected()?
-                && super::prefill_attn_prep_fused::selected()?
-                && num_tokens <= qwen4_prefill_moe::max_chunk_rows();
+            let yarn_prereqs = crate::layers::qwen4_attn_prep::YarnAttn16Prereqs {
+                core16: true,
+                fast_proj_attn: crate::layers::qwen4_fast_proj::selection()?.attn,
+                flash_attn: crate::layers::qwen4_flash_attn::selected(),
+                fullrow: super::prefill_moe_attn16::fullrow_selected(),
+                device16: qwen4_prefill_moe::attn16::device_selected()?,
+                prep_fused: super::prefill_attn_prep_fused::selected()?,
+            };
+            crate::layers::qwen4_attn_prep::validate_attn16_yarn_prereqs(
+                self.yarn_scaling_active(),
+                yarn_prereqs,
+            )?;
+            let yarn_runtime_ok =
+                self.prefill_attn_k.0 != 0 && num_tokens <= qwen4_prefill_moe::max_chunk_rows();
             ensure!(
-                !self.yarn_scaling_active() || yarn_fused_ok,
+                !self.yarn_scaling_active() || yarn_runtime_ok,
                 "{} with YaRN scaling requires full-row fused attention prep",
                 qwen4_prefill_moe::attn16::SELECTOR
             );

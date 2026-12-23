@@ -1725,13 +1725,44 @@ pub fn build_model(
             let dflash_drafter_store_bytes = dflash_args
                 .as_ref()
                 .map_or(0, |a| a.drafter_store.total_bytes());
-            let step6_reserve_bytes = estimate_step6_state_reserve_bytes(
+            let qwen4_step6_pools = if config.is_qwen4_exp() {
+                let mtp_active = crate::model::ssm_pool_geometry::SsmMtpActiveInput {
+                    self_speculative,
+                    quant_self_verify: active_quant_self_verify(),
+                    use_native_mtp,
+                    has_mtp_weights: !mtp_weights.is_empty(),
+                    has_mtp_dense_weights: mtp_dense_weights.is_some(),
+                    has_lm_head_nvfp4: lm_head_nvfp4.is_some(),
+                    has_qwen4_mtp_proposer: qwen4_mtp_proposer.is_some(),
+                    is_multi_rank_worker: comm
+                        .as_ref()
+                        .is_some_and(|c| c.world_size() > 1 && c.rank() != 0),
+                    dflash_enabled: dflash_args.is_some(),
+                };
+                let spec_input = super::step6_reserve::Qwen4Step6ReserveInput {
+                    max_batch_size,
+                    max_batch_tokens,
+                    max_seq_len,
+                    ssm_cache_slots: effective_kv_ssm_cache_slots,
+                    mtp_active,
+                    ngram_speculative: false,
+                    num_drafts,
+                    wy17_lazy_commit: crate::layers::wy17_lazy_commit(),
+                };
+                Some(super::step6_reserve::qwen4_step6_pools_breakdown(
+                    &config, spec_input,
+                )?)
+            } else {
+                None
+            };
+            let step6_reserve_bytes = estimate_step6_state_reserve_bytes_with_qwen4(
                 &config,
                 max_batch_size,
                 effective_kv_ssm_cache_slots,
                 dflash_drafter_store_bytes,
                 crate::layers::attn_proj_cublaslt_enabled(),
                 cublaslt_merged_gate_up_explicitly_enabled(),
+                qwen4_step6_pools.as_ref(),
             );
             let sizing_plan = plan_kv_pool_blocks(KvPoolSizingInput {
                 budget_blocks: raw_budget_blocks,
@@ -3018,6 +3049,7 @@ fn compute_raw_budget_blocks(
     Ok(kv_budget / total_block_bytes)
 }
 
+#[cfg(test)]
 fn estimate_step6_state_reserve_bytes(
     config: &ModelConfig,
     max_batch_size: usize,
@@ -3026,30 +3058,58 @@ fn estimate_step6_state_reserve_bytes(
     attn_proj_cublaslt_enabled: bool,
     merged_gate_up_explicit: bool,
 ) -> usize {
-    let num_ssm = config.num_ssm_layers();
-    let per_layer_ssm = if num_ssm > 0 {
-        // Reuse the single checked SSM geometry source of truth so both GDN
-        // and Mamba-2 (Nemotron-H) checkpoints reserve their exact Step-6
-        // `h_state + conv_state` footprint.
-        match crate::model::ssm_pool_geometry::checked_ssm_state_bytes(config) {
-            Ok((h_bytes, conv_bytes)) => h_bytes.saturating_add(conv_bytes),
-            Err(_) => usize::MAX / num_ssm.max(1),
-        }
+    estimate_step6_state_reserve_bytes_with_qwen4(
+        config,
+        max_batch_size,
+        ssm_cache_slots,
+        dflash_drafter_store_bytes,
+        attn_proj_cublaslt_enabled,
+        merged_gate_up_explicit,
+        None,
+    )
+}
+
+fn estimate_step6_state_reserve_bytes_with_qwen4(
+    config: &ModelConfig,
+    max_batch_size: usize,
+    ssm_cache_slots: usize,
+    dflash_drafter_store_bytes: usize,
+    attn_proj_cublaslt_enabled: bool,
+    merged_gate_up_explicit: bool,
+    qwen4_step6_pools: Option<&super::step6_reserve::Qwen4Step6PoolsBreakdown>,
+) -> usize {
+    let base_pools_reserve = if let Some(qwen4_pools) = qwen4_step6_pools {
+        // Qwen4 uses the shared Step-6 breakdown (`checked_ssm_pool_geometry` +
+        // `compact_spec_mode_with` + Qwen4 `decode_ring=0` + PLE prefill scratch +
+        // batched-K5 staging + optional 1-bit LM-head + rounding/UMA margin).
+        qwen4_pools.total_step6_reserve_bytes()
     } else {
-        0
+        let num_ssm = config.num_ssm_layers();
+        let per_layer_ssm = if num_ssm > 0 {
+            // Reuse the single checked SSM geometry source of truth so both GDN
+            // and Mamba-2 (Nemotron-H) checkpoints reserve their exact Step-6
+            // `h_state + conv_state` footprint.
+            match crate::model::ssm_pool_geometry::checked_ssm_state_bytes(config) {
+                Ok((h_bytes, conv_bytes)) => h_bytes.saturating_add(conv_bytes),
+                Err(_) => usize::MAX / num_ssm.max(1),
+            }
+        } else {
+            0
+        };
+        let per_slot_ssm = num_ssm.saturating_mul(per_layer_ssm);
+        let per_slot_ple = if config.is_qwen4_exp() {
+            crate::layers::qwen4_ple::checked_ple_conv_slot_bytes(config.residual_width())
+                .unwrap_or(184_320)
+                .saturating_mul(config.ple_layer_ids.len().max(1))
+        } else {
+            0
+        };
+        let decode_ring = (atlas_kernels::ROLLBACK_RESTEER_CAP as usize).saturating_add(1);
+        let total_slots = max_batch_size
+            .saturating_mul(decode_ring.saturating_add(4))
+            .saturating_add(ssm_cache_slots);
+        total_slots.saturating_mul(per_slot_ssm.saturating_add(per_slot_ple))
     };
-    let per_slot_ssm = num_ssm.saturating_mul(per_layer_ssm);
-    let per_slot_ple = if config.is_qwen4_exp() {
-        crate::layers::qwen4_ple::checked_ple_conv_slot_bytes(config.residual_width())
-            .unwrap_or(184_320)
-            .saturating_mul(config.ple_layer_ids.len().max(1))
-    } else {
-        0
-    };
-    let decode_ring = (atlas_kernels::ROLLBACK_RESTEER_CAP as usize).saturating_add(1);
-    let total_slots = max_batch_size
-        .saturating_mul(decode_ring.saturating_add(4))
-        .saturating_add(ssm_cache_slots);
     let lazy_qwen4_prefill_reserve = if config.is_qwen4_exp()
         && std::env::var("ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE")
             .ok()
@@ -3091,8 +3151,7 @@ fn estimate_step6_state_reserve_bytes(
     };
     let lazy_merged_gate_up_reserve =
         cublaslt_merged_gate_up_reserve_bytes(config, merged_gate_up_explicit);
-    total_slots
-        .saturating_mul(per_slot_ssm.saturating_add(per_slot_ple))
+    base_pools_reserve
         .saturating_add(lazy_qwen4_prefill_reserve)
         .saturating_add(lazy_attn_proj_cublaslt_reserve)
         .saturating_add(post_kv_dflash_reserve)
@@ -3608,6 +3667,106 @@ mod kv_pool_sizing_tests {
         assert!(plan.uma_floor_clamped);
         assert_eq!(plan.effective_budget_blocks, (8 * GIB) / (5 * MIB));
         assert_eq!(plan.selected_blocks, 1638);
+    }
+
+    #[test]
+    fn qwen4_step6_reserve_with_16gib_uma_floor_admits_official_270k_kv_pool_when_compact() {
+        use super::super::step6_reserve::{
+            Qwen4Step6ReserveInput, qwen4_step6_pools_breakdown_with,
+        };
+        use std::collections::HashMap;
+
+        const MIB: usize = 1024 * 1024;
+        const GIB: usize = 1024 * MIB;
+
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen4_exp".to_string();
+        cfg.hidden_size = 2_560;
+        cfg.vocab_size = 248_077;
+        cfg.hc_count = 4;
+        cfg.ple_embed_dim = 2_560;
+        cfg.qwen4_qsa = true;
+        cfg.linear_num_key_heads = 16;
+        cfg.linear_key_head_dim = 128;
+        cfg.linear_num_value_heads = 48;
+        cfg.linear_value_head_dim = 128;
+        cfg.linear_conv_kernel_dim = 4;
+
+        let env_map = |pairs: &[(&str, &str)]| {
+            let map: HashMap<String, String> = pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect();
+            move |key: &str| map.get(key).cloned()
+        };
+
+        let compact_pools = qwen4_step6_pools_breakdown_with(
+            &cfg,
+            Qwen4Step6ReserveInput {
+                max_batch_size: 8,
+                max_batch_tokens: 16_424,
+                max_seq_len: 270_336,
+                ssm_cache_slots: 8,
+                mtp_active: crate::model::ssm_pool_geometry::SsmMtpActiveInput {
+                    has_qwen4_mtp_proposer: true,
+                    ..Default::default()
+                },
+                ngram_speculative: false,
+                num_drafts: 4,
+                wy17_lazy_commit: false,
+            },
+            env_map(&[
+                ("ATLAS_QWEN4_K5_HYBRID", "1"),
+                ("ATLAS_QWEN4_K5_BATCH_SSM", "1"),
+                ("ATLAS_QWEN4_K5_BATCH_GDN", "1"),
+                ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+                ("ATLAS_QWEN4_BATCHED_K5", "1"),
+                ("ATLAS_QWEN4_PLE_PREFILL_BATCH", "1"),
+                ("ATLAS_QWEN4_PLE_PREFILL_FUSED", "1"),
+                ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "1"),
+                ("ATLAS_QWEN4_RELEASE_BF16_QKVZ", "1"),
+            ]),
+        )
+        .unwrap();
+        let step6_reserve = estimate_step6_state_reserve_bytes_with_qwen4(
+            &cfg,
+            8,
+            8,
+            0,
+            false,
+            false,
+            Some(&compact_pools),
+        );
+        // Must cover measured Dec 10 compact requested receipt (2,879.3 MiB) + actual
+        // MemAvailable fall (3,320.3 MiB) + 1-bit LM-head (104.1 MiB).
+        assert!(
+            step6_reserve >= 3_425 * MIB,
+            "got {} MiB",
+            step6_reserve / MIB
+        );
+
+        // Exact `b5` pre-KV MemAvailable = 24,409 MiB with UNCHANGED 16 GiB UMA floor:
+        // must admit all 16,905 NVFP4 blocks (270,336 tokens, 1,782.9 MiB).
+        let bytes_per_block = 12 * 9_216;
+        let plan = plan_kv_pool_blocks(KvPoolSizingInput {
+            budget_blocks: 60_000,
+            bytes_per_block_all_layers: bytes_per_block,
+            kv_block_size: 16,
+            max_seq_len: 270_336,
+            max_batch_size: 8,
+            prefix_cache_active: true,
+            ssm_cache_slots: 8,
+            kv_pool_uncapped: false,
+            explicit_max_tokens: Some(270_336),
+            host_mem_available_bytes: Some(24_409 * MIB),
+            uma_safety_floor_bytes: 16 * GIB,
+            downstream_state_reserve_bytes: step6_reserve,
+        });
+        assert!(
+            plan.effective_budget_blocks >= 16_905,
+            "16 GiB UMA floor must still admit full 270,336-token KV pool (16,905 blocks), got {}",
+            plan.effective_budget_blocks
+        );
     }
 }
 

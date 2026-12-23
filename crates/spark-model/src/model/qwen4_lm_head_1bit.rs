@@ -65,7 +65,7 @@ const fn align_up(offset: usize, align: usize) -> usize {
 
 /// Returns `true` when `ATLAS_QWEN4_LMHEAD_1BIT_REFINE` is explicitly enabled.
 #[must_use]
-pub(crate) fn enabled() -> bool {
+pub fn enabled() -> bool {
     static CACHED: OnceLock<bool> = OnceLock::new();
     *CACHED.get_or_init(|| {
         std::env::var(LMHEAD_1BIT_REFINE_ENV)
@@ -226,6 +226,74 @@ impl ScratchLayout {
     }
 }
 
+/// Device layout for the tiered 3-bit hot + 1-bit cold index buffer, shared by
+/// [`ensure_ready`] and [`estimated_device_bytes`] so preflight and allocation
+/// use one layout calculation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IndexLayout {
+    q3_off: usize,
+    s3_off: usize,
+    hot_ids_off: usize,
+    q1_off: usize,
+    rs1_off: usize,
+    cold_ids_off: usize,
+    total_bytes: usize,
+}
+
+impl IndexLayout {
+    fn compute(hot_total: usize, cold_rows: usize, hidden: usize) -> Self {
+        let num_sg = hidden / 128;
+        let q3_bytes = (hot_total / 32) * num_sg * 3 * 32 * 16;
+        let s3_bytes = (hot_total / 32) * num_sg * 32 * 4;
+        let hot_ids_bytes = hot_total * 4;
+        let q1_bytes = (cold_rows / 32) * num_sg * 32 * 16;
+        let rs1_bytes = cold_rows * 2;
+        let cold_ids_bytes = cold_rows * 4;
+
+        let mut idx_off = 0usize;
+        let q3_off = idx_off;
+        idx_off = align_up(idx_off + q3_bytes, ALIGN_BYTES);
+        let s3_off = idx_off;
+        idx_off = align_up(idx_off + s3_bytes, ALIGN_BYTES);
+        let hot_ids_off = idx_off;
+        idx_off = align_up(idx_off + hot_ids_bytes, ALIGN_BYTES);
+        let q1_off = idx_off;
+        idx_off = align_up(idx_off + q1_bytes, ALIGN_BYTES);
+        let rs1_off = idx_off;
+        idx_off = align_up(idx_off + rs1_bytes, ALIGN_BYTES);
+        let cold_ids_off = idx_off;
+        idx_off = align_up(idx_off + cold_ids_bytes, ALIGN_BYTES);
+        Self {
+            q3_off,
+            s3_off,
+            hot_ids_off,
+            q1_off,
+            rs1_off,
+            cold_ids_off,
+            total_bytes: idx_off,
+        }
+    }
+}
+
+/// Pure device-memory estimate (index + verify scratch) allocated once at load
+/// when `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1` is active on a supported Qwen4 head.
+///
+/// Shares [`IndexLayout::compute`] and [`ScratchLayout::compute`] with
+/// [`ensure_ready`] using the default 32,768 + pinned + 384-tail hot partition.
+/// Returns `0` when dimensions are unsupported.
+#[must_use]
+pub fn estimated_device_bytes(vocab_size: usize, hidden: usize) -> usize {
+    if !SUPPORTED_HIDDEN.contains(&hidden) || vocab_size < 256 {
+        return 0;
+    }
+    let Ok(part) = build_hot_cold_vocab_partition(vocab_size, &[]) else {
+        return 0;
+    };
+    let index = IndexLayout::compute(part.hot_ids.len(), part.cold_ids.len(), hidden);
+    let scratch = ScratchLayout::compute(MAX_ROWS, hidden);
+    index.total_bytes.saturating_add(scratch.total_bytes)
+}
+
 #[derive(Clone, Copy)]
 struct LmHead1BitKernels {
     had32_prerot: KernelHandle,
@@ -353,36 +421,16 @@ pub(crate) fn ensure_ready(
     let hot_total = part.hot_ids.len();
     let cold_rows = part.cold_ids.len();
 
-    let num_sg = hidden / 128;
-    let q3_bytes = (hot_total / 32) * num_sg * 3 * 32 * 16;
-    let s3_bytes = (hot_total / 32) * num_sg * 32 * 4;
-    let hot_ids_bytes = hot_total * 4;
-    let q1_bytes = (cold_rows / 32) * num_sg * 32 * 16;
-    let rs1_bytes = cold_rows * 2;
-    let cold_ids_bytes = cold_rows * 4;
-
-    let mut idx_off = 0usize;
-    let q3_off = idx_off;
-    idx_off = align_up(idx_off + q3_bytes, ALIGN_BYTES);
-    let s3_off = idx_off;
-    idx_off = align_up(idx_off + s3_bytes, ALIGN_BYTES);
-    let hot_ids_off = idx_off;
-    idx_off = align_up(idx_off + hot_ids_bytes, ALIGN_BYTES);
-    let q1_off = idx_off;
-    idx_off = align_up(idx_off + q1_bytes, ALIGN_BYTES);
-    let rs1_off = idx_off;
-    idx_off = align_up(idx_off + rs1_bytes, ALIGN_BYTES);
-    let cold_ids_off = idx_off;
-    idx_off = align_up(idx_off + cold_ids_bytes, ALIGN_BYTES);
-    let index_total_bytes = idx_off;
+    let index_layout = IndexLayout::compute(hot_total, cold_rows, hidden);
+    let index_total_bytes = index_layout.total_bytes;
 
     let index_base = gpu.alloc(index_total_bytes)?;
-    let w_q3_hot = index_base.offset(q3_off);
-    let w_s3_hot = index_base.offset(s3_off);
-    let w_hot_ids = index_base.offset(hot_ids_off);
-    let w_q1 = index_base.offset(q1_off);
-    let w_rs1 = index_base.offset(rs1_off);
-    let w_cold_ids = index_base.offset(cold_ids_off);
+    let w_q3_hot = index_base.offset(index_layout.q3_off);
+    let w_s3_hot = index_base.offset(index_layout.s3_off);
+    let w_hot_ids = index_base.offset(index_layout.hot_ids_off);
+    let w_q1 = index_base.offset(index_layout.q1_off);
+    let w_rs1 = index_base.offset(index_layout.rs1_off);
+    let w_cold_ids = index_base.offset(index_layout.cold_ids_off);
 
     let hot_bytes = to_le_bytes(&part.hot_ids);
     let cold_bytes = to_le_bytes(&part.cold_ids);
@@ -743,5 +791,21 @@ mod tests {
             assert_eq!(s.margin_skip_off % ALIGN_BYTES, 0);
             assert!(s.total_bytes < 6 * 1024 * 1024);
         }
+    }
+
+    #[test]
+    fn estimated_device_bytes_matches_index_and_scratch_layouts() {
+        for &(vocab, hidden, expected_mib) in &[
+            (248_077usize, 2_560usize, 104usize),
+            (248_077usize, 2_048usize, 84usize),
+        ] {
+            let part = build_hot_cold_vocab_partition(vocab, &[]).unwrap();
+            let index = IndexLayout::compute(part.hot_ids.len(), part.cold_ids.len(), hidden);
+            let scratch = ScratchLayout::compute(MAX_ROWS, hidden);
+            let expected = index.total_bytes + scratch.total_bytes;
+            assert_eq!(estimated_device_bytes(vocab, hidden), expected);
+            assert_eq!(expected / (1024 * 1024), expected_mib);
+        }
+        assert_eq!(estimated_device_bytes(248_077, 4_096), 0);
     }
 }

@@ -370,3 +370,91 @@ fn ssm_decode_ring_policy_omits_qwen4_multi_seq_unless_explicitly_enabled() {
         assert!(ssm_decode_ring_enabled_for_env(Some(bad), true, 64).is_err());
     }
 }
+
+#[test]
+fn qwen4_compact_ssm_status_identifies_missing_flags_and_opt_outs() {
+    use atlas_core::config::ModelConfig;
+    use std::collections::HashMap;
+
+    let mut qwen4 = ModelConfig::qwen3_next_80b_nvfp4();
+    qwen4.model_type = "qwen4_exp".to_string();
+    let other = ModelConfig::qwen3_next_80b_nvfp4();
+
+    let lookup = |pairs: &[(&str, &str)]| {
+        let map: HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |key: &str| map.get(key).cloned()
+    };
+
+    // Structurally inapplicable cases never report MissingFlags.
+    assert_eq!(
+        qwen4_compact_ssm_status_with(&other, true, 6, lookup(&[])),
+        Qwen4CompactSsmStatus::NotApplicable
+    );
+    assert_eq!(
+        qwen4_compact_ssm_status_with(&qwen4, false, 6, lookup(&[])),
+        Qwen4CompactSsmStatus::NotApplicable
+    );
+    assert_eq!(
+        qwen4_compact_ssm_status_with(&qwen4, true, 2, lookup(&[])),
+        Qwen4CompactSsmStatus::NotApplicable
+    );
+    assert_eq!(
+        qwen4_compact_ssm_status_with(&qwen4, true, 18, lookup(&[])),
+        Qwen4CompactSsmStatus::NotApplicable
+    );
+
+    // All four required flags set -> Eligible.
+    let all_four = [
+        ("ATLAS_QWEN4_K5_HYBRID", "1"),
+        ("ATLAS_QWEN4_K5_BATCH_SSM", "1"),
+        ("ATLAS_QWEN4_K5_BATCH_GDN", "1"),
+        ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+    ];
+    assert_eq!(
+        qwen4_compact_ssm_status_with(&qwen4, true, 6, lookup(&all_four)),
+        Qwen4CompactSsmStatus::Eligible
+    );
+
+    // Missing K5_BATCH_SSM and K5_BATCH_GDN (the Flash-Next recipe bug).
+    assert_eq!(
+        qwen4_compact_ssm_status_with(
+            &qwen4,
+            true,
+            6,
+            lookup(&[
+                ("ATLAS_QWEN4_K5_HYBRID", "1"),
+                ("ATLAS_QWEN4_HYBRID_ALL_K", "1"),
+            ]),
+        ),
+        Qwen4CompactSsmStatus::MissingFlags(vec![
+            "ATLAS_QWEN4_K5_BATCH_SSM",
+            "ATLAS_QWEN4_K5_BATCH_GDN",
+        ])
+    );
+
+    // Explicit opt-outs suppress MissingFlags even when required flags are absent.
+    for (flag, val, expected_reason) in [
+        ("ATLAS_QWEN4_REPLAY_SSM", "0", "ATLAS_QWEN4_REPLAY_SSM=0"),
+        (
+            "ATLAS_DDTREE_TREE_AWARE_VERIFY",
+            "1",
+            "ATLAS_DDTREE_TREE_AWARE_VERIFY=1",
+        ),
+        ("ATLAS_SSM_GDN_NOSNAP", "1", "ATLAS_SSM_GDN_NOSNAP=1"),
+        ("ATLAS_SSM_H_FP16", "1", "ATLAS_SSM_H_FP16=1"),
+        ("ATLAS_DDTREE_UNCAP", "1", "ATLAS_DDTREE_UNCAP=1"),
+        (
+            "ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL",
+            "1",
+            "ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL=1",
+        ),
+    ] {
+        assert_eq!(
+            qwen4_compact_ssm_status_with(&qwen4, true, 6, lookup(&[(flag, val)])),
+            Qwen4CompactSsmStatus::OptedOut(expected_reason)
+        );
+    }
+}

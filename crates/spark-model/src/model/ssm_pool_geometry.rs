@@ -66,6 +66,35 @@ impl SsmPoolGeometryInput {
                 || dense_dflash_compact_ssm_eligible(config, self.has_mtp, self.num_intermediates));
         self
     }
+
+    /// Pure env-injected counterpart to [`Self::with_qwen4_native_mtp`].
+    #[must_use]
+    pub fn with_compact_spec_mode_with<F>(
+        mut self,
+        config: &ModelConfig,
+        compact_spec_mode: bool,
+        get_env: F,
+    ) -> Self
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        self.compact_lazy_h = compact_spec_mode
+            && (matches!(
+                qwen4_compact_ssm_status_with(
+                    config,
+                    self.has_mtp,
+                    self.num_intermediates,
+                    &get_env
+                ),
+                Qwen4CompactSsmStatus::Eligible
+            ) || dense_dflash_compact_ssm_eligible_with(
+                config,
+                self.has_mtp,
+                self.num_intermediates,
+                &get_env,
+            ));
+        self
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -186,6 +215,261 @@ pub fn ssm_dummy_state_only() -> bool {
     std::env::var("ATLAS_SSM_DUMMY_STATE_ONLY").ok().as_deref() == Some("1")
 }
 
+/// Inputs deciding whether `TransformerModel` allocates speculative SSM
+/// intermediate and checkpoint pools (`has_mtp`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SsmMtpActiveInput {
+    pub self_speculative: bool,
+    pub quant_self_verify: bool,
+    pub use_native_mtp: bool,
+    pub has_mtp_weights: bool,
+    pub has_mtp_dense_weights: bool,
+    pub has_lm_head_nvfp4: bool,
+    pub has_qwen4_mtp_proposer: bool,
+    pub is_multi_rank_worker: bool,
+    pub dflash_enabled: bool,
+}
+
+/// Single shared `has_mtp` decision used by `TransformerModel::new`
+/// (`impl_a1.rs`) and `factory::step6_reserve` (`build.rs`).
+#[must_use]
+pub const fn ssm_has_mtp(input: SsmMtpActiveInput) -> bool {
+    let multi_rank_worker_mtp =
+        (input.use_native_mtp || input.dflash_enabled) && input.is_multi_rank_worker;
+    input.self_speculative
+        || input.quant_self_verify
+        || (input.use_native_mtp && input.has_mtp_weights && input.has_lm_head_nvfp4)
+        || (input.use_native_mtp && input.has_mtp_dense_weights && input.has_lm_head_nvfp4)
+        || input.has_qwen4_mtp_proposer
+        || multi_rank_worker_mtp
+        || input.dflash_enabled
+}
+
+/// Exact GDN chunked-prefill buffer geometry allocated inside
+/// `TransformerModel::new` (`impl_a1.rs`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct GdnPrefillBufferGeometry {
+    pub buf_len: usize,
+    pub qkv_bytes: usize,
+    pub gate_beta_bytes: usize,
+    pub out_bytes: usize,
+    pub z_bytes: usize,
+    pub total_bytes: usize,
+}
+
+/// Single shared decision + byte layout for `TransformerModel::new`'s GDN
+/// prefill buffers (`gdn_qkv`, `gdn_gate_beta`, `gdn_out`, `gdn_z`), shared by
+/// `impl_a1.rs` and `factory::step6_reserve`.
+///
+/// Returns zeroed geometry when `conv_dim == 0` (non-GDN / Mamba-2 models),
+/// `buf_len == 0`, or `config.is_qwen4_exp()` with
+/// `ATLAS_QWEN4_RELEASE_BF16_QKVZ=1`.
+pub fn checked_gdn_prefill_buffer_geometry_with<F>(
+    config: &ModelConfig,
+    max_batch_tokens: usize,
+    max_seq_len: usize,
+    get_env: F,
+) -> Result<GdnPrefillBufferGeometry>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if config.num_ssm_layers() == 0 {
+        return Ok(GdnPrefillBufferGeometry::default());
+    }
+    let key_dim = checked_mul(
+        config.linear_num_key_heads,
+        config.linear_key_head_dim,
+        "GDN prefill key width",
+    )?;
+    let value_dim = checked_mul(
+        config.linear_num_value_heads,
+        config.linear_value_head_dim,
+        "GDN prefill value width",
+    )?;
+    let nv = config.linear_num_value_heads;
+    let conv_dim = checked_add(
+        checked_mul(key_dim, 2, "GDN prefill doubled key width")?,
+        value_dim,
+        "GDN prefill conv width",
+    )?;
+    let skip_qwen4_gdn_bufs =
+        config.is_qwen4_exp() && get_env("ATLAS_QWEN4_RELEASE_BF16_QKVZ").as_deref() == Some("1");
+    let buf_len = if skip_qwen4_gdn_bufs || conv_dim == 0 {
+        0
+    } else {
+        max_batch_tokens.min(max_seq_len)
+    };
+    if buf_len == 0 {
+        return Ok(GdnPrefillBufferGeometry::default());
+    }
+    let qkv_bytes = checked_mul(
+        checked_mul(buf_len, conv_dim, "GDN prefill qkv elements")?,
+        2,
+        "GDN prefill qkv bytes",
+    )?;
+    let gate_beta_bytes = checked_mul(
+        checked_mul(buf_len, nv, "GDN prefill gate_beta elements")?,
+        8,
+        "GDN prefill gate_beta bytes",
+    )?;
+    let out_bytes = checked_mul(
+        checked_mul(buf_len, value_dim, "GDN prefill out elements")?,
+        2,
+        "GDN prefill out bytes",
+    )?;
+    let z_bytes = out_bytes;
+    let total_bytes = checked_add(
+        checked_add(qkv_bytes, gate_beta_bytes, "GDN prefill qkv + gate_beta")?,
+        checked_add(out_bytes, z_bytes, "GDN prefill out + z")?,
+        "GDN prefill total bytes",
+    )?;
+    Ok(GdnPrefillBufferGeometry {
+        buf_len,
+        qkv_bytes,
+        gate_beta_bytes,
+        out_bytes,
+        z_bytes,
+        total_bytes,
+    })
+}
+
+/// Process-env wrapper around [`checked_gdn_prefill_buffer_geometry_with`].
+pub fn checked_gdn_prefill_buffer_geometry(
+    config: &ModelConfig,
+    max_batch_tokens: usize,
+    max_seq_len: usize,
+) -> Result<GdnPrefillBufferGeometry> {
+    checked_gdn_prefill_buffer_geometry_with(config, max_batch_tokens, max_seq_len, |name| {
+        std::env::var(name).ok()
+    })
+}
+
+/// Maximum `num_intermediates` (`QWEN4_HYBRID_MAX_ROWS + 1 = 17`) covered by
+/// Qwen4 compact lazy-H speculative verify.
+pub const QWEN4_COMPACT_MAX_INTERMEDIATES: usize = 17;
+
+/// Speculative mode inputs deciding whether the active launch may request
+/// compact lazy-H SSM state allocation (`compact_lazy_h`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CompactSpecModeInput {
+    pub is_qwen4_exp: bool,
+    pub has_loop_config: bool,
+    pub native_mtp_active: bool,
+    pub dflash_enabled: bool,
+    pub self_speculative: bool,
+    pub ngram_speculative: bool,
+    pub num_intermediates: usize,
+}
+
+/// Single shared decision for whether speculative execution may request compact
+/// lazy-H SSM state allocation, used by `SsmStatePool::new_with_mode`,
+/// `factory::step6_reserve`, and `spark-server`'s `preflight_reserve`.
+#[must_use]
+pub fn compact_spec_mode_with<F>(input: CompactSpecModeInput, get_env: F) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if input.has_loop_config || input.self_speculative || input.ngram_speculative {
+        return false;
+    }
+    let compact_qwen4_dflash = input.is_qwen4_exp
+        && input.dflash_enabled
+        && input.num_intermediates <= QWEN4_COMPACT_MAX_INTERMEDIATES
+        && get_env("ATLAS_QWEN4_HYBRID_ALL_K").as_deref() == Some("1")
+        && get_env("ATLAS_DDTREE_TREE_AWARE_VERIFY").as_deref() != Some("1");
+    let compact_dense_dflash = !input.is_qwen4_exp && input.dflash_enabled;
+    (input.native_mtp_active && !input.dflash_enabled)
+        || compact_qwen4_dflash
+        || compact_dense_dflash
+}
+
+/// Process-env wrapper around [`compact_spec_mode_with`].
+#[must_use]
+pub fn compact_spec_mode(input: CompactSpecModeInput) -> bool {
+    compact_spec_mode_with(input, |name| std::env::var(name).ok())
+}
+
+/// Required env flags (`=1`) for Qwen4 compact lazy-H SSM state allocation.
+pub const QWEN4_COMPACT_SSM_REQUIRED_FLAGS: [&str; 4] = [
+    "ATLAS_QWEN4_K5_HYBRID",
+    "ATLAS_QWEN4_K5_BATCH_SSM",
+    "ATLAS_QWEN4_K5_BATCH_GDN",
+    "ATLAS_QWEN4_HYBRID_ALL_K",
+];
+
+/// Diagnostic outcome for Qwen4 compact lazy-H SSM state eligibility.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Qwen4CompactSsmStatus {
+    /// Compact lazy-H is eligible and will omit per-layer speculative `H` pools.
+    Eligible,
+    /// Structurally inapplicable (non-Qwen4, speculation disabled, or
+    /// `num_intermediates` outside `3..=17`).
+    NotApplicable,
+    /// Explicitly disabled by an opt-out or incompatible env flag.
+    OptedOut(&'static str),
+    /// Would qualify for compact lazy-H, but one or more required `=1` env flags
+    /// are missing.
+    MissingFlags(Vec<&'static str>),
+}
+
+/// Pure, env-injected single source of truth for Qwen4 compact lazy-H eligibility
+/// and startup diagnostics.
+#[must_use]
+pub fn qwen4_compact_ssm_status_with<F>(
+    config: &ModelConfig,
+    has_mtp: bool,
+    num_intermediates: usize,
+    get_env: F,
+) -> Qwen4CompactSsmStatus
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !config.is_qwen4_exp() || !has_mtp || !(3..=17).contains(&num_intermediates) {
+        return Qwen4CompactSsmStatus::NotApplicable;
+    }
+    if get_env("ATLAS_QWEN4_REPLAY_SSM").as_deref() == Some("0") {
+        return Qwen4CompactSsmStatus::OptedOut("ATLAS_QWEN4_REPLAY_SSM=0");
+    }
+    for (flag, reason) in [
+        (
+            "ATLAS_DDTREE_TREE_AWARE_VERIFY",
+            "ATLAS_DDTREE_TREE_AWARE_VERIFY=1",
+        ),
+        ("ATLAS_SSM_GDN_NOSNAP", "ATLAS_SSM_GDN_NOSNAP=1"),
+        ("ATLAS_SSM_H_FP16", "ATLAS_SSM_H_FP16=1"),
+        ("ATLAS_DDTREE_UNCAP", "ATLAS_DDTREE_UNCAP=1"),
+        (
+            "ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL",
+            "ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL=1",
+        ),
+    ] {
+        if get_env(flag).as_deref() == Some("1") {
+            return Qwen4CompactSsmStatus::OptedOut(reason);
+        }
+    }
+    let missing: Vec<&'static str> = QWEN4_COMPACT_SSM_REQUIRED_FLAGS
+        .into_iter()
+        .filter(|flag| get_env(flag).as_deref() != Some("1"))
+        .collect();
+    if missing.is_empty() {
+        Qwen4CompactSsmStatus::Eligible
+    } else {
+        Qwen4CompactSsmStatus::MissingFlags(missing)
+    }
+}
+
+/// Process-env wrapper around [`qwen4_compact_ssm_status_with`].
+#[must_use]
+pub fn qwen4_compact_ssm_status(
+    config: &ModelConfig,
+    has_mtp: bool,
+    num_intermediates: usize,
+) -> Qwen4CompactSsmStatus {
+    qwen4_compact_ssm_status_with(config, has_mtp, num_intermediates, |name| {
+        std::env::var(name).ok()
+    })
+}
+
 /// Whether Qwen4 native-MTP speculative verify can omit per-layer `H`
 /// intermediate and checkpoint pools (`ATLAS_QWEN4_REPLAY_SSM != 0`).
 ///
@@ -201,25 +485,10 @@ pub fn qwen4_compact_ssm_eligible(
     has_mtp: bool,
     num_intermediates: usize,
 ) -> bool {
-    config.is_qwen4_exp()
-        && has_mtp
-        && (3..=17).contains(&num_intermediates)
-        && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
-            .ok()
-            .as_deref()
-            != Some("1")
-        && std::env::var("ATLAS_QWEN4_REPLAY_SSM").ok().as_deref() != Some("0")
-        && std::env::var("ATLAS_SSM_GDN_NOSNAP").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_SSM_H_FP16").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_DDTREE_UNCAP").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL")
-            .ok()
-            .as_deref()
-            != Some("1")
-        && std::env::var("ATLAS_QWEN4_K5_HYBRID").ok().as_deref() == Some("1")
-        && std::env::var("ATLAS_QWEN4_K5_BATCH_SSM").ok().as_deref() == Some("1")
-        && std::env::var("ATLAS_QWEN4_K5_BATCH_GDN").ok().as_deref() == Some("1")
-        && std::env::var("ATLAS_QWEN4_HYBRID_ALL_K").ok().as_deref() == Some("1")
+    matches!(
+        qwen4_compact_ssm_status(config, has_mtp, num_intermediates),
+        Qwen4CompactSsmStatus::Eligible
+    )
 }
 
 /// Whether a non-Qwen4 hybrid SSM model running flat DFlash2 verification
@@ -231,29 +500,37 @@ pub fn qwen4_compact_ssm_eligible(
 /// and cuts ~2 s from cold boot because neither single-seq (`1D replay` /
 /// `seq_lazy`) nor batched (`seq_lazy` cross-seq) flat DFlash2 ever reads 2D
 /// `h_state_intermediates` or `h_state_checkpoint`.
-pub fn dense_dflash_compact_ssm_eligible(
+pub fn dense_dflash_compact_ssm_eligible_with<F>(
     config: &ModelConfig,
     has_mtp: bool,
     num_intermediates: usize,
-) -> bool {
+    get_env: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
     !config.is_qwen4_exp()
         && has_mtp
         && (5..=17).contains(&num_intermediates)
         && config.linear_key_head_dim == 128
         && config.linear_value_head_dim == 128
-        && std::env::var("ATLAS_SSM_GDN_LAZY").ok().as_deref() == Some("1")
-        && std::env::var("ATLAS_DDTREE_TREE_AWARE_VERIFY")
-            .ok()
-            .as_deref()
-            != Some("1")
-        && std::env::var("ATLAS_SSM_GDN_NOSNAP").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_SSM_H_FP16").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_DDTREE_UNCAP").ok().as_deref() != Some("1")
-        && std::env::var("ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL")
-            .ok()
-            .as_deref()
-            != Some("1")
-        && std::env::var("ATLAS_SSM_RECURRENT_SERIAL").ok().as_deref() != Some("1")
+        && get_env("ATLAS_SSM_GDN_LAZY").as_deref() == Some("1")
+        && get_env("ATLAS_DDTREE_TREE_AWARE_VERIFY").as_deref() != Some("1")
+        && get_env("ATLAS_SSM_GDN_NOSNAP").as_deref() != Some("1")
+        && get_env("ATLAS_SSM_H_FP16").as_deref() != Some("1")
+        && get_env("ATLAS_DDTREE_UNCAP").as_deref() != Some("1")
+        && get_env("ATLAS_SPEC_SKIP_SSM_RESTORE_CONTROL").as_deref() != Some("1")
+        && get_env("ATLAS_SSM_RECURRENT_SERIAL").as_deref() != Some("1")
+}
+
+pub fn dense_dflash_compact_ssm_eligible(
+    config: &ModelConfig,
+    has_mtp: bool,
+    num_intermediates: usize,
+) -> bool {
+    dense_dflash_compact_ssm_eligible_with(config, has_mtp, num_intermediates, |name| {
+        std::env::var(name).ok()
+    })
 }
 
 thread_local! {

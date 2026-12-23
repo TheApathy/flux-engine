@@ -4,6 +4,18 @@
 
 ---
 
+## [Unreleased]
+
+- **Fixed — Flash-Next `270336`-Context YaRN `ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1` Omission & Fail-Fast Startup Check:**
+  - In `v1.3.6`, standalone Flash-Next `.env` and built-in YAML recipes recommending `--max-seq-len 270336` (`> 262,144` native context, enabling YaRN scaling) omitted `ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1`, causing long prompts to fail on request 1 with HTTP 500 (`ATLAS_QWEN4_PREFILL_ATTN_CORE16 with YaRN scaling requires full-row fused attention prep`).
+  - **Workaround for `v1.3.6`:** set `ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1` or lower `--max-seq-len` to `262144` (native context, no YaRN).
+  - Added `ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED=1` to all affected Flash-Next built-in YAMLs and `.env` recipe mirrors, added a fail-fast startup check shared with `prefill_moe_admit.rs`, and added a recipe test covering every built-in YAML and `.env` file with `CORE16=1` and context above `262,144`.
+- **Fixed — Flash-Next Compact SSM Pool Flags, Preflight Warning & Step-6 Reserve / Ledger Accounting:**
+  - Added `ATLAS_QWEN4_K5_BATCH_SSM=1` and `ATLAS_QWEN4_K5_BATCH_GDN=1` to affected Flash-Next built-in YAMLs and `.env` recipe mirrors so `qwen4_compact_ssm_eligible()` stays active instead of silently allocating `+6,819 MiB` (`batch=8`) / `+3,807 MiB` (`batch=4`) of unused speculative `H` buffers, and added a startup `QWEN4_COMPACT_SSM_DISABLED` warning when required flags are unset. Note: enabling `ATLAS_QWEN4_K5_BATCH_SSM=1` + `ATLAS_QWEN4_K5_BATCH_GDN=1` selects the batched K5 SSM/GDN verify decode path, which is deterministic at `T=0` but not bit-identical to the unbatched path (`47.5 -> 81.0 tok/s` code, `29.5 -> 49.9 tok/s` prose on `QTIP-3p4bpw-WF`).
+  - Unified `estimate_step6_state_reserve_bytes` and `ReserveBreakdown::model_state_pools_bytes()` onto the shared `ssm_pool_geometry` / `step6_reserve` helpers (including PLE prefill scratch, batched-K5 staging, optional 1-bit LM-head, and GDN prefill buffers) while keeping the `16 GiB` UMA KV floor and non-Qwen4 models unchanged.
+
+---
+
 ## [v1.3.6] — 2026-12-23 (Qwen4/Qwen3.8 Correctness, Accuracy & Determinism Fixes)
 
 > **Who is affected in `v1.3.5`:**
