@@ -2509,6 +2509,73 @@ class QtipDspark16AndModeValidationLaunchPlanTests(TestCase):
                 with self.assertRaisesRegex(ValueError, "flux-nextgen-max-prefill-decode.env"):
                     flux_autodetect.build_launch_plan(_qsa_model_info(), "auto", [])
 
+    def test_every_catalog_mode_switch_and_recipe_flux_mode_resolves_in_mode_aliases(self):
+        catalog = flux_autodetect.MODES_CATALOG
+        aliases = flux_autodetect.MODE_ALIASES
+
+        for key, entry in catalog.items():
+            with self.subTest(catalog_key=key):
+                self.assertIn(key, aliases, f"MODES_CATALOG key {key!r} missing from MODE_ALIASES")
+                self.assertEqual(aliases[key], key)
+                sw_flag = str(entry.get("switch_flag", "")).strip()
+                if sw_flag.startswith("--mode "):
+                    flag_val = sw_flag[len("--mode "):].strip().lower()
+                    self.assertIn(flag_val, aliases, f"switch_flag {sw_flag!r} missing from MODE_ALIASES")
+                    self.assertIn(aliases[flag_val], catalog)
+                sw_env = str(entry.get("switch_env", "")).strip()
+                if sw_env.startswith("FLUX_MODE="):
+                    env_val = sw_env[len("FLUX_MODE="):].strip().lower()
+                    self.assertIn(env_val, aliases, f"switch_env {sw_env!r} missing from MODE_ALIASES")
+                    self.assertIn(aliases[env_val], catalog)
+
+        for alias, target in aliases.items():
+            with self.subTest(alias=alias):
+                self.assertIn(target, catalog, f"MODE_ALIASES[{alias!r}]={target!r} not in MODES_CATALOG")
+
+        kit_recipes = SCRIPT.parent / "recipes"
+        mirror_recipes = SCRIPT.parents[1] / "recipes"
+        roots = [kit_recipes] + ([mirror_recipes] if mirror_recipes.is_dir() else [])
+        for root in roots:
+            for env_path in sorted(root.glob("*.env")):
+                parsed = flux_autodetect._load_recipe_env(str(env_path))
+                raw_mode = parsed.get("FLUX_MODE", "").strip()
+                if raw_mode:
+                    with self.subTest(recipe=str(env_path), flux_mode=raw_mode):
+                        self.assertIn(
+                            raw_mode.lower(),
+                            aliases,
+                            f"{env_path}: FLUX_MODE={raw_mode!r} missing from MODE_ALIASES",
+                        )
+                        self.assertIn(aliases[raw_mode.lower()], catalog)
+
+    def test_ultra_prefill_mode_builds_plan_on_flash_next_and_35b(self):
+        with (
+            mock.patch.dict(os.environ, {}, clear=True),
+            mock.patch.object(
+                flux_autodetect,
+                "detect_hardware_topology",
+                return_value=_hardware_info(),
+            ),
+        ):
+            fn_plan = flux_autodetect.build_launch_plan(_qsa_model_info(), "ultra-prefill", [])
+        self.assertEqual(fn_plan["mode"], "ultra-prefill")
+        self.assertEqual(fn_plan["recipe_file"], "flux-gb10-ultra-prefill.env")
+
+        with tempfile.TemporaryDirectory() as td:
+            m35b, _, _ = self._make_qwen4_35b_tree(
+                Path(td), with_dflash2=True, with_dspark16=False
+            )
+            with (
+                mock.patch.dict(os.environ, {}, clear=True),
+                mock.patch.object(
+                    flux_autodetect,
+                    "detect_hardware_topology",
+                    return_value=_hardware_info(),
+                ),
+            ):
+                p35b = flux_autodetect.build_launch_plan(m35b, "ultra-prefill", [])
+        self.assertEqual(p35b["mode"], "ultra-prefill")
+
 
 if __name__ == "__main__":
     import unittest

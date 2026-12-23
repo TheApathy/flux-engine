@@ -460,6 +460,7 @@ MODES_CATALOG = {
 MODE_ALIASES = {
     "auto": "auto",
     "default": "auto",
+    "ultra-prefill": "ultra-prefill",
     "fast": "fast",
     "fast-prefill": "fast",
     "unified-fast": "fast",
