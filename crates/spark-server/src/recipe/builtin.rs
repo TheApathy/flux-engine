@@ -79,8 +79,8 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen4-35b-a3b-qtip-5bpw-bf16dense-local.yaml"),
     ),
     (
-        "qwen4/qwen4-35b-a3b-exact-int8-dspark16-local",
-        include_str!("builtin/qwen4-35b-a3b-exact-int8-dspark16-local.yaml"),
+        "qwen4/qwen4-35b-a3b-same-weights-int8-dspark16-local",
+        include_str!("builtin/qwen4-35b-a3b-same-weights-int8-dspark16-local.yaml"),
     ),
     (
         "glm5.3/glm-5.3-flash-exl3-local",
@@ -985,12 +985,12 @@ mod tests {
     }
 
     #[test]
-    fn qwen4_35b_exact_int8_dspark16_recipe_parses_validates_and_preserves_defaults() {
-        let id = "qwen4/qwen4-35b-a3b-exact-int8-dspark16-local";
+    fn qwen4_35b_same_weights_int8_dspark16_recipe_parses_validates_and_preserves_defaults() {
+        let id = "qwen4/qwen4-35b-a3b-same-weights-int8-dspark16-local";
         let (_, raw_yaml) = BUILTIN_YAML
             .iter()
             .find(|(bid, _)| *bid == id)
-            .expect("missing qwen4 exact-int8 built-in YAML");
+            .expect("missing qwen4 same-weights-int8 built-in YAML");
         assert!(
             !raw_yaml.contains("/home/") && !raw_yaml.contains("/Users/"),
             "built-in recipe {id} must not hardcode host user paths"
@@ -999,12 +999,16 @@ mod tests {
             raw_yaml.to_ascii_lowercase().contains("slower than"),
             "built-in recipe {id} must note the v1.3.3 speed trade-off"
         );
+        assert!(
+            !raw_yaml.to_ascii_lowercase().contains("exact same-weights"),
+            "built-in recipe {id} must not use 'exact same-weights' wording"
+        );
 
         let all = recipes();
         let recipe = all
             .iter()
             .find(|r| r.id == id)
-            .expect("parsed qwen4 exact-int8 built-in");
+            .expect("parsed qwen4 same-weights-int8 built-in");
         assert_eq!(recipe.version, "2");
         assert_eq!(recipe.model, "Qwen4-35B-A3B-NVFP4-Hybrid");
         assert_eq!(recipe.quantization, "nvfp4-bf16dense-int8lmhead");
@@ -1012,7 +1016,7 @@ mod tests {
 
         let args = recipe
             .serve_args(&Default::default())
-            .expect("valid qwen4 exact-int8 serve_args");
+            .expect("valid qwen4 same-weights-int8 serve_args");
         assert_eq!(
             args.model_name.as_deref(),
             Some("Qwen4-35B-A3B-NVFP4-Hybrid")
@@ -1033,9 +1037,24 @@ mod tests {
 
         let profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
             .expect("valid built-in profile")
-            .expect("exact qwen4 exact-int8 profile");
+            .expect("qwen4 same-weights-int8 profile");
         assert_eq!(profile.recipe_id, id);
         assert_eq!(profile.model_type, "qwen4_exp");
+        assert_eq!(
+            profile.env.len(),
+            227,
+            "must carry all 225 ATLAS_* keys (omitting only MODELS_DIR, LMHEAD_HOT_VOCAB_FILE, FAST_START) + 2 FLUX_* keys"
+        );
+        for omitted in [
+            "ATLAS_MODELS_DIR",
+            "ATLAS_QWEN4_LMHEAD_HOT_VOCAB_FILE",
+            "ATLAS_FAST_START",
+        ] {
+            assert!(
+                !profile.env.contains_key(omitted),
+                "recipe must omit {omitted}"
+            );
+        }
         assert_eq!(
             profile.env.get("ATLAS_MEM_FLOOR_MIB").map(String::as_str),
             Some("12288")
@@ -1068,6 +1087,20 @@ mod tests {
         assert_eq!(
             profile
                 .env
+                .get("ATLAS_MTP_LASTK_PREFILL")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_GDN_H_FP16")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
                 .get("ATLAS_QWEN4_MTP_VOCAB_PRUNE")
                 .map(String::as_str),
             Some("0")
@@ -1086,7 +1119,7 @@ mod tests {
         crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
             profile.env.get(name).cloned()
         })
-        .expect("qwen4 exact-int8 env must satisfy release-flat DFlash rules");
+        .expect("qwen4 same-weights-int8 env must satisfy release-flat DFlash rules");
 
         // Adding this opt-in recipe must not alter the existing default directory lookup.
         let by_dir = crate::main_modules::model_profile::profile_for(

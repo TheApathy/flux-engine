@@ -214,8 +214,8 @@ class RecipeMirrorParityTests(unittest.TestCase):
             self.skipTest("builtin recipes directory not present in exported repro-kit")
         pairs = (
             (
-                "flux-qwen4-35b-exact-int8-dspark16.env",
-                "qwen4-35b-a3b-exact-int8-dspark16-local.yaml",
+                "flux-qwen4-35b-same-weights-int8-dspark16.env",
+                "qwen4-35b-a3b-same-weights-int8-dspark16-local.yaml",
                 {},
             ),
             (
@@ -240,6 +240,14 @@ class RecipeMirrorParityTests(unittest.TestCase):
                 expected.update(allowed_extra)
                 self.assertEqual(parse_env_file(CANONICAL / env_name), expected)
                 self.assertEqual(parse_env_file(MIRROR / env_name), expected)
+
+        # Fixed expected count for the same-weights-int8 35B recipe (225 ATLAS_* + 2 FLUX_*).
+        sw_yaml = parse_yaml_atlas_env(
+            builtin_dir / "qwen4-35b-a3b-same-weights-int8-dspark16-local.yaml"
+        )
+        sw_env = parse_env_file(CANONICAL / "flux-qwen4-35b-same-weights-int8-dspark16.env")
+        self.assertEqual(sw_yaml, sw_env)
+        self.assertEqual(len(sw_env), 227)
 
 
 if __name__ == "__main__":
