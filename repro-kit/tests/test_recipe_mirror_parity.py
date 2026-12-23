@@ -214,6 +214,11 @@ class RecipeMirrorParityTests(unittest.TestCase):
             self.skipTest("builtin recipes directory not present in exported repro-kit")
         pairs = (
             (
+                "flux-qwen4-35b-exact-int8-dspark16.env",
+                "qwen4-35b-a3b-exact-int8-dspark16-local.yaml",
+                {},
+            ),
+            (
                 "flux-qwen4-35b-qtip-dspark16.env",
                 "qwen4-35b-a3b-qtip-dspark16-local.yaml",
                 {},

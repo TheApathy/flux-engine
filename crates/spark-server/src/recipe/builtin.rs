@@ -79,6 +79,10 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         include_str!("builtin/qwen4-35b-a3b-qtip-5bpw-bf16dense-local.yaml"),
     ),
     (
+        "qwen4/qwen4-35b-a3b-exact-int8-dspark16-local",
+        include_str!("builtin/qwen4-35b-a3b-exact-int8-dspark16-local.yaml"),
+    ),
+    (
         "glm5.3/glm-5.3-flash-exl3-local",
         include_str!("builtin/glm-5.3-flash-exl3-local.yaml"),
     ),
@@ -978,5 +982,119 @@ mod tests {
                 .expect("valid profiles")
                 .expect("canonical deepseek_v41 fallback preserved");
         assert_eq!(fallback_ds.recipe_id, "deepseek/deepseek-v4.1-flash-next");
+    }
+
+    #[test]
+    fn qwen4_35b_exact_int8_dspark16_recipe_parses_validates_and_preserves_defaults() {
+        let id = "qwen4/qwen4-35b-a3b-exact-int8-dspark16-local";
+        let (_, raw_yaml) = BUILTIN_YAML
+            .iter()
+            .find(|(bid, _)| *bid == id)
+            .expect("missing qwen4 exact-int8 built-in YAML");
+        assert!(
+            !raw_yaml.contains("/home/") && !raw_yaml.contains("/Users/"),
+            "built-in recipe {id} must not hardcode host user paths"
+        );
+        assert!(
+            raw_yaml.to_ascii_lowercase().contains("slower than"),
+            "built-in recipe {id} must note the v1.3.3 speed trade-off"
+        );
+
+        let all = recipes();
+        let recipe = all
+            .iter()
+            .find(|r| r.id == id)
+            .expect("parsed qwen4 exact-int8 built-in");
+        assert_eq!(recipe.version, "2");
+        assert_eq!(recipe.model, "Qwen4-35B-A3B-NVFP4-Hybrid");
+        assert_eq!(recipe.quantization, "nvfp4-bf16dense-int8lmhead");
+        assert_eq!(recipe.kv_dtype, "bf16");
+
+        let args = recipe
+            .serve_args(&Default::default())
+            .expect("valid qwen4 exact-int8 serve_args");
+        assert_eq!(
+            args.model_name.as_deref(),
+            Some("Qwen4-35B-A3B-NVFP4-Hybrid")
+        );
+        assert_eq!(args.kernel_target.as_deref(), Some("qwen4-35b-a3b"));
+        assert_eq!(args.max_seq_len, 270_336);
+        assert_eq!(args.kv_pool_tokens, Some(270_336));
+        assert_eq!(args.oom_guard_mb, 12_288);
+        assert!(args.qwen4_qsa);
+        assert!(args.dflash);
+        assert_eq!(
+            args.draft_model.as_deref(),
+            Some("/models/Qwen4-35B-A3B-DSpark16")
+        );
+        assert_eq!(args.dflash_gamma, Some(15));
+        assert_eq!(args.dflash_quantization, "nvfp4");
+        assert_eq!(args.mtp_vocab, 0);
+
+        let profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
+            .expect("valid built-in profile")
+            .expect("exact qwen4 exact-int8 profile");
+        assert_eq!(profile.recipe_id, id);
+        assert_eq!(profile.model_type, "qwen4_exp");
+        assert_eq!(
+            profile.env.get("ATLAS_MEM_FLOOR_MIB").map(String::as_str),
+            Some("12288")
+        );
+        assert_eq!(
+            profile.env.get("FLUX_MEM_FLOOR_MIB").map(String::as_str),
+            Some("12288")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_DENSE_NATIVE")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_LM_HEAD_INT8_BLOCK32")
+                .map(String::as_str),
+            Some("1")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_TARGET_LMHEAD_MODE")
+                .map(String::as_str),
+            Some("bf16")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("ATLAS_QWEN4_MTP_VOCAB_PRUNE")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            profile
+                .env
+                .get("FLUX_QWEN4_MTP_VOCAB_PRUNE")
+                .map(String::as_str),
+            Some("0")
+        );
+        assert!(
+            !profile.env.contains_key("ATLAS_QWEN4_QTIP_MOE_DIR"),
+            "same-weights recipe must not set a QTIP decode sidecar"
+        );
+        crate::cli::validate_dflash_runtime_environment_with(&args, |name| {
+            profile.env.get(name).cloned()
+        })
+        .expect("qwen4 exact-int8 env must satisfy release-flat DFlash rules");
+
+        // Adding this opt-in recipe must not alter the existing default directory lookup.
+        let by_dir = crate::main_modules::model_profile::profile_for(
+            Some("/models/Qwen4-35B-A3B-NVFP4-Hybrid"),
+            "qwen4_exp",
+        )
+        .expect("valid profiles")
+        .expect("existing default directory match");
+        assert_eq!(by_dir.recipe_id, "qwen4/qwen4-35b-a3b-qtip-dspark16-local");
     }
 }
