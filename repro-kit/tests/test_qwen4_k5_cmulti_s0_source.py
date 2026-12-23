@@ -73,8 +73,11 @@ class SerialK5SourceTests(unittest.TestCase):
         cls.verify_step = source(SERVER / "scheduler/verify_dflash_step.rs")
         cls.layers = source(MODEL / "layers/mod.rs")
         cls.dflash_batched = source(SERVER / "scheduler/verify_dflash_batched_step.rs")
-        cls.kgamma = body_after(
+        cls.kgamma_wrapper = body_after(
             cls.verify, "pub(super) fn decode_verify_graphed_kgamma_dispatch("
+        )
+        cls.kgamma = body_after(
+            cls.verify, "pub(super) fn decode_verify_graphed_kgamma_dispatch_with_1bit("
         )
 
     def test_gate_is_exact_default_off_and_bounded(self) -> None:
@@ -148,6 +151,12 @@ class SerialK5SourceTests(unittest.TestCase):
         )
 
     def test_journal_owner_and_tree_checks_precede_every_frame_effect(self) -> None:
+        wrapper_code = compact(re.sub(r"//[^\n]*", "", self.kgamma_wrapper))
+        self.assertEqual(
+            wrapper_code,
+            "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);"
+            "self.decode_verify_graphed_kgamma_dispatch_with_1bit(tokens,seq,stream,false)",
+        )
         entry = self.kgamma
         tree = entry.index("check_tree_singletons_unset(")
         admit = entry.index(".admit_frame(owner)")

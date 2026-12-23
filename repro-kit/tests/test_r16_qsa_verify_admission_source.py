@@ -28,6 +28,10 @@ def body(source, marker):
     raise AssertionError("unclosed source body")
 
 
+WRAPPER = (
+    "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);"
+    "self.decode_verify_graphed_kgamma_dispatch_with_1bit(tokens,seq,stream,false)"
+)
 SCOPE = "ifqwen4_qsa_verify_frame_required(self.config.is_qwen4_exp(),seq.qwen4_qsa_required,k,)"
 ADMISSION = (
     "qwen4_qsa_verify_frame_admission("
@@ -56,7 +60,10 @@ def validate_helper(source):
 
 
 def validate_entry(source):
-    entry = body(source, "fn decode_verify_graphed_kgamma_dispatch(")
+    wrapper = body(source, "fn decode_verify_graphed_kgamma_dispatch(")
+    if wrapper != WRAPPER:
+        raise AssertionError("kgamma wrapper must only clear 1-bit permission and forward with false")
+    entry = body(source, "fn decode_verify_graphed_kgamma_dispatch_with_1bit(")
     scoped = body(entry, SCOPE)
     expected = compact('''
         let tree_tokens = *self.ddtree_num_tree_tokens.lock();
@@ -134,7 +141,7 @@ class QsaVerifyAdmissionSourceTests(unittest.TestCase):
         for expected in ("*self.ddtree_parent_ids_dev.lock()=None;", "*self.ddtree_num_tree_tokens.lock()=0;",
                          "self.ddtree_parent_ids_host.lock().clear();"):
             self.assertIn(expected, clearer)
-        entry = body(self.source, "fn decode_verify_graphed_kgamma_dispatch(")
+        entry = body(self.source, "fn decode_verify_graphed_kgamma_dispatch_with_1bit(")
         self.assertIn("letmutddtree_parent_ids_dev=*self.ddtree_parent_ids_dev.lock();", entry)
         self.assertNotIn("*self.ddtree_parent_ids_dev.lock()=Some(", entry)
 
@@ -214,7 +221,17 @@ class QsaVerifyAdmissionSourceTests(unittest.TestCase):
 
     def test_removed_or_post_effect_admission_is_rejected(self):
         source = compact(self.source)
-        entry = body(source, "fn decode_verify_graphed_kgamma_dispatch(")
+        for mutated_wrapper in (
+            WRAPPER.replace(",false)", ",true)"),
+            WRAPPER.replace(
+                "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);",
+                "",
+            ),
+            "self.pre_verify_copy_async(seq)?;" + WRAPPER,
+        ):
+            with self.subTest(wrapper=mutated_wrapper[:60]), self.assertRaises(AssertionError):
+                validate_entry(source.replace(WRAPPER, mutated_wrapper, 1))
+        entry = body(source, "fn decode_verify_graphed_kgamma_dispatch_with_1bit(")
         scoped = SCOPE + "{" + body(entry, SCOPE) + "}"
         for after in (
             "",

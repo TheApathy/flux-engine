@@ -34,6 +34,10 @@ DELEGATION = compact('''
         });
     }
 ''')
+KGAMMA_WRAPPER = (
+    "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);"
+    "self.decode_verify_graphed_kgamma_dispatch_with_1bit(tokens,seq,stream,false)"
+)
 GUARD = compact('''
     qwen4_legacy_k2_admission(
         self.config.is_qwen4_exp(), k,
@@ -61,7 +65,10 @@ def validate_generic(source):
     ''')
     if helper != expected:
         raise AssertionError("legacy rejection must be pure and limited to Qwen4 K2")
-    entry = body(source, "fn decode_verify_graphed_kgamma_dispatch(")
+    wrapper = body(source, "fn decode_verify_graphed_kgamma_dispatch(")
+    if wrapper != KGAMMA_WRAPPER:
+        raise AssertionError("kgamma wrapper must only clear 1-bit permission and forward with false")
+    entry = body(source, "fn decode_verify_graphed_kgamma_dispatch_with_1bit(")
     if entry.count(GUARD) != 1:
         raise AssertionError("generic verifier must fail closed on the actual legacy selector")
     if "decode_verify_graphed_dispatch(" in entry:
@@ -104,12 +111,15 @@ class Qwen4K2DelegationSourceTests(unittest.TestCase):
         # verifier; without one the stock dispatch is unchanged.
         self.assertEqual(
             wrapper,
+            "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);"
             "crate::model::verify_failure::check()?;self.try_drain_dflash_early_stage1()?;"
             "self.ep_head_sync_for_verify(seq)?;"
             "self.begin_verify_frame(seq,tokens.len())?;"
             "ifself.loop_runtime.is_some(){"
-            "letv=self.decode_verify_looped(tokens,seq,_stream)?;returnOk([v[0],v[1]]);}"
-            "self.decode_verify_graphed_dispatch(tokens,seq,_stream)",
+            "letv=self.decode_verify_looped(tokens,seq,_stream)?;"
+            "self.note_buffers_logits_valid(true);returnOk([v[0],v[1]]);}"
+            "letout=self.decode_verify_graphed_dispatch(tokens,seq,_stream)?;"
+            "if!self.config.is_qwen4_exp(){self.note_buffers_logits_valid(true);}Ok(out)",
         )
         for required in ("self.config.residual_width()", "self.qwen4_verify_ple(",
                          # Verify rows route through the NVFP4-forcing final-hidden helper.
@@ -153,6 +163,16 @@ class Qwen4K2DelegationSourceTests(unittest.TestCase):
 
     def test_recursive_backedge_and_post_effect_guard_rejected(self):
         source = compact(self.generic)
+        for mutated_wrapper in (
+            KGAMMA_WRAPPER.replace(",false)", ",true)"),
+            KGAMMA_WRAPPER.replace(
+                "self.staged_verify_allow_1bit_lmhead.store(false,std::sync::atomic::Ordering::Release);",
+                "",
+            ),
+            "self.decode_verify_graphed_dispatch(&pair,seq,_stream)?;" + KGAMMA_WRAPPER,
+        ):
+            with self.subTest(wrapper=mutated_wrapper[:60]), self.assertRaises(AssertionError):
+                validate_generic(source.replace(KGAMMA_WRAPPER, mutated_wrapper, 1))
         with self.assertRaises(AssertionError):
             validate_generic(source.replace(GUARD, GUARD + "self.decode_verify_graphed_dispatch(&pair,seq,_stream)?;", 1))
         changed = source.replace(GUARD, "", 1).replace("self.pre_verify_copy_async(seq)?;",
