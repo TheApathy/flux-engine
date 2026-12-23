@@ -43,7 +43,6 @@ const QWEN4_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
 const QWEN4_BLACKWELL_W4A4_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4", "1"),
     ("ATLAS_QWEN4_PREFILL_SHARED_W4A4", "1"),
-    ("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM", "1"),
     ("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS", "2,2"),
 ];
 
@@ -881,7 +880,8 @@ mod tests {
         assert_eq!(map.get("ATLAS_QWEN4_PREFILL_SHARED_W4A4"), Some(&"1"));
         assert_eq!(
             map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM"),
-            Some(&"1")
+            None,
+            "non-deterministic DIRECT_ACCUM must not be auto-injected"
         );
         assert_eq!(
             map.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS"),
@@ -1069,9 +1069,9 @@ mod tests {
             Some("1")
         );
         assert_eq!(
-            env.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM")
-                .map(String::as_str),
-            Some("1")
+            env.get("ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM"),
+            None,
+            "non-deterministic DIRECT_ACCUM must not be auto-injected"
         );
     }
 
