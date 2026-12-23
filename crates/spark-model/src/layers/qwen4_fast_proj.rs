@@ -3435,7 +3435,6 @@ fn cached_weight_tensor(
         return Ok(None);
     }
     let is_router = qg == Some((0, 0));
-    let key = weight_cache_key(weight, n, k, qg);
     let cache_mutex = if is_router {
         &ROUTER_WEIGHT_CACHE
     } else {
@@ -3447,6 +3446,24 @@ fn cached_weight_tensor(
         bytes: 0,
         cached: 0,
     });
+    let policy = fp8_weight_cache_policy()?;
+    cached_weight_tensor_in_cache(gpu, tk, weight, n, k, qg, stream, cache, is_router, policy)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn cached_weight_tensor_in_cache(
+    gpu: &dyn GpuBackend,
+    tk: &Fp8TensorKernels,
+    weight: &QuantizedWeight,
+    n: usize,
+    k: usize,
+    qg: Option<(usize, usize)>,
+    stream: u64,
+    cache: &mut WeightCache,
+    is_router: bool,
+    policy: cache_floor::CacheFillPolicy,
+) -> Result<Option<(DevicePtr, DevicePtr)>> {
+    let key = weight_cache_key(weight, n, k, qg);
     let is_discrete = !gpu.is_unified_memory()
         || atlas_core::device::active_device_is_integrated() == Some(false);
     let discrete_total_vram = if is_discrete {
@@ -3470,7 +3487,7 @@ fn cached_weight_tensor(
                 let stop_line = if is_discrete {
                     cache_floor::discrete_vram_stop_line_bytes(discrete_total_vram)
                 } else {
-                    fp8_weight_cache_policy().map_or(0, |p| p.stop_line_bytes())
+                    policy.stop_line_bytes()
                 };
                 tracing::info!(
                     "{}",
@@ -3486,7 +3503,6 @@ fn cached_weight_tensor(
     // Rows, then [scale f32, absmax bits] on a 256-byte boundary.
     let rows_bytes = (n * k).next_multiple_of(256);
     let bytes = rows_bytes + 256;
-    let policy = fp8_weight_cache_policy()?;
     let topology = if is_discrete {
         cache_floor::CacheMemoryTopology::Discrete {
             total_vram_bytes: discrete_total_vram,
@@ -3549,6 +3565,14 @@ fn cached_weight_tensor(
         .with_context(|| format!("{FP8_WEIGHT_CACHE_SELECTOR}: alloc {bytes} B"))?;
     let (w8, w_scale) = (base, base.offset(rows_bytes));
     weight_tensor_into(gpu, tk, weight, n, k, qg, w8, w_scale, stream)?;
+    // Drain the stream after a cold weight-cache fill before publishing the
+    // entry so the conversion completes before any subsequent GEMM (including
+    // `fp8_gemm_shared_act` outputs #2..N where `fence_scale=false`). Warm
+    // cache hits never take this path, and graph capture is rejected above.
+    // On synchronize error, return without publishing or freeing `base`
+    // because GPU work may still be in flight.
+    gpu.synchronize(stream)
+        .with_context(|| format!("{FP8_WEIGHT_CACHE_SELECTOR}: synchronize cold weight fill"))?;
     cache.entries.insert(key, Some((w8, w_scale)));
     cache.bytes += bytes;
     cache.cached += 1;
@@ -3723,6 +3747,51 @@ fn log_fp8_m_split_engaged(
     });
 }
 
+#[allow(clippy::too_many_arguments)]
+fn resolve_fp8_weight_for_gemm<F>(
+    gpu: &dyn GpuBackend,
+    tk: &Fp8TensorKernels,
+    weight: &QuantizedWeight,
+    n: usize,
+    k: usize,
+    qg: Option<(usize, usize)>,
+    w8: DevicePtr,
+    ws: DevicePtr,
+    fence_scale: bool,
+    stream: u64,
+    lookup_cached: F,
+) -> Result<(DevicePtr, DevicePtr)>
+where
+    F: FnOnce() -> Result<Option<(DevicePtr, DevicePtr)>>,
+{
+    match lookup_cached()? {
+        Some(cached) => {
+            // Ordering fence (2026-10-16, lever-queue 04t–04x). With a cached weight the
+            // kernel that writes the activation scale (`ws + 12`) is the GEMM's immediate
+            // predecessor, and on GB10 some cuBLASLt CTAs then read a stale device scale
+            // (64-row prompts: output columns 192..1151 = right products × the previous
+            // call's scale ratio, a8/w8/scales byte-identical). The per-call path always
+            // had two conversion kernels in that gap. A 4-byte memset of the weight-absmax
+            // slot (unused on this path, rewritten before every per-call conversion) puts a
+            // non-kernel dependency between the scale producer and the GEMM. No operand or
+            // scale changes: outputs equal the per-call path's.
+            if fence_scale {
+                gpu.memset_async(ws, 0, 4, stream)?;
+            }
+            Ok(cached)
+        }
+        None => {
+            let w8 = if w8.is_null() {
+                fp8_w8_scratch(gpu, n, k)?
+            } else {
+                w8
+            };
+            weight_tensor_into(gpu, tk, weight, n, k, qg, w8, ws.offset(8), stream)?;
+            Ok((w8, ws.offset(8)))
+        }
+    }
+}
+
 /// Tensor-scale e4m3 weight (cached, or per call: weight absmax from
 /// `cached_weight_amax`, rows into `w8`, weight scale into `ws + 8`) and the
 /// cuBLASLt GEMM against the e4m3 activation already in `a8` (scale at
@@ -3837,32 +3906,19 @@ pub(crate) fn fp8_weight_tensor_gemm(
     )? {
         return Ok(());
     }
-    let (w8, w_scale) = match cached_weight_tensor(gpu, tk, weight, n, k, qg, stream)? {
-        Some(cached) => {
-            // Ordering fence (2026-10-16, lever-queue 04t–04x). With a cached weight the
-            // kernel that writes the activation scale (`ws + 12`) is the GEMM's immediate
-            // predecessor, and on GB10 some cuBLASLt CTAs then read a stale device scale
-            // (64-row prompts: output columns 192..1151 = right products × the previous
-            // call's scale ratio, a8/w8/scales byte-identical). The per-call path always
-            // had two conversion kernels in that gap. A 4-byte memset of the weight-absmax
-            // slot (unused on this path, rewritten before every per-call conversion) puts a
-            // non-kernel dependency between the scale producer and the GEMM. No operand or
-            // scale changes: outputs equal the per-call path's.
-            if fence_scale {
-                gpu.memset_async(ws, 0, 4, stream)?;
-            }
-            cached
-        }
-        None => {
-            let w8 = if w8.is_null() {
-                fp8_w8_scratch(gpu, n, k)?
-            } else {
-                w8
-            };
-            weight_tensor_into(gpu, tk, weight, n, k, qg, w8, ws.offset(8), stream)?;
-            (w8, ws.offset(8))
-        }
-    };
+    let (w8, w_scale) = resolve_fp8_weight_for_gemm(
+        gpu,
+        tk,
+        weight,
+        n,
+        k,
+        qg,
+        w8,
+        ws,
+        fence_scale,
+        stream,
+        || cached_weight_tensor(gpu, tk, weight, n, k, qg, stream),
+    )?;
     for slice in slices {
         spark_runtime::cublaslt::fp8_gemm_device_scaled(
             a8.offset(slice.a_byte_offset).0,
@@ -6466,5 +6522,302 @@ mod tests {
         ] {
             let _ = gpu.free(ptr);
         }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum WeightCacheTraceOp {
+        Alloc(DevicePtr),
+        Free(DevicePtr),
+        Launch(u64, u64),
+        MemsetAsync(DevicePtr, usize, u64),
+        Synchronize(u64),
+        Gemm(usize),
+    }
+
+    struct WeightCacheTraceGpu {
+        inner: spark_runtime::gpu::mock::MockGpuBackend,
+        ops: Mutex<Vec<WeightCacheTraceOp>>,
+        fail_sync: bool,
+    }
+
+    impl WeightCacheTraceGpu {
+        fn new(fail_sync: bool) -> Self {
+            Self {
+                inner: spark_runtime::gpu::mock::MockGpuBackend::new(),
+                ops: Mutex::new(Vec::new()),
+                fail_sync,
+            }
+        }
+
+        fn push(&self, op: WeightCacheTraceOp) {
+            self.ops.lock().expect("trace ops lock poisoned").push(op);
+        }
+
+        fn take_ops(&self) -> Vec<WeightCacheTraceOp> {
+            std::mem::take(&mut *self.ops.lock().expect("trace ops lock poisoned"))
+        }
+    }
+
+    impl GpuBackend for WeightCacheTraceGpu {
+        fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+            let ptr = self.inner.alloc(bytes)?;
+            self.push(WeightCacheTraceOp::Alloc(ptr));
+            Ok(ptr)
+        }
+
+        fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+            self.inner.alloc_managed(bytes)
+        }
+
+        fn free(&self, ptr: DevicePtr) -> Result<()> {
+            self.push(WeightCacheTraceOp::Free(ptr));
+            self.inner.free(ptr)
+        }
+
+        fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+            self.inner.copy_h2d(src, dst)
+        }
+
+        fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+            self.inner.copy_d2h(src, dst)
+        }
+
+        fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+            self.inner.copy_d2d(src, dst, bytes)
+        }
+
+        fn launch(
+            &self,
+            func: KernelHandle,
+            grid: [u32; 3],
+            block: [u32; 3],
+            shared_mem: u32,
+            stream: u64,
+            params: &mut [*mut std::ffi::c_void],
+        ) -> Result<()> {
+            self.push(WeightCacheTraceOp::Launch(func.0, stream));
+            self.inner
+                .launch(func, grid, block, shared_mem, stream, params)
+        }
+
+        fn synchronize(&self, stream: u64) -> Result<()> {
+            self.push(WeightCacheTraceOp::Synchronize(stream));
+            if self.fail_sync {
+                anyhow::bail!("injected synchronize failure");
+            }
+            self.inner.synchronize(stream)
+        }
+
+        fn default_stream(&self) -> u64 {
+            self.inner.default_stream()
+        }
+
+        fn kernel(&self, module: &str, func_name: &str) -> Result<KernelHandle> {
+            self.inner.kernel(module, func_name)
+        }
+
+        fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+            self.inner.memset(ptr, value, bytes)
+        }
+
+        fn memset_async(&self, ptr: DevicePtr, value: u8, bytes: usize, stream: u64) -> Result<()> {
+            self.push(WeightCacheTraceOp::MemsetAsync(ptr, bytes, stream));
+            self.inner.memset_async(ptr, value, bytes, stream)
+        }
+
+        fn total_memory(&self) -> Result<usize> {
+            Ok(128usize << 30)
+        }
+
+        fn free_memory(&self) -> Result<usize> {
+            Ok(64usize << 30)
+        }
+
+        fn is_unified_memory(&self) -> bool {
+            false
+        }
+    }
+
+    fn test_quantized_weight(tag: u64) -> QuantizedWeight {
+        QuantizedWeight {
+            weight: DevicePtr(0x9000_0000_0000 + tag * 0x100_0000),
+            weight_scale: DevicePtr(0x9000_0080_0000 + tag * 0x100_0000),
+            weight_scale_2: 1.0,
+            input_scale: DevicePtr::NULL,
+        }
+    }
+
+    #[test]
+    fn fp8_weight_cache_cold_fill_synchronizes_before_gemm_across_shared_act_outputs() {
+        let gpu = WeightCacheTraceGpu::new(false);
+        let tk = Fp8TensorKernels {
+            weight_amax: KernelHandle(101),
+            act_amax: KernelHandle(102),
+            weight_rows: KernelHandle(103),
+            act_rows: KernelHandle(104),
+        };
+        let mut cache = WeightCache {
+            entries: std::collections::HashMap::new(),
+            bytes: 0,
+            cached: 0,
+        };
+        let policy = cache_floor::CacheFillPolicy {
+            legacy_reserve_bytes: 0,
+            floor_bytes: 0,
+            margin_bytes: 0,
+        };
+        let ws = gpu.inner.alloc(64).expect("alloc mock ws");
+        let stream = 77u64;
+        let weights = [
+            test_quantized_weight(1),
+            test_quantized_weight(2),
+            test_quantized_weight(3),
+        ];
+
+        // Pass 1 (cold): mirrors `fp8_gemm_shared_act` with `first_fp8 = true, false, false`.
+        for (idx, w) in weights.iter().enumerate() {
+            let fence_scale = idx == 0;
+            let _ = resolve_fp8_weight_for_gemm(
+                &gpu,
+                &tk,
+                w,
+                512,
+                2048,
+                None,
+                DevicePtr::NULL,
+                ws,
+                fence_scale,
+                stream,
+                || {
+                    cached_weight_tensor_in_cache(
+                        &gpu, &tk, w, 512, 2048, None, stream, &mut cache, false, policy,
+                    )
+                },
+            )
+            .expect("cold weight cache fill must succeed");
+            gpu.push(WeightCacheTraceOp::Gemm(idx));
+        }
+
+        let cold_ops = gpu.take_ops();
+        let mut search_from = 0usize;
+        for idx in 0..3 {
+            let gemm_pos = cold_ops[search_from..]
+                .iter()
+                .position(|op| *op == WeightCacheTraceOp::Gemm(idx))
+                .map(|p| search_from + p)
+                .unwrap_or_else(|| panic!("missing Gemm({idx}) in {cold_ops:?}"));
+            let segment = &cold_ops[search_from..=gemm_pos];
+            let convert_pos = segment
+                .iter()
+                .position(|op| *op == WeightCacheTraceOp::Launch(tk.weight_rows.0, stream))
+                .unwrap_or_else(|| {
+                    panic!("missing cold weight_rows launch for output {idx}: {segment:?}")
+                });
+            let sync_pos = segment
+                .iter()
+                .position(|op| *op == WeightCacheTraceOp::Synchronize(stream))
+                .unwrap_or_else(|| {
+                    panic!(
+                        "missing synchronize(stream) after cold weight conversion for output {idx}: {segment:?}"
+                    )
+                });
+            assert!(
+                convert_pos < sync_pos && sync_pos < segment.len() - 1,
+                "expected convert -> synchronize -> gemm for output {idx}, got {segment:?}"
+            );
+            search_from = gemm_pos + 1;
+        }
+        assert_eq!(cache.cached, 3);
+
+        // Pass 2 (warm): cache hits must invoke zero allocations, zero conversions, and zero syncs.
+        for (idx, w) in weights.iter().enumerate() {
+            let fence_scale = idx == 0;
+            let _ = resolve_fp8_weight_for_gemm(
+                &gpu,
+                &tk,
+                w,
+                512,
+                2048,
+                None,
+                DevicePtr::NULL,
+                ws,
+                fence_scale,
+                stream,
+                || {
+                    cached_weight_tensor_in_cache(
+                        &gpu, &tk, w, 512, 2048, None, stream, &mut cache, false, policy,
+                    )
+                },
+            )
+            .expect("warm weight cache hit must succeed");
+            gpu.push(WeightCacheTraceOp::Gemm(idx));
+        }
+
+        let warm_ops = gpu.take_ops();
+        assert!(
+            !warm_ops
+                .iter()
+                .any(|op| matches!(op, WeightCacheTraceOp::Synchronize(_))),
+            "warm cache hits must add zero synchronize calls, got {warm_ops:?}"
+        );
+        assert!(
+            !warm_ops
+                .iter()
+                .any(|op| matches!(op, WeightCacheTraceOp::Alloc(_))),
+            "warm cache hits must not allocate, got {warm_ops:?}"
+        );
+        assert!(
+            !warm_ops.contains(&WeightCacheTraceOp::Launch(tk.weight_rows.0, stream)),
+            "warm cache hits must not re-convert weights, got {warm_ops:?}"
+        );
+        assert_eq!(
+            warm_ops
+                .iter()
+                .filter(|op| matches!(op, WeightCacheTraceOp::Gemm(_)))
+                .count(),
+            3
+        );
+    }
+
+    #[test]
+    fn fp8_weight_cache_sync_error_does_not_publish_or_free() {
+        let gpu = WeightCacheTraceGpu::new(true);
+        let tk = Fp8TensorKernels {
+            weight_amax: KernelHandle(201),
+            act_amax: KernelHandle(202),
+            weight_rows: KernelHandle(203),
+            act_rows: KernelHandle(204),
+        };
+        let mut cache = WeightCache {
+            entries: std::collections::HashMap::new(),
+            bytes: 0,
+            cached: 0,
+        };
+        let policy = cache_floor::CacheFillPolicy {
+            legacy_reserve_bytes: 0,
+            floor_bytes: 0,
+            margin_bytes: 0,
+        };
+        let w = test_quantized_weight(4);
+        let stream = 88u64;
+
+        let err = cached_weight_tensor_in_cache(
+            &gpu, &tk, &w, 512, 2048, None, stream, &mut cache, false, policy,
+        )
+        .expect_err("synchronize failure on cold fill must return Err");
+        assert!(
+            err.to_string().contains("synchronize") || err.to_string().contains("cold weight fill"),
+            "unexpected error: {err:#}"
+        );
+        assert!(
+            cache.entries.is_empty() && cache.cached == 0 && cache.bytes == 0,
+            "failed cold fill must not publish cache entry"
+        );
+        let ops = gpu.take_ops();
+        assert!(
+            !ops.iter()
+                .any(|op| matches!(op, WeightCacheTraceOp::Free(_))),
+            "failed cold fill must not free allocation while work may still be in flight: {ops:?}"
+        );
     }
 }
