@@ -1757,6 +1757,82 @@ pub(crate) fn init_rest_store(model_dir: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// Fail closed before weights load when `ATLAS_W4A4_DECODE_SK3=1` (or its
+/// `FLUX_W4A4_DECODE_SK3=1` alias) is paired with a configuration that can
+/// exceed the kernel's 16-row ceiling (`W4A4_DECODE_SK3_MAX_M`) or silently
+/// disable SK3 at runtime.
+pub(in crate::main_modules) fn validate_w4a4_decode_sk3_startup(
+    args: &cli::ServeArgs,
+) -> Result<()> {
+    validate_w4a4_decode_sk3_startup_with_env(args, &|key| std::env::var(key).ok())
+}
+
+/// Pure env-injected variant of [`validate_w4a4_decode_sk3_startup`] shared by
+/// startup preflight, `/switch` preflight, and deterministic unit tests.
+pub(in crate::main_modules) fn validate_w4a4_decode_sk3_startup_with_env(
+    args: &cli::ServeArgs,
+    env_lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<()> {
+    let resolve_pair = |atlas_key: &str, flux_key: &str| -> Option<String> {
+        env_lookup(atlas_key).or_else(|| env_lookup(flux_key))
+    };
+
+    let sk3_raw = resolve_pair("ATLAS_W4A4_DECODE_SK3", "FLUX_W4A4_DECODE_SK3");
+    let sk3_enabled = match sk3_raw.as_deref().map(str::trim) {
+        None | Some("") | Some("0") => false,
+        Some("1") => true,
+        Some(other) => {
+            anyhow::bail!(
+                "ATLAS_W4A4_DECODE_SK3 / FLUX_W4A4_DECODE_SK3 must be strictly 0 or 1, got {other:?}"
+            );
+        }
+    };
+    if !sk3_enabled {
+        return Ok(());
+    }
+
+    if let Some(det_raw) = resolve_pair("ATLAS_DETERMINISTIC_BATCH", "FLUX_DETERMINISTIC_BATCH")
+        && det_raw.trim() == "1"
+    {
+        anyhow::bail!(
+            "ATLAS_W4A4_DECODE_SK3=1 cannot be combined with ATLAS_DETERMINISTIC_BATCH=1: \
+             deterministic batching disables W4A4 SK3 and would silently fall back to W4A16. \
+             Set ATLAS_W4A4_DECODE_SK3=0 or disable ATLAS_DETERMINISTIC_BATCH."
+        );
+    }
+
+    let max_m = spark_model::layers::ops::W4A4_DECODE_SK3_MAX_M as usize;
+    if args.max_batch_size > 1 {
+        anyhow::bail!(
+            "ATLAS_W4A4_DECODE_SK3=1 is unsupported with --max-batch-size {} (> 1): \
+             above {max_m} rows the W4A4 SK3 kernel cannot run and the engine would change \
+             precision (W4A4 -> W4A16) during an answer. Use --max-batch-size 1 or set \
+             ATLAS_W4A4_DECODE_SK3=0.",
+            args.max_batch_size,
+        );
+    }
+
+    let mut verify_gamma = super::speculative_draft_count(args).unwrap_or(0);
+    if args.dflash
+        && let Some(cap_raw) = resolve_pair("ATLAS_DFLASH_DRAFT_CAP", "FLUX_DFLASH_DRAFT_CAP")
+        && let Ok(cap) = cap_raw.trim().parse::<usize>()
+    {
+        verify_gamma = verify_gamma.max(cap);
+    }
+    let verify_rows = verify_gamma.saturating_add(1);
+    if verify_rows > max_m {
+        anyhow::bail!(
+            "ATLAS_W4A4_DECODE_SK3=1 is unsupported with verify width {verify_rows} rows \
+             (gamma={verify_gamma}, max={max_m}): above {max_m} rows the W4A4 SK3 kernel \
+             cannot run and the engine would change precision (W4A4 -> W4A16) during an answer. \
+             Lower --dflash-gamma / --num-drafts to <= {} or set ATLAS_W4A4_DECODE_SK3=0.",
+            max_m.saturating_sub(1),
+        );
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod dflash_preflight_shape_tests {
     use super::{MIB, dflash_batched_proposer_state_bytes, speculative_cuda_headroom};
@@ -2318,5 +2394,86 @@ mod discrete_preflight_tests {
         );
         let enabled = super::cublaslt_merged_gate_up_reserve_bytes(&cfg, true).unwrap();
         assert_eq!(enabled, 8_207_007_744);
+    }
+
+    #[test]
+    fn w4a4_decode_sk3_startup_refuses_batch_gt1_width_gt16_and_det_batch_for_both_env_names() {
+        let env_of = |pairs: &[(&str, &str)]| -> std::collections::HashMap<String, String> {
+            pairs
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                .collect()
+        };
+
+        // 1. SK3=0 with max_batch=8 -> allowed.
+        let mut args = serve_args();
+        args.max_batch_size = 8;
+        let e_off = env_of(&[("ATLAS_W4A4_DECODE_SK3", "0")]);
+        super::validate_w4a4_decode_sk3_startup_with_env(&args, &|k| e_off.get(k).cloned())
+            .expect("SK3=0 with max_batch=8 must pass");
+
+        // 2. SK3=1 with max_batch=1 and gamma<=15 -> allowed for both ATLAS_ and FLUX_.
+        for key in ["ATLAS_W4A4_DECODE_SK3", "FLUX_W4A4_DECODE_SK3"] {
+            let e_on = env_of(&[(key, "1")]);
+
+            let mut c1 = serve_args();
+            c1.max_batch_size = 1;
+            c1.dflash = true;
+            c1.dflash_gamma = Some(15);
+            super::validate_w4a4_decode_sk3_startup_with_env(&c1, &|k| e_on.get(k).cloned())
+                .unwrap_or_else(|err| panic!("{key}=1 with C=1, gamma=15 must pass: {err:#}"));
+
+            // 3. SK3=1 with max_batch=8 -> refused with clear 16-row precision-change reason.
+            let mut c8 = serve_args();
+            c8.max_batch_size = 8;
+            let err =
+                super::validate_w4a4_decode_sk3_startup_with_env(&c8, &|k| e_on.get(k).cloned())
+                    .expect_err(&format!("{key}=1 with max_batch=8 must fail"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("16 rows") && msg.contains("change precision"),
+                "unexpected error for {key}=1 max_batch=8: {msg}"
+            );
+
+            // 4. SK3=1 with max_batch=1 and gamma=16 (17 rows > 16) -> refused.
+            let mut g16 = serve_args();
+            g16.max_batch_size = 1;
+            g16.dflash = true;
+            g16.dflash_gamma = Some(16);
+            let err =
+                super::validate_w4a4_decode_sk3_startup_with_env(&g16, &|k| e_on.get(k).cloned())
+                    .expect_err(&format!("{key}=1 with gamma=16 must fail"));
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains("16 rows") && msg.contains("change precision"),
+                "unexpected error for {key}=1 gamma=16: {msg}"
+            );
+
+            // 5. Native speculative num_drafts=16 (17 rows > 16) -> refused; 15 -> allowed.
+            let mut spec15 = serve_args();
+            spec15.max_batch_size = 1;
+            spec15.speculative = true;
+            spec15.num_drafts = 15;
+            super::validate_w4a4_decode_sk3_startup_with_env(&spec15, &|k| e_on.get(k).cloned())
+                .unwrap_or_else(|err| panic!("{key}=1 with num_drafts=15 must pass: {err:#}"));
+            let mut spec16 = spec15;
+            spec16.num_drafts = 16;
+            super::validate_w4a4_decode_sk3_startup_with_env(&spec16, &|k| e_on.get(k).cloned())
+                .expect_err(&format!("{key}=1 with num_drafts=16 must fail"));
+        }
+
+        // 6. SK3=1 + DETERMINISTIC_BATCH=1 -> refused (no silent fallback) for both env names.
+        for det_key in ["ATLAS_DETERMINISTIC_BATCH", "FLUX_DETERMINISTIC_BATCH"] {
+            let e_det = env_of(&[("ATLAS_W4A4_DECODE_SK3", "1"), (det_key, "1")]);
+            let mut c1 = serve_args();
+            c1.max_batch_size = 1;
+            let err =
+                super::validate_w4a4_decode_sk3_startup_with_env(&c1, &|k| e_det.get(k).cloned())
+                    .expect_err(&format!("SK3=1 + {det_key}=1 must fail"));
+            assert!(
+                format!("{err:#}").contains("ATLAS_DETERMINISTIC_BATCH=1"),
+                "unexpected error: {err:#}"
+            );
+        }
     }
 }

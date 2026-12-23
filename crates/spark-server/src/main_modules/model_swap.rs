@@ -884,6 +884,7 @@ fn preflight_switch_model_gates(
     effective_env: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
     validate_switch_batch(&config.model_type, args.max_batch_size)?;
+    super::serve_phases::validate_w4a4_decode_sk3_startup_with_env(args, &effective_env)?;
     anyhow::ensure!(
         !args.qwen4_qsa || config.is_qwen4_exp(),
         "--qwen4-qsa requires a qwen4_exp checkpoint"
