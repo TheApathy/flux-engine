@@ -4,6 +4,53 @@
 
 ---
 
+## [v1.3.6] — 2026-12-23 (Qwen4/Qwen3.8 Correctness, Accuracy & Determinism Fixes)
+
+> **Who is affected in `v1.3.5`:**
+> - **Default `flux-autodetect` single-request `T > 0` INT8 LM-head bypass (Bug #7, `v1.3.5` checked; older versions not checked):** Affects normal `flux-autodetect` setups for `Qwen4-35B-A3B` NVFP4 and `Qwen3.8-Flash-Next` (plus `flux-gb10-ultra-prefill.env` and `flux-nextgen-max-prefill-decode.env`) when serving one request at a time (`C=1`) at temperature above `0` (`T=0` is unaffected). Effect: some answer tokens (`k >= 4` speculative verify steps) were picked with the 4-bit output layer instead of the 8.5-bit INT8 Block-32 output layer, and the same seed could give different answers when `ATLAS_HISTORY_DRAFTS=1` shifted draft width across `k = 3/4` (shown live on `Qwen4-35B-A3B` NVFP4 only, single user, `T=0.7`, 5 prompts; `Qwen3.8-Flash-Next` and the two `.env` recipes by code inspection only).
+> - **Opt-in cold-start FP8 weight-cache race (`ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE=1`, off by default, `v0.9.12`–`v1.3.5`):** The first request after a cold server start can read an incompletely converted FP8 weight cache entry, shifting first-request scores/text and in one test collapsing an entire response to repeated `"!"` tokens (tested on a local build made from git tag `v1.3.5`, not a downloaded release artifact; older versions by code inspection only).
+> - **Opt-in stale logits with 1-bit LM-head refinement (`ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1`, off by default, `v1.3.4`–`v1.3.5`):** Observed only on requests with `logprobs=true`, where reading full logits after thinking closes can corrupt text and break OpenAI tool-call emission (`v1.3.5` reproduced on a local source build; `v1.3.4` by code inspection only).
+> - **Workarounds until upgrading (`v1.3.5`):** For Bug #7, set `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16` (tested on `Qwen4-35B-A3B` only; retains ~970 MiB BF16 LM-head weights; ~5% slower on the single prompt with identical text; no claim about answer quality). For the two opt-in switches, set `ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE=0` and/or `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=0` (throughput cost on `v1.3.5` has not been measured).
+
+- **Fixed — `C=1` `T>0` INT8 Block-32 LM-Head Bypass (Bug #7, `crates/spark-model/src/model/impl_a3.rs`, `verify_d.rs`):**
+  - Includes `lm_head_int8_block32.is_some()` in `use_target_high_precision_lm_head()` so `C=1` `T>0` speculative verify steps (`k >= 4`) stay on the 8.5-bit INT8 Block-32 LM head without requiring `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16` (preserving the ~970 MiB BF16 LM-head reclaim). Verified live on `Qwen4-35B-A3B` NVFP4 under shipped `flux-autodetect` settings without `bf16` mode (`5/5` prompts repeated `3/3` bit-identically across all `25` `k = 3/4` crossings, `coalesced_lm_head=false`, `lm_head_bf16_mib=970` reclaimed); `Qwen3.8-Flash-Next` verified by code inspection and unit test only.
+- **Fixed — Cold FP8 Weight-Cache Synchronization (Bug #1, `crates/spark-model/src/layers/qwen4_fast_proj.rs`):**
+  - Synchronizes the cold conversion stream before publishing a cached FP8 weight entry. Verified across `60/60` clean cold boots on `Qwen4-35B-A3B` (`40/40` `NVFP4-Hybrid` + `20/20` `5bpw-bf16dense`) vs `8/8` (`5bpw`) and `6/8` (`Hybrid`) cold-boot failures on the local `v1.3.5` source-tag build.
+- **Fixed — 1-Bit & Fused-Argmax LM-Head Logits Safety (Bug #4 / #4B, `crates/spark-model/`, `crates/spark-server/`):**
+  - Makes scheduler 1-bit/fused-argmax permission one-shot and fail-closed, and rejects reads from an unpopulated logits buffer (`buffers_logits_valid`). On `Qwen4-35B-A3B` with `logprobs=true` and tool calls, `1BIT_REFINE=1` and `1BIT_REFINE=0` now produce matching text/scores and emit all tool calls cleanly.
+- **Fixed — Thinking-Budget Cutoff Consistency (Bug #5, `crates/spark-server/src/scheduler/`):**
+  - Unifies thinking-budget closure and answer-runway enforcement across `emit_step` and all decode / speculative acceptance paths so plain and DFlash decoding agree on thinking-budget cutoff.
+- **Fixed — Qwen4 Prefill Scratch & Auto-Profile Determinism (Bug #3 & `auto_profile`):**
+  - Invalidates shared `expert_up_out` MXFP8/W4A4 scratch flags across all Qwen4 MoE prefill writers and stops auto-injecting non-deterministic `ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM=1`.
+- **Fixed — `Qwen3.8-27B` `ATLAS_W4A4_DECODE_SK3` Load-Time Route Locking, Startup Refusal & Recipe Default (Bug #6):**
+  - Resolves and preallocates each dense FFN layer's W4A4 split-K=3 decode route once at model load time with fail-closed scratch checks so single requests no longer flip between W4A16 and W4A4 after a concurrent batch.
+  - Refuses `ATLAS_W4A4_DECODE_SK3=1` / `FLUX_W4A4_DECODE_SK3=1` before weight loading (and on `/switch`) when effective `max_batch_size > 1`, when single-verify width exceeds `16` rows (`gamma + 1 > 16`), or when `ATLAS_DETERMINISTIC_BATCH=1` (above `16` rows the W4A4 SK3 kernel cannot run and the engine would change precision mid-answer).
+  - Defaults `ATLAS_W4A4_DECODE_SK3=0` in both active `flux-qwen38-27b-dflash2.env` copies (leaving historical `flux-qwen38-27b-dflash2-v133.env` untouched) to preserve W4A16 single-request text and speed (`37.4` vs `32.1 tok/s` on the 256-token probe).
+- **Fixed — Launcher Modes (`qtip-dspark16`, `ultra-prefill`, Unknown Modes), Missing QTIP Sidecar Refusal & `.env` Recipe Sync:**
+  - `--mode qtip-dspark16` now loads `flux-qwen4-35b-qtip-dspark16.env` key-by-key and pairs `DSpark16` without silently falling back to `DFlash2`; unknown or unloadable `--mode` / `FLUX_MODE` values now exit with a clear error listing valid modes.
+  - `--mode ultra-prefill`: On DGX Spark (GB10) nothing changes. On other hardware `--mode ultra-prefill` now loads its documented recipe, with 4-bit prefill settings, instead of silently using `auto`; not started live.
+  - Missing QTIP MoE sidecar files (`ATLAS_QWEN4_QTIP_MOE_DIR` / `FLUX_QWEN4_QTIP_MOE_DIR`) are refused with an actionable message before weight loading (including `/switch`).
+  - Synced broken `.env` recipes and mirrors with a general precondition test across all `recipes/*.env` and `repro-kit/recipes/*.env` files (including the 8 cluster/hardware overlays layered on `flux-nextgen-max-prefill-decode.env`):
+    - **Started live (`T=0` request on `Qwen4-35B-A3B-QTIP-5bpw`):** `flux-qwen4-35b-qtip-bf16dense.env` (synced `ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8=0` and `ATLAS_QWEN4_PREFILL_MHC_GATEPRE=0`).
+    - **Checked by rules only (not started live):** `flux-qwen4-35b-qtip-dspark16.env` (synced to built-in YAML; missing-sidecar refusal verified live; 3.25-bpw sidecar not present on test host) and `flux-qwen38-flash-next-mtp-nvfp4kv.env` (synced to built-in YAML with `ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB=6` retained).
+  - Non-breaking precondition alignment (checked by rules only, not started live): `flux-qwen38-flash-next-v133.env` (not broken at startup) sets `ATLAS_QWEN4_PREFILL_MHC_GATEPRE=0` (no effect on output).
+    - Note: `flux-qwen38-flash-next-v133.env` and the built-in `qwen3.8-flash-next-v133-local.yaml` remain different setups (8 keys differ: `ATLAS_QWEN4_PREFILL_MHC_GATEPRE`, `ATLAS_QWEN4_PREFILL_ATTN_FLASH`, `ATLAS_QWEN4_PREFILL_MOE_SLOT_BF16_FUSED`, `ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8`, `ATLAS_QWEN4_PREFILL_MOE_W4A4`, `ATLAS_QWEN4_PREFILL_MOE_W4A4_DIRECT_ACCUM`, `ATLAS_QWEN4_PREFILL_MOE_W4A4_PROTECT_LAYERS`, `ATLAS_QWEN4_PREFILL_SHARED_W4A4`); unifying them requires an explicit future decision.
+- **Added — `Qwen4-35B-A3B` Same-Weights Built-In & `.env` Recipe (`qwen4/qwen4-35b-a3b-same-weights-int8-dspark16-local`, `flux-qwen4-35b-same-weights-int8-dspark16.env`):**
+  - Serves `Qwen4-35B-A3B-NVFP4-Hybrid` using the same weights on a single server for both prompt-logprob scoring and answers (BF16 dense spine, 8.50-bpw INT8 Block-32 LM head, exact W4A16 decode MoE, Q4-DSpark-16 drafter, scaled FP16 GDN state for overlapping requests `C >= 2`, strict `12,288 MiB` floor). Slower than the `v1.3.3` QTIP-split configuration in exchange for same-weights scoring and decode.
+- **Wave 7 Hardening, Lossless tANS/Dyadic GEMV, Pre-Bug-1 Wave 8 Kernels & CUDA Test Serialization:**
+  - Lands Wave 7 `dsv41` server/core/formal hardening, linked-shard and bounded `FLXP01` verification, TUI quit-test isolation, lossless `tANS-BF16`/dyadic GEMV kernels, `W8-1` interior NVFP4, `W8-2`/`W8-4` Voronoi LM-head refine + Kraken `K37–K39` / `PTX-EQ-7..14` contracts, QTIP `kwid*40` stage-1 parity, `ssm_deinterleaved` `pre_expert_norm` bounds guards, and serialized live-CUDA default-stream unit test guards (`CudaDefaultStreamTestGuard`).
+- **Known Remaining Issues:**
+  - Answers of overlapping requests can depend on when the other request arrives.
+  - `flux-qwen38-flash-next-v133.env` and built-in `qwen3.8-flash-next-v133-local.yaml` differ on the 8 keys noted above.
+
+---
+
+## [v1.3.5] — 2026-12-13 (Frontier `sm_121a` Kernels, T-Slab Fast Boot, Auto-Profile, `spark doctor`/`bench`, `C>1` Vision, & Layer-Skip Self-Verify)
+
+- Tagged release (`ac269b50a`; `Cargo.toml` remained at `1.3.4`): adds Blackwell `sm_121a` frontier kernels (grouped TC Bennett MoE, TMA L2 prefetch, DictMoE, QTIP 4/4.5/5-bpw MoE, DFloat4+CSF), zero-transpose NVFP4 T-slab fast-boot loader, zero-config auto-profile defaults, `spark doctor`/`bench` CLI, `C>1` serialized vision (#37), Marconi block-aligned fast continuation (#36), and live lossless layer-skip self-verify.
+
+---
+
 ## [v1.3.4] — 2026-12-13 (Zero-Config Auto-Profile, `spark doctor`/`bench`, `C>1` Vision, Filtered Stochastic Verify, Frontier `sm_121a` Kernels, & Merged `#1` SparkModelBench Results)
 
 - **Zero-Config Blackwell/`Qwen4` Auto-Profile (`ATLAS_AUTO_PROFILE`):**

@@ -330,6 +330,19 @@ Then serve directly with zero-config `spark serve <model>` (or with the self-ver
 ./target/release/spark serve /path/to/Qwen4-35B-A3B-NVFP4-Hybrid
 ./target/release/spark bench --endpoint http://127.0.0.1:8888
 
+# Same-weights Qwen4-35B-A3B recipe (same NVFP4-Hybrid weights for scoring and answers:
+# BF16 dense spine + 8.50-bpw INT8 Block-32 LM head + exact W4A16 decode MoE + Q4-DSpark-16;
+# slower than the v1.3.3 QTIP-split configuration; strict 12,288 MiB floor):
+#   Built-in recipe ID: qwen4/qwen4-35b-a3b-same-weights-int8-dspark16-local
+#   Operating env file: recipes/flux-qwen4-35b-same-weights-int8-dspark16.env
+#
+# Launcher mode selection (`repro-kit/flux-autodetect`):
+#   - Unknown or unloadable `--mode` / `FLUX_MODE` values now exit with a clear error listing valid modes.
+#   - `--mode qtip-dspark16` loads `flux-qwen4-35b-qtip-dspark16.env` and pairs `DSpark16` (missing QTIP
+#     sidecar files fail fast before weights load, without silent fallback to `DFlash2`).
+#   - `--mode ultra-prefill` resolves to its documented recipe (`flux-gb10-ultra-prefill.env`; on DGX
+#     Spark GB10 `auto` already applies it, while other hardware now loads it instead of falling back to `auto`).
+
 # Or launch with the self-verifying wrapper (uses built-in mtp.* directly; set MTP_DIR=/path/to/external-mtp to override):
 MODEL_DIR=/path/to/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid \
   ./bench/qwen38-flash-next-gb10/serve.sh

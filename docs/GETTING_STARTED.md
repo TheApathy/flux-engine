@@ -277,6 +277,12 @@ docker run --rm --gpus all --ipc=host \
 
 > [!NOTE]
 > **Zero-Config `spark serve <model>` & `C>1` Vision Serving (`v1.3.4`):** Running `spark serve <model>` directly on Blackwell/`Qwen4` hosts enables `ATLAS_AUTO_PROFILE` by default — applying tuned hardware defaults without ever overriding explicit user or recipe environment variables (`ATLAS_AUTO_PROFILE=0` disables). Under `C>1` concurrency, multimodal vision requests automatically drain-and-serialize with configurable slot capacity via `ATLAS_VISION_MAX_SLOTS`.
+>
+> **Strict Launcher Modes & Same-Weights `Qwen4-35B-A3B` Recipe (`v1.3.6`):**
+> - Unknown or unloadable `--mode` / `FLUX_MODE` values fail fast with the list of valid modes instead of falling back to `auto`.
+> - `--mode qtip-dspark16` loads `flux-qwen4-35b-qtip-dspark16.env` key-by-key and pairs `Q4-DSpark-16` (missing `ATLAS_QWEN4_QTIP_MOE_DIR` sidecar files are refused before weight loading without falling back to `DFlash2`).
+> - `--mode ultra-prefill` is now selectable directly (`On DGX Spark (GB10)` `auto` already applies `flux-gb10-ultra-prefill.env`; on other hardware `--mode ultra-prefill` now loads its documented 4-bit prefill recipe instead of silently using `auto`).
+> - For unified same-weights scoring and answers on `Qwen4-35B-A3B-NVFP4-Hybrid` without a QTIP decode split (BF16 dense spine, 8.50-bpw INT8 Block-32 LM head, exact W4A16 decode MoE, `C >= 2` scaled FP16 GDN state, strict `12,288 MiB` floor; slower than the `v1.3.3` QTIP-split setup), use built-in recipe `qwen4/qwen4-35b-a3b-same-weights-int8-dspark16-local` or `recipes/flux-qwen4-35b-same-weights-int8-dspark16.env`.
 
 ### A. Serve `JMNI-Labs/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` or Stock `Qwen3.8-Flash-Next-NVFP4-Offload`
 *(Add optional `--security-opt seccomp=unconfined` if you want kernel `io_uring` async NVMe PLE DMA instead of the default `pread64` fallback.)*
