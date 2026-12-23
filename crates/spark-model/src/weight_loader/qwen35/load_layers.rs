@@ -85,6 +85,7 @@ pub(super) fn load_layers(
     };
 
     let mut layers: Vec<Box<dyn TransformerLayer>> = Vec::with_capacity(config.num_hidden_layers);
+    let mut w4a4_sk3_summary = crate::layers::ops::W4a4DecodeSk3LoadSummary::default();
     let mut attn_idx = 0usize;
     let router_precision = layer_router_precision(
         router_bf16_selected()?,
@@ -349,7 +350,12 @@ pub(super) fn load_layers(
             let dense_weights = crate::weight_map::load_dense_ffn(
                 store, &lp, gpu, variant, absmax_k, quantize_k, stream, config,
             )?;
-            let dense_layer = crate::layers::DenseFfnLayer::new(dense_weights, gpu)?;
+            let mut dense_layer = crate::layers::DenseFfnLayer::new(dense_weights, gpu)?;
+            w4a4_sk3_summary.record(dense_layer.prepare_w4a4_decode_sk3_at_load(
+                gpu,
+                config.hidden_size as u32,
+                config.intermediate_size as u32,
+            ));
             FfnComponent::Dense(dense_layer)
         } else {
             // Allocation-receipt passes (`STARTUP_ALLOC_RECEIPT ... pass=`): summed
@@ -865,6 +871,7 @@ pub(super) fn load_layers(
     if !config.is_qwen4_exp() {
         crate::weight_loader::transform_cache::finish();
     }
+    w4a4_sk3_summary.log_summary("qwen35");
 
     Ok(layers)
 }

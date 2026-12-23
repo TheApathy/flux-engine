@@ -750,31 +750,66 @@ impl DenseFfnLayer {
         up_out: DevicePtr,
         stream: u64,
     ) -> Result<bool> {
+        self.try_forward_kgamma_w4a4_sk3_with_policy(
+            input,
+            ctx,
+            n,
+            h,
+            inter,
+            gate_out,
+            up_out,
+            stream,
+            ops::w4a4_decode_sk3_policy_fail_closed(),
+            ops::w4a4_decode_sk3_process_disabled_latch(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_forward_kgamma_w4a4_sk3_with_policy(
+        &self,
+        input: DevicePtr,
+        ctx: &ForwardContext,
+        n: u32,
+        h: u32,
+        inter: u32,
+        gate_out: DevicePtr,
+        up_out: DevicePtr,
+        stream: u64,
+        policy: ops::W4a4DecodeSk3Policy,
+        process_disabled: &std::sync::atomic::AtomicBool,
+    ) -> Result<bool> {
         let output = ctx.buffers.moe_output();
         if crate::layers::deterministic_batch::deterministic_batch_enabled()
-            || !ops::w4a4_decode_sk3_enabled()
+            || policy != ops::W4a4DecodeSk3Policy::Enabled
+            || process_disabled.load(std::sync::atomic::Ordering::Acquire)
             || n == 0
             || n > ops::W4A4_DECODE_SK3_MAX_M
-            || self.bf16_weights.is_some()
-            || self.has_w3_gemm()
-            || self.activation != FfnActivation::SiLU
-            || h < ops::W4A4_DECODE_SK3_K_STEP
-            || !h.is_multiple_of(ops::W4A4_DECODE_SK3_K_STEP)
-            || inter < ops::W4A4_DECODE_SK3_K_STEP
-            || !inter.is_multiple_of(ops::W4A4_DECODE_SK3_K_STEP)
-            || !ops::w4a4_decode_sk3_ffn_preflight_ok(
-                &self.weights.gate_proj,
-                &self.weights.up_proj,
-                &self.weights.down_proj,
-                self.act_mul,
-                self.nvfp4_quantize_k,
-                input,
-                gate_out,
-                up_out,
-                output,
-            )
         {
             return Ok(false);
+        }
+
+        let capturing = ctx.graph_capture || ctx.gpu.stream_is_capturing(stream);
+        // Consume ONLY the stored load-time route decision so capture and eager
+        // can never diverge on static eligibility or lazy buffer allocation.
+        match self.w4a4_decode_sk3_route {
+            ops::W4a4DecodeSk3LayerRoute::Disabled
+            | ops::W4a4DecodeSk3LayerRoute::Ineligible(_) => return Ok(false),
+            ops::W4a4DecodeSk3LayerRoute::Unprepared => {
+                bail!(
+                    "ATLAS_W4A4_DECODE_SK3=1 reached unprepared DenseFfnLayer \
+                     (rows={n}, capturing={capturing}); call \
+                     DenseFfnLayer::prepare_w4a4_decode_sk3_at_load at model load — \
+                     refusing silent W4A16 fallback"
+                );
+            }
+            ops::W4a4DecodeSk3LayerRoute::Prepared => {}
+        }
+
+        if !ops::w4a4_decode_sk3_runtime_buffers_ok(input, gate_out, up_out, output) {
+            bail!(
+                "ATLAS_W4A4_DECODE_SK3=1 invalid runtime activation/output pointers \
+                 (rows={n}, capturing={capturing}); refusing silent W4A16 fallback"
+            );
         }
 
         let a_scale2_gu = self
@@ -790,19 +825,13 @@ impl DenseFfnLayer {
         let scale2_gate = a_scale2_gu * self.weights.gate_proj.weight_scale_2;
         let scale2_up = a_scale2_gu * self.weights.up_proj.weight_scale_2;
         let scale2_down = a_scale2_down * self.weights.down_proj.weight_scale_2;
-        if !(scale2_gate.is_finite()
-            && scale2_gate > 0.0
-            && scale2_up.is_finite()
-            && scale2_up > 0.0
-            && scale2_down.is_finite()
-            && scale2_down > 0.0)
-        {
-            return Ok(false);
-        }
 
         let kernels = ops::cached_w4a4_decode_sk3_kernels(ctx.gpu);
         if !kernels.is_ready() {
-            return Ok(false);
+            bail!(
+                "ATLAS_W4A4_DECODE_SK3=1 kernels missing on prepared layer \
+                 (rows={n}, capturing={capturing}); refusing silent W4A16 fallback"
+            );
         }
 
         let sm_count = atlas_core::device::active_sm_count();
@@ -811,8 +840,10 @@ impl DenseFfnLayer {
         let plan_gu = ops::plan_w4a4_decode_sk3(n, inter, h, split_k_gu)?;
         let plan_down = ops::plan_w4a4_decode_sk3(n, h, inter, split_k_down)?;
 
-        let capturing = ctx.graph_capture || ctx.gpu.stream_is_capturing(stream);
         let req_ws_bytes = plan_gu.workspace_bytes.max(plan_down.workspace_bytes);
+        // Never allocate lazily at runtime: both capture and eager paths must
+        // consume load-time preallocated workspace/scratch so an eager step can
+        // never flip subsequent CUDA graph captures from W4A16 to W4A4.
         let (ws_ptr, ws_bytes) = if req_ws_bytes == 0 {
             (DevicePtr::NULL, 0)
         } else if ctx.buffers.sizes().ssm_conv_out_f32 >= req_ws_bytes
@@ -824,36 +855,53 @@ impl DenseFfnLayer {
                 ctx.buffers.sizes().ssm_conv_out_f32,
             )
         } else {
-            let alloc_policy = if capturing {
-                ops::W4a4WorkspaceAllocPolicy::CaptureNoAlloc
-            } else {
-                ops::W4a4WorkspaceAllocPolicy::AllowAlloc
-            };
-            let Some(ws) =
-                ops::ensure_w4a4_decode_sk3_workspace(ctx.gpu, stream, req_ws_bytes, alloc_policy)?
+            let Some(ws) = ops::ensure_w4a4_decode_sk3_workspace(
+                ctx.gpu,
+                stream,
+                req_ws_bytes,
+                ops::W4a4WorkspaceAllocPolicy::CaptureNoAlloc,
+            )?
             else {
-                return Ok(false);
+                bail!(
+                    "ATLAS_W4A4_DECODE_SK3=1 missing load-time split-K workspace \
+                     (rows={n}, req_bytes={req_ws_bytes}, capturing={capturing}); \
+                     call DenseFfnLayer::prepare_w4a4_decode_sk3_at_load at model load — \
+                     refusing silent W4A16 fallback"
+                );
             };
             ws
         };
         if req_ws_bytes > 0
             && (ws_ptr.is_null() || !ws_ptr.0.is_multiple_of(4) || ws_bytes < req_ws_bytes)
         {
-            return Ok(false);
+            bail!(
+                "ATLAS_W4A4_DECODE_SK3=1 split-K workspace invalid/undersized \
+                 (rows={n}, req_bytes={req_ws_bytes}, ws_bytes={ws_bytes}, capturing={capturing}); \
+                 refusing silent W4A16 fallback"
+            );
         }
 
-        // Use the per-(gpu, stream) decode scratch so W4A4 decode/verify on
-        // the default stream never collides with prefill's stream-bound
-        // `e2m1_scratch` on `prefill_stream` and stays CUDA-graph safe.
+        // Use the load-time preallocated per-(gpu, stream) decode scratch on
+        // BOTH capture and eager paths (allow_alloc = false). A missing scratch
+        // buffer is a hard error, never a silent fallback to W4A16.
         let req_k = (h.max(inter)) as usize;
         let Some((a_packed, a_scale, _, _)) = super::cublaslt_proj::ensure_decode_ffn_e2m1_scratch(
-            ctx.gpu, stream, n as usize, req_k, 0, !capturing,
+            ctx.gpu, stream, n as usize, req_k, 0, false,
         )?
         else {
-            return Ok(false);
+            bail!(
+                "ATLAS_W4A4_DECODE_SK3=1 missing load-time decode E2M1 activation scratch \
+                 (rows={n}, req_k={req_k}, capturing={capturing}); \
+                 call DenseFfnLayer::prepare_w4a4_decode_sk3_at_load at model load — \
+                 refusing silent W4A16 fallback"
+            );
         };
         if !ops::w4a4_decode_sk3_activation_scratch_ok(a_packed, a_scale) {
-            return Ok(false);
+            bail!(
+                "ATLAS_W4A4_DECODE_SK3=1 decode E2M1 activation scratch misaligned/null \
+                 (rows={n}, req_k={req_k}, capturing={capturing}); \
+                 refusing silent W4A16 fallback"
+            );
         }
 
         // Quantize shared [n, H] BF16 input ONCE with row-independent scale2.
@@ -1790,8 +1838,583 @@ impl DenseFfnLayer {
             && exact_ffn_tc_override()
             && crate::layers::ffn_kgamma_m16_enabled()
             && self.bf16_weights.is_none()
+            && self.tans_bf16_weights.is_none()
             && !self.has_w3_gemm()
             && self.activation == FfnActivation::SiLU
             && self.has_transposed_ffn()
+    }
+}
+
+#[cfg(test)]
+mod w4a4_decode_sk3_route_tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use atlas_core::config::{LayerType, ModelConfig};
+    use spark_runtime::buffers::BufferArena;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use spark_runtime::gpu::{GpuBackend, KernelHandle};
+
+    use super::*;
+    use crate::layers::dense_ffn::DenseFfnWeights;
+    use crate::layers::dense_ffn::qtip_sidecar::{
+        DenseFfnQtipKernels, DenseFfnQtipScratch, DenseFfnQtipSidecar,
+    };
+    use crate::weight_map::QuantizedWeight;
+    use crate::weight_map::eym_sidecar::{EymSpikeScratch, EymSpikeWeights};
+
+    /// Allocate a permanently unique mock GPU address so process-wide
+    /// `(gpu_id, stream)` workspace and decode-E2M1 scratch caches never suffer
+    /// stack-address reuse collisions across single- or multi-threaded test runs.
+    fn fresh_gpu() -> &'static MockGpuBackend {
+        Box::leak(Box::new(MockGpuBackend::new()))
+    }
+
+    fn test_config(h: usize, inter: usize) -> ModelConfig {
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen3_next".to_string();
+        cfg.hidden_size = h;
+        cfg.intermediate_size = inter;
+        cfg.moe_intermediate_size = inter;
+        cfg.vocab_size = 128;
+        cfg.num_hidden_layers = 1;
+        cfg.layer_types = vec![LayerType::FullAttention];
+        cfg.num_attention_heads = 4;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 32;
+        cfg.hc_count = 0;
+        cfg.hc_mult = 0;
+        cfg
+    }
+
+    fn alloc_nvfp4_weight(gpu: &MockGpuBackend, n: usize, k: usize) -> QuantizedWeight {
+        QuantizedWeight {
+            weight: gpu.alloc((n * k) / 2).expect("alloc packed weight"),
+            weight_scale: gpu.alloc((n * k) / 16).expect("alloc weight scale"),
+            weight_scale_2: 1.0,
+            input_scale: DevicePtr::NULL,
+        }
+    }
+
+    fn make_layer(gpu: &MockGpuBackend, h: usize, inter: usize) -> DenseFfnLayer {
+        let weights = DenseFfnWeights {
+            gate_proj: alloc_nvfp4_weight(gpu, inter, h),
+            up_proj: alloc_nvfp4_weight(gpu, inter, h),
+            down_proj: alloc_nvfp4_weight(gpu, h, inter),
+        };
+        DenseFfnLayer::new(weights, gpu).expect("construct mock DenseFfnLayer")
+    }
+
+    fn make_mock_qtip_sidecar(gpu: &MockGpuBackend, h: u32, inter: u32) -> DenseFfnQtipSidecar {
+        let p = gpu.alloc(256).expect("alloc mock qtip buf");
+        DenseFfnQtipSidecar {
+            w13_q: p,
+            w13_rs: p,
+            w2_q: p,
+            w2_rs: p,
+            bits_x2: 6,
+            hidden: h,
+            inter,
+            scratch: Arc::new(DenseFfnQtipScratch {
+                x_had_h2: p,
+                x_sc: p,
+                inter_bf16: p,
+                inter_had_h2: p,
+                inter_sc: p,
+                d_lut256: p,
+                max_m: super::super::qtip_sidecar::QTIP_DENSE_MAX_M,
+            }),
+            kernels: DenseFfnQtipKernels {
+                prerot: KernelHandle(1),
+                stage1: [KernelHandle(2); 4],
+                stage2: [KernelHandle(3); 4],
+            },
+        }
+    }
+
+    fn make_mock_eym(
+        gpu: &MockGpuBackend,
+        h: usize,
+        inter: usize,
+    ) -> (EymSpikeWeights, Arc<EymSpikeScratch>) {
+        let rank = 4usize;
+        let spike = EymSpikeWeights {
+            u: gpu.alloc(h * rank * 2).expect("alloc eym u"),
+            vt: gpu.alloc(rank * inter * 2).expect("alloc eym vt"),
+            n: h,
+            k: inter,
+            rank,
+        };
+        let scratch = Arc::new(EymSpikeScratch::new(gpu, 16, rank).expect("eym scratch"));
+        (spike, scratch)
+    }
+
+    fn make_ctx<'a>(
+        gpu: &'a MockGpuBackend,
+        buffers: &'a BufferArena,
+        config: &'a ModelConfig,
+        graph_capture: bool,
+    ) -> ForwardContext<'a> {
+        ForwardContext {
+            buffers,
+            gpu,
+            config,
+            attn_metadata: None,
+            profile: false,
+            comm: None,
+            graph_capture,
+            ddtree_parent_ids_dev: None,
+            tree_aware_attn: None,
+            ssm_multi_seq_ptr_table_override: None,
+            self_spec_sparse_draft: None,
+            ffn_defer: None,
+        }
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_route_invariant_across_n1_n8_n16_before_after_eager_and_capture() {
+        let h = 128usize;
+        let inter = 256usize;
+        let gpu = fresh_gpu();
+        let cfg = test_config(h, inter);
+        let buffers = BufferArena::new(&cfg, 32, 64, 16, 2, gpu).expect("buffers");
+        let mut layer = make_layer(gpu, h, inter);
+        let process_disabled = AtomicBool::new(false);
+
+        assert_eq!(
+            layer.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Enabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Prepared,
+            "load-time SK3 preparation must succeed on valid NVFP4 SiLU layer"
+        );
+        assert_eq!(
+            layer.w4a4_decode_sk3_route(),
+            ops::W4a4DecodeSk3LayerRoute::Prepared
+        );
+        assert!(!process_disabled.load(Ordering::Acquire));
+
+        let input = buffers.norm_output();
+        let gate_out = buffers.expert_gate_out();
+        let up_out = buffers.expert_up_out();
+        let stream = gpu.default_stream();
+
+        let probe = |n: u32, graph_capture: bool| {
+            let ctx = make_ctx(gpu, &buffers, &cfg, graph_capture);
+            layer
+                .try_forward_kgamma_w4a4_sk3_with_policy(
+                    input,
+                    &ctx,
+                    n,
+                    h as u32,
+                    inter as u32,
+                    gate_out,
+                    up_out,
+                    stream,
+                    ops::W4a4DecodeSk3Policy::Enabled,
+                    &process_disabled,
+                )
+                .expect("prepared SK3 call must not error")
+        };
+
+        // Before any eager n=16 step: capture and eager take the identical SK3 route for n=1, 8, 16.
+        let before_capture = [probe(1, true), probe(8, true), probe(16, true)];
+        let before_eager = [probe(1, false), probe(8, false), probe(16, false)];
+        assert_eq!(before_capture, [true, true, true]);
+        assert_eq!(before_capture, before_eager);
+
+        // Run an eager n=16 step (mirroring batched DFlash warmup) and re-check all shapes.
+        assert!(probe(16, false));
+        let after_capture = [probe(1, true), probe(8, true), probe(16, true)];
+        let after_eager = [probe(1, false), probe(8, false), probe(16, false)];
+        assert_eq!(
+            after_capture, before_capture,
+            "capture routes for n=1, 8, 16 must not change after an eager n=16 step"
+        );
+        assert_eq!(
+            after_eager, before_eager,
+            "eager routes for n=1, 8, 16 must remain identical to capture"
+        );
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_load_alloc_failure_disables_sk3_for_whole_process() {
+        let h = 128usize;
+        let inter = 256usize;
+        let gpu = fresh_gpu();
+        let cfg = test_config(h, inter);
+        let buffers = BufferArena::new(&cfg, 32, 64, 16, 2, gpu).expect("buffers");
+        let mut layer0 = make_layer(gpu, h, inter);
+        let mut layer1 = make_layer(gpu, h, inter);
+        let process_disabled = AtomicBool::new(false);
+
+        // Force load-time scratch allocation failure on layer0.
+        gpu.fail_alloc_after(0);
+        assert_eq!(
+            layer0.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Enabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Disabled,
+            "load-time allocation failure must record Disabled"
+        );
+        assert!(
+            process_disabled.load(Ordering::Acquire),
+            "load-time allocation failure must disable SK3 for the whole process"
+        );
+
+        // Even once GPU allocations succeed again, layer1 stays disabled with zero allocs.
+        gpu.fail_alloc_after(usize::MAX);
+        let allocs_before = gpu.alloc_count();
+        assert_eq!(
+            layer1.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Enabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Disabled
+        );
+        assert_eq!(gpu.alloc_count(), allocs_before);
+
+        // Both layers take W4A16 (Ok(false)) identically for n=1, 8, 16 in capture and eager.
+        let input = buffers.norm_output();
+        let gate_out = buffers.expert_gate_out();
+        let up_out = buffers.expert_up_out();
+        let stream = gpu.default_stream();
+        for layer in [&layer0, &layer1] {
+            for capturing in [true, false] {
+                for n in [1u32, 8, 16] {
+                    let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+                    let used = layer
+                        .try_forward_kgamma_w4a4_sk3_with_policy(
+                            input,
+                            &ctx,
+                            n,
+                            h as u32,
+                            inter as u32,
+                            gate_out,
+                            up_out,
+                            stream,
+                            ops::W4a4DecodeSk3Policy::Enabled,
+                            &process_disabled,
+                        )
+                        .expect("process-disabled SK3 must cleanly fall through to W4A16");
+                    assert!(
+                        !used,
+                        "disabled SK3 must stay on W4A16 (n={n}, cap={capturing})"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_missing_scratch_at_capture_or_eager_errors_never_silent_fallback() {
+        // Use h=256, inter=512 (split_k >= 2 so req_ws_bytes >= 4096 B even at n=1)
+        // and zero SSM heads (ssm_conv_out_f32 = 256 B) so Part B exercises the
+        // split-K workspace lookup path before Part C exercises the E2M1 scratch guard.
+        let h = 256usize;
+        let inter = 512usize;
+        let gpu = fresh_gpu();
+        let mut cfg = test_config(h, inter);
+        cfg.linear_num_key_heads = 0;
+        cfg.linear_num_value_heads = 0;
+        let buffers = BufferArena::new(&cfg, 32, 64, 16, 2, gpu).expect("buffers");
+        let mut layer = make_layer(gpu, h, inter);
+        let process_disabled = AtomicBool::new(false);
+
+        let sm_count = atlas_core::device::active_sm_count();
+        let min_ws_bytes = ops::plan_w4a4_decode_sk3(
+            1,
+            inter as u32,
+            h as u32,
+            ops::default_w4a4_decode_split_k(sm_count, h as u32),
+        )
+        .expect("plan n=1")
+        .workspace_bytes;
+        assert!(
+            min_ws_bytes > buffers.sizes().ssm_conv_out_f32,
+            "test shape must require dedicated split-K workspace ({min_ws_bytes} <= {})",
+            buffers.sizes().ssm_conv_out_f32
+        );
+
+        let input = buffers.norm_output();
+        let gate_out = buffers.expert_gate_out();
+        let up_out = buffers.expert_up_out();
+        let stream = gpu.default_stream();
+
+        // Part A: An unprepared layer (loader forgot `prepare_w4a4_decode_sk3_at_load`)
+        // must fail closed in both capture and eager, never silently falling back to W4A16.
+        for (n, capturing) in [(1u32, true), (8, true), (16, false)] {
+            let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+            let err = layer
+                .try_forward_kgamma_w4a4_sk3_with_policy(
+                    input,
+                    &ctx,
+                    n,
+                    h as u32,
+                    inter as u32,
+                    gate_out,
+                    up_out,
+                    stream,
+                    ops::W4a4DecodeSk3Policy::Enabled,
+                    &process_disabled,
+                )
+                .expect_err("unprepared SK3 layer must error instead of silent W4A16 fallback");
+            assert!(
+                err.to_string().contains("unprepared DenseFfnLayer")
+                    && err.to_string().contains("refusing silent W4A16 fallback"),
+                "unexpected error for n={n} capturing={capturing}: {err:#}"
+            );
+        }
+
+        // Part B: Even when marked `Prepared`, missing load-time split-K workspace
+        // on this fresh GPU must error on both capture AND eager (kills bail->Ok(false)).
+        layer.w4a4_decode_sk3_route = ops::W4a4DecodeSk3LayerRoute::Prepared;
+        for (n, capturing) in [(1u32, true), (8, true), (16, false), (1, true)] {
+            let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+            let err = layer
+                .try_forward_kgamma_w4a4_sk3_with_policy(
+                    input,
+                    &ctx,
+                    n,
+                    h as u32,
+                    inter as u32,
+                    gate_out,
+                    up_out,
+                    stream,
+                    ops::W4a4DecodeSk3Policy::Enabled,
+                    &process_disabled,
+                )
+                .expect_err(
+                    "missing load-time SK3 workspace must error instead of silent W4A16 fallback",
+                );
+            assert!(
+                err.to_string()
+                    .contains("missing load-time split-K workspace")
+                    && err.to_string().contains("refusing silent W4A16 fallback"),
+                "unexpected error for n={n} capturing={capturing}: {err:#}"
+            );
+        }
+
+        // Part C: Preallocate ONLY the split-K workspace (leaving E2M1 activation
+        // scratch missing) to verify BOTH capture and eager bail instead of lazily
+        // allocating (kills allow_alloc=!capturing AND bail->Ok(false)).
+        let sm_count = atlas_core::device::active_sm_count();
+        let ws_bytes = ops::max_w4a4_decode_sk3_workspace_bytes(sm_count, h as u32, inter as u32)
+            .expect("workspace bytes");
+        let _ = ops::ensure_w4a4_decode_sk3_workspace(
+            gpu,
+            stream,
+            ws_bytes,
+            ops::W4a4WorkspaceAllocPolicy::AllowAlloc,
+        )
+        .expect("alloc workspace only");
+        for (n, capturing) in [(1u32, true), (16, false), (8, true)] {
+            let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+            let err = layer
+                .try_forward_kgamma_w4a4_sk3_with_policy(
+                    input,
+                    &ctx,
+                    n,
+                    h as u32,
+                    inter as u32,
+                    gate_out,
+                    up_out,
+                    stream,
+                    ops::W4a4DecodeSk3Policy::Enabled,
+                    &process_disabled,
+                )
+                .expect_err("missing load-time E2M1 scratch must error");
+            assert!(
+                err.to_string()
+                    .contains("missing load-time decode E2M1 activation scratch")
+                    && err.to_string().contains("refusing silent W4A16 fallback"),
+                "unexpected error for n={n} capturing={capturing}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_disabled_policy_allocates_zero_and_stays_w4a16() {
+        let h = 128usize;
+        let inter = 256usize;
+        let gpu = fresh_gpu();
+        let cfg = test_config(h, inter);
+        let buffers = BufferArena::new(&cfg, 32, 64, 16, 2, gpu).expect("buffers");
+        let mut layer = make_layer(gpu, h, inter);
+        let process_disabled = AtomicBool::new(false);
+
+        let allocs_before = gpu.alloc_count();
+        assert_eq!(
+            layer.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Disabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Disabled
+        );
+        assert_eq!(
+            gpu.alloc_count(),
+            allocs_before,
+            "Disabled SK3 policy must allocate zero GPU bytes"
+        );
+        let input = buffers.norm_output();
+        let gate_out = buffers.expert_gate_out();
+        let up_out = buffers.expert_up_out();
+        let stream = gpu.default_stream();
+        for capturing in [true, false] {
+            for n in [1u32, 8, 16] {
+                let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+                assert!(
+                    !layer
+                        .try_forward_kgamma_w4a4_sk3_with_policy(
+                            input,
+                            &ctx,
+                            n,
+                            h as u32,
+                            inter as u32,
+                            gate_out,
+                            up_out,
+                            stream,
+                            ops::W4a4DecodeSk3Policy::Disabled,
+                            &process_disabled,
+                        )
+                        .expect("Disabled SK3 must not error")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_stored_load_decision_matches_qtip_and_eym_parity() {
+        let h = 128usize;
+        let inter = 256usize;
+        let gpu = fresh_gpu();
+        let cfg = test_config(h, inter);
+        let buffers = BufferArena::new(&cfg, 32, 64, 16, 2, gpu).expect("buffers");
+        let process_disabled = AtomicBool::new(false);
+
+        // Case 1: QTIP sidecar without down_proj_eym -> QTIP owns n=1..=64, so
+        // load marks SK3 Ineligible("qtip_sidecar") with zero SK3 allocs and
+        // runtime reads the stored decision identically in capture & eager.
+        let mut qtip_only = make_layer(gpu, h, inter);
+        qtip_only.set_qtip_sidecar(make_mock_qtip_sidecar(gpu, h as u32, inter as u32));
+        let allocs_before = gpu.alloc_count();
+        assert_eq!(
+            qtip_only.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Enabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Ineligible("qtip_sidecar")
+        );
+        assert_eq!(gpu.alloc_count(), allocs_before);
+
+        let input = buffers.norm_output();
+        let gate_out = buffers.expert_gate_out();
+        let up_out = buffers.expert_up_out();
+        let stream = gpu.default_stream();
+        for capturing in [true, false] {
+            for n in [1u32, 8, 16] {
+                let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+                assert!(
+                    !qtip_only
+                        .try_forward_kgamma_w4a4_sk3_with_policy(
+                            input,
+                            &ctx,
+                            n,
+                            h as u32,
+                            inter as u32,
+                            gate_out,
+                            up_out,
+                            stream,
+                            ops::W4a4DecodeSk3Policy::Enabled,
+                            &process_disabled,
+                        )
+                        .expect("ineligible qtip-only layer must not error")
+                );
+            }
+        }
+
+        // Case 2: QTIP sidecar WITH down_proj_eym -> forward_kgamma skips QTIP,
+        // so load prepares SK3 (`Prepared`) and runtime takes SK3 identically in
+        // capture and eager (zero load/runtime eligibility divergence).
+        let mut qtip_plus_eym = make_layer(gpu, h, inter);
+        qtip_plus_eym.set_qtip_sidecar(make_mock_qtip_sidecar(gpu, h as u32, inter as u32));
+        let (spike, eym_scratch) = make_mock_eym(gpu, h, inter);
+        qtip_plus_eym.set_down_proj_eym(spike, eym_scratch);
+        assert_eq!(
+            qtip_plus_eym.prepare_w4a4_decode_sk3_at_load_with_policy(
+                gpu,
+                h as u32,
+                inter as u32,
+                ops::W4a4DecodeSk3Policy::Enabled,
+                &process_disabled,
+            ),
+            ops::W4a4DecodeSk3LayerRoute::Prepared
+        );
+        for capturing in [true, false] {
+            for n in [1u32, 8, 16] {
+                let ctx = make_ctx(gpu, &buffers, &cfg, capturing);
+                assert!(
+                    qtip_plus_eym
+                        .try_forward_kgamma_w4a4_sk3_with_policy(
+                            input,
+                            &ctx,
+                            n,
+                            h as u32,
+                            inter as u32,
+                            gate_out,
+                            up_out,
+                            stream,
+                            ops::W4a4DecodeSk3Policy::Enabled,
+                            &process_disabled,
+                        )
+                        .expect("prepared qtip+eym layer must take SK3 without error")
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn bug6_w4a4_sk3_loaders_call_prepare_at_load() {
+        let loaders = [
+            (
+                "weight_loader/qwen35_dense/ffn.rs",
+                include_str!("../../weight_loader/qwen35_dense/ffn.rs"),
+            ),
+            (
+                "weight_loader/muse_glimmer.rs",
+                include_str!("../../weight_loader/muse_glimmer.rs"),
+            ),
+            (
+                "weight_loader/qwen35/load_layers.rs",
+                include_str!("../../weight_loader/qwen35/load_layers.rs"),
+            ),
+        ];
+        for (name, src) in loaders {
+            assert!(
+                src.contains(".prepare_w4a4_decode_sk3_at_load("),
+                "{name} must invoke prepare_w4a4_decode_sk3_at_load at model load time"
+            );
+            assert!(
+                src.contains("w4a4_sk3_summary") && src.contains(".log_summary("),
+                "{name} must emit one W4A4_DECODE_SK3_ROUTE load summary line"
+            );
+        }
     }
 }

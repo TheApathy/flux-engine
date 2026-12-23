@@ -415,6 +415,10 @@ pub struct DenseFfnLayer {
     /// Lazily-allocated per-layer keep_idx / keep_len device scratch for the
     /// sparse draft path. `Mutex` because `forward_draft_sparse` takes `&self`.
     sparse_draft_scratch: Mutex<Option<SparseDraftScratch>>,
+    /// Load-time resolved route for `ATLAS_W4A4_DECODE_SK3=1`, populated once
+    /// by [`DenseFfnLayer::prepare_w4a4_decode_sk3_at_load`] after all sidecars
+    /// are attached. Runtime reads only this stored decision (+ process latch).
+    pub(super) w4a4_decode_sk3_route: ops::W4a4DecodeSk3LayerRoute,
 }
 
 /// Per-layer device counter buffers for the FFN activation-sparsity
@@ -826,6 +830,11 @@ impl DenseFfnLayer {
             down_proj_eym: None,
             eym_scratch: None,
             sparse_draft_scratch: Mutex::new(None),
+            w4a4_decode_sk3_route: if activation == FfnActivation::SiLU {
+                ops::W4a4DecodeSk3LayerRoute::Unprepared
+            } else {
+                ops::W4a4DecodeSk3LayerRoute::Ineligible("non_silu_activation")
+            },
         })
     }
 
@@ -899,6 +908,220 @@ impl DenseFfnLayer {
             });
         }
         Ok(())
+    }
+
+    /// Return the load-time resolved `ATLAS_W4A4_DECODE_SK3` route for this layer.
+    #[must_use]
+    pub fn w4a4_decode_sk3_route(&self) -> ops::W4a4DecodeSk3LayerRoute {
+        self.w4a4_decode_sk3_route
+    }
+
+    fn set_w4a4_decode_sk3_route(
+        &mut self,
+        route: ops::W4a4DecodeSk3LayerRoute,
+    ) -> ops::W4a4DecodeSk3LayerRoute {
+        self.w4a4_decode_sk3_route = route;
+        route
+    }
+
+    /// Decide and preallocate `ATLAS_W4A4_DECODE_SK3=1` scratch and workspace
+    /// ONCE at model load time (outside CUDA graph capture), storing the exact
+    /// decision on this layer so capture and eager runtime paths read the same
+    /// route and can never diverge.
+    ///
+    /// - When `ATLAS_W4A4_DECODE_SK3` is disabled, allocates zero VRAM and
+    ///   records [`ops::W4a4DecodeSk3LayerRoute::Disabled`].
+    /// - When enabled and this layer is statically ineligible, allocates zero
+    ///   VRAM and records [`ops::W4a4DecodeSk3LayerRoute::Ineligible`].
+    /// - When enabled and statically eligible, eagerly allocates both the decode
+    ///   E2M1 activation scratch (`M = 1..=16`) and the FP32 split-K workspace
+    ///   on `gpu.default_stream()` and records [`ops::W4a4DecodeSk3LayerRoute::Prepared`].
+    /// - If either allocation fails, disables `ATLAS_W4A4_DECODE_SK3` for the
+    ///   entire process with a loud warning and records `Disabled`.
+    pub fn prepare_w4a4_decode_sk3_at_load(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        h: u32,
+        inter: u32,
+    ) -> ops::W4a4DecodeSk3LayerRoute {
+        self.prepare_w4a4_decode_sk3_at_load_with_policy(
+            gpu,
+            h,
+            inter,
+            ops::w4a4_decode_sk3_policy_fail_closed(),
+            ops::w4a4_decode_sk3_process_disabled_latch(),
+        )
+    }
+
+    pub(super) fn prepare_w4a4_decode_sk3_at_load_with_policy(
+        &mut self,
+        gpu: &dyn GpuBackend,
+        h: u32,
+        inter: u32,
+        policy: ops::W4a4DecodeSk3Policy,
+        process_disabled: &std::sync::atomic::AtomicBool,
+    ) -> ops::W4a4DecodeSk3LayerRoute {
+        if crate::layers::deterministic_batch::deterministic_batch_enabled()
+            || policy != ops::W4a4DecodeSk3Policy::Enabled
+            || process_disabled.load(std::sync::atomic::Ordering::Acquire)
+        {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+        }
+        if self.bf16_weights.is_some() {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "bf16_weights",
+            ));
+        }
+        if self.tans_bf16_weights.is_some() {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "tans_bf16_weights",
+            ));
+        }
+        if self.has_w3_gemm() {
+            return self
+                .set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible("w3_gemm"));
+        }
+        // Matches `forward_kgamma`: QTIP handles `n in 1..=64` (covering SK3's
+        // entire `1..=16` window) only when `down_proj_eym` is absent.
+        if self.qtip_sidecar.is_some() && self.down_proj_eym.is_none() {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "qtip_sidecar",
+            ));
+        }
+        if self.activation != FfnActivation::SiLU {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "non_silu_activation",
+            ));
+        }
+        if h < ops::W4A4_DECODE_SK3_K_STEP
+            || !h.is_multiple_of(ops::W4A4_DECODE_SK3_K_STEP)
+            || inter < ops::W4A4_DECODE_SK3_K_STEP
+            || !inter.is_multiple_of(ops::W4A4_DECODE_SK3_K_STEP)
+        {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "unsupported_shape",
+            ));
+        }
+        if self.act_mul.0 == 0 || self.nvfp4_quantize_k.0 == 0 {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "missing_activation_or_quantize_kernel",
+            ));
+        }
+        if self.weights.gate_proj.is_null()
+            || self.weights.up_proj.is_null()
+            || self.weights.down_proj.is_null()
+            || self.weights.gate_proj.weight_scale.is_null()
+            || self.weights.up_proj.weight_scale.is_null()
+            || self.weights.down_proj.weight_scale.is_null()
+            || !self.weights.gate_proj.weight.0.is_multiple_of(16)
+            || !self.weights.up_proj.weight.0.is_multiple_of(16)
+            || !self.weights.down_proj.weight.0.is_multiple_of(16)
+            || !self.weights.gate_proj.weight_scale.0.is_multiple_of(4)
+            || !self.weights.up_proj.weight_scale.0.is_multiple_of(4)
+            || !self.weights.down_proj.weight_scale.0.is_multiple_of(4)
+        {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "null_or_misaligned_weights",
+            ));
+        }
+        let a_scale2_gu = self
+            .e2m1_checkpoint_scales
+            .map(|s| s.gate_up)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let a_scale2_down = self
+            .e2m1_checkpoint_scales
+            .map(|s| s.down)
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .unwrap_or(1.0);
+        let scale2_gate = a_scale2_gu * self.weights.gate_proj.weight_scale_2;
+        let scale2_up = a_scale2_gu * self.weights.up_proj.weight_scale_2;
+        let scale2_down = a_scale2_down * self.weights.down_proj.weight_scale_2;
+        if !(scale2_gate.is_finite()
+            && scale2_gate > 0.0
+            && scale2_up.is_finite()
+            && scale2_up > 0.0
+            && scale2_down.is_finite()
+            && scale2_down > 0.0)
+        {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "invalid_scale2",
+            ));
+        }
+        let kernels = ops::cached_w4a4_decode_sk3_kernels(gpu);
+        if !kernels.is_ready() {
+            return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Ineligible(
+                "sk3_kernels_unavailable",
+            ));
+        }
+
+        let stream = gpu.default_stream();
+        let req_k = h.max(inter) as usize;
+        match super::cublaslt_proj::ensure_decode_ffn_e2m1_scratch(
+            gpu,
+            stream,
+            ops::W4A4_DECODE_SK3_MAX_M as usize,
+            req_k,
+            0,
+            true,
+        ) {
+            Ok(Some((a_packed, a_scale, _, _)))
+                if ops::w4a4_decode_sk3_activation_scratch_ok(a_packed, a_scale) => {}
+            Ok(_) => {
+                ops::disable_w4a4_decode_sk3_for_process_with_latch(
+                    process_disabled,
+                    "load-time decode E2M1 activation scratch preallocation returned null/misaligned pointers",
+                );
+                return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+            }
+            Err(err) => {
+                ops::disable_w4a4_decode_sk3_for_process_with_latch(
+                    process_disabled,
+                    &format!("load-time decode E2M1 activation scratch allocation failed: {err:#}"),
+                );
+                return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+            }
+        }
+
+        let sm_count = atlas_core::device::active_sm_count();
+        let max_ws_bytes = match ops::max_w4a4_decode_sk3_workspace_bytes(sm_count, h, inter) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                ops::disable_w4a4_decode_sk3_for_process_with_latch(
+                    process_disabled,
+                    &format!("load-time split-K workspace sizing failed: {err:#}"),
+                );
+                return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+            }
+        };
+        if max_ws_bytes > 0 {
+            match ops::ensure_w4a4_decode_sk3_workspace(
+                gpu,
+                stream,
+                max_ws_bytes,
+                ops::W4a4WorkspaceAllocPolicy::AllowAlloc,
+            ) {
+                Ok(Some((ws_ptr, ws_bytes)))
+                    if !ws_ptr.is_null()
+                        && ws_ptr.0.is_multiple_of(4)
+                        && ws_bytes >= max_ws_bytes => {}
+                Ok(_) => {
+                    ops::disable_w4a4_decode_sk3_for_process_with_latch(
+                        process_disabled,
+                        "load-time split-K workspace preallocation returned undersized/misaligned buffer",
+                    );
+                    return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+                }
+                Err(err) => {
+                    ops::disable_w4a4_decode_sk3_for_process_with_latch(
+                        process_disabled,
+                        &format!("load-time split-K workspace allocation failed: {err:#}"),
+                    );
+                    return self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Disabled);
+                }
+            }
+        }
+        self.set_w4a4_decode_sk3_route(ops::W4a4DecodeSk3LayerRoute::Prepared)
     }
 
     /// Whether the M_TILE=16 transposed-weight path is wired up.

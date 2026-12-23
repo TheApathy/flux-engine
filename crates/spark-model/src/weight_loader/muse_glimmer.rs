@@ -334,6 +334,7 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         let flashinfer_ffn = crate::layers::prefill_ffn_flashinfer_enabled()?;
         let tans_bf16_dense = tans_bf16_dense_enabled();
         let mut tans_state = TansBf16DenseLoadState::default();
+        let mut w4a4_sk3_summary = crate::layers::ops::W4a4DecodeSk3LoadSummary::default();
 
         let mut eym_sidecar = crate::weight_map::eym_sidecar::EymSpikeSidecar::load_from_env(gpu)?;
         let eym_scratch = match eym_sidecar.as_ref() {
@@ -496,6 +497,11 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
                     ffn_layer.set_down_proj_eym(spike, Arc::clone(scratch));
                     attached_down_eym += 1;
                 }
+                w4a4_sk3_summary.record(ffn_layer.prepare_w4a4_decode_sk3_at_load(
+                    gpu,
+                    h as u32,
+                    inter as u32,
+                ));
 
                 let layer_kv_dtype = layer_kv_dtypes
                     .get(i)
@@ -601,6 +607,7 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
             return Err(err);
         }
         tans_state.log_summary();
+        w4a4_sk3_summary.log_summary("muse_glimmer");
         if let Some(sidecar) = eym_sidecar.take() {
             let max_rank = sidecar.max_rank();
             let freed_unclaimed = sidecar.free_unclaimed(gpu);

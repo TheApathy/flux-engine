@@ -164,6 +164,8 @@ pub(super) struct DenseFfnLoadContext<'a> {
     tans_bf16_dense: bool,
     /// Lazy model-wide shared [`LosslessPrefillScratch`] slab + aggregate compression counters.
     tans_state: RefCell<TansBf16DenseLoadState>,
+    /// Per-model load-time `ATLAS_W4A4_DECODE_SK3` route summary counters.
+    w4a4_sk3_summary: RefCell<crate::layers::ops::W4a4DecodeSk3LoadSummary>,
 }
 
 impl<'a> DenseFfnLoadContext<'a> {
@@ -194,6 +196,7 @@ impl<'a> DenseFfnLoadContext<'a> {
             shared_splitk,
             tans_bf16_dense: tans_bf16_dense_enabled(),
             tans_state: RefCell::new(TansBf16DenseLoadState::default()),
+            w4a4_sk3_summary: RefCell::new(crate::layers::ops::W4a4DecodeSk3LoadSummary::default()),
         }
     }
 
@@ -429,8 +432,12 @@ impl<'a> DenseFfnLoadContext<'a> {
             ffn_layer.set_qtip_sidecar(qtip);
             tracing::info!(layer, "QTIP dense FFN decode-only sidecar installed");
         }
+        let sk3_route =
+            ffn_layer.prepare_w4a4_decode_sk3_at_load(self.gpu, hidden as u32, intermediate as u32);
+        self.w4a4_sk3_summary.borrow_mut().record(sk3_route);
         if layer + 1 == self.config.num_hidden_layers {
             self.tans_state.borrow().log_summary();
+            self.w4a4_sk3_summary.borrow().log_summary("qwen35_dense");
         }
         Ok((FfnComponent::Dense(ffn_layer), released_gate_up))
     }

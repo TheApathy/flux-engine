@@ -23,6 +23,7 @@
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, Once, OnceLock};
 
 use anyhow::{Context, Result, ensure};
@@ -171,10 +172,136 @@ pub fn w4a4_decode_sk3_policy_fail_closed() -> W4a4DecodeSk3Policy {
     })
 }
 
-/// Convenience predicate returning `true` only when `ATLAS_W4A4_DECODE_SK3=1`.
+/// Process-wide latch set when load-time scratch/workspace allocation fails
+/// under `ATLAS_W4A4_DECODE_SK3=1`. Keeps capture and eager routes 100%
+/// identical across the entire process instead of letting a later eager step
+/// lazily allocate buffers and flip subsequent graph captures from W4A16 to W4A4.
+static W4A4_DECODE_SK3_PROCESS_DISABLED: AtomicBool = AtomicBool::new(false);
+
+/// Return the process-wide disable latch for `ATLAS_W4A4_DECODE_SK3`.
+#[must_use]
+pub fn w4a4_decode_sk3_process_disabled_latch() -> &'static AtomicBool {
+    &W4A4_DECODE_SK3_PROCESS_DISABLED
+}
+
+/// Disable `ATLAS_W4A4_DECODE_SK3` on `latch` and emit a loud warning so
+/// load-time allocation failures never leave capture and eager on different
+/// arithmetic routes.
+pub fn disable_w4a4_decode_sk3_for_process_with_latch(latch: &AtomicBool, reason: &str) {
+    let was_disabled = latch.swap(true, Ordering::AcqRel);
+    if !was_disabled {
+        tracing::warn!(
+            env = W4A4_DECODE_SK3_ENV,
+            reason,
+            "W4A4_DECODE_SK3_DISABLED_AT_LOAD: disabling ATLAS_W4A4_DECODE_SK3 for the \
+             entire process so capture and eager routes never diverge"
+        );
+    }
+}
+
+/// Load-time resolved route for `ATLAS_W4A4_DECODE_SK3=1` on a dense FFN layer.
+///
+/// Computed once at model load time and stored on `DenseFfnLayer` so CUDA graph
+/// capture and eager runtime paths read the exact same stored decision and can
+/// never diverge on static eligibility or lazy buffer allocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum W4a4DecodeSk3LayerRoute {
+    /// Loader has not yet called `prepare_w4a4_decode_sk3_at_load` on this SiLU
+    /// dense layer. Runtime fails closed with an error if `ATLAS_W4A4_DECODE_SK3=1`
+    /// reaches an unprepared layer instead of silently falling back to W4A16.
+    Unprepared,
+    /// `ATLAS_W4A4_DECODE_SK3` was disabled at load (or disabled process-wide
+    /// after a load-time allocation failure). Runtime stays on W4A16.
+    Disabled,
+    /// Layer is statically ineligible for W4A4 SK3 at load time. Runtime stays
+    /// on W4A16 identically in both capture and eager paths.
+    Ineligible(&'static str),
+    /// Layer is statically eligible and both decode E2M1 activation scratch and
+    /// FP32 split-K workspace were preallocated at load time. Runtime consumes
+    /// only preallocated buffers (`allow_alloc = false`, `CaptureNoAlloc`) and
+    /// errors loudly if any buffer is missing.
+    Prepared,
+}
+
+impl W4a4DecodeSk3LayerRoute {
+    /// Whether this layer is prepared to execute the W4A4 SK3 decode route.
+    #[must_use]
+    pub const fn is_prepared(self) -> bool {
+        matches!(self, Self::Prepared)
+    }
+}
+
+/// Aggregate per-model summary of load-time `ATLAS_W4A4_DECODE_SK3` route
+/// decisions, emitted once at the end of layer loading whenever SK3 was requested.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct W4a4DecodeSk3LoadSummary {
+    pub prepared: usize,
+    pub ineligible: usize,
+    pub disabled: usize,
+    pub first_reason: Option<&'static str>,
+}
+
+impl W4a4DecodeSk3LoadSummary {
+    /// Record one layer's load-time route decision.
+    pub fn record(&mut self, route: W4a4DecodeSk3LayerRoute) {
+        match route {
+            W4a4DecodeSk3LayerRoute::Prepared => self.prepared += 1,
+            W4a4DecodeSk3LayerRoute::Ineligible(reason) => {
+                self.ineligible += 1;
+                if self.first_reason.is_none() {
+                    self.first_reason = Some(reason);
+                }
+            }
+            W4a4DecodeSk3LayerRoute::Disabled | W4a4DecodeSk3LayerRoute::Unprepared => {
+                self.disabled += 1;
+            }
+        }
+    }
+
+    /// Emit one summary log line per model load when `ATLAS_W4A4_DECODE_SK3=1`
+    /// was requested and at least one dense FFN layer was loaded.
+    pub fn log_summary(&self, loader: &'static str) {
+        let total = self.prepared + self.ineligible + self.disabled;
+        if total == 0 || w4a4_decode_sk3_policy_fail_closed() != W4a4DecodeSk3Policy::Enabled {
+            return;
+        }
+        let process_disabled = W4A4_DECODE_SK3_PROCESS_DISABLED.load(Ordering::Acquire);
+        let reason = if process_disabled {
+            "load_alloc_failed_process_disabled"
+        } else {
+            self.first_reason.unwrap_or("none")
+        };
+        tracing::info!(
+            loader,
+            prepared = self.prepared,
+            ineligible = self.ineligible,
+            disabled = self.disabled,
+            process_disabled,
+            reason,
+            "W4A4_DECODE_SK3_ROUTE"
+        );
+    }
+}
+
+/// Convenience predicate returning `true` only when `ATLAS_W4A4_DECODE_SK3=1`
+/// and load-time preparation has not disabled it for the process.
 #[must_use]
 pub fn w4a4_decode_sk3_enabled() -> bool {
     w4a4_decode_sk3_policy_fail_closed() == W4a4DecodeSk3Policy::Enabled
+        && !W4A4_DECODE_SK3_PROCESS_DISABLED.load(Ordering::Acquire)
+}
+
+/// Maximum FP32 split-K workspace bytes required across `M in 1..=W4A4_DECODE_SK3_MAX_M`
+/// for both `gate`/`up` (`[M, inter]`) and `down` (`[M, h]`) projections.
+///
+/// Used at model load time to preallocate the split-K workspace once before any
+/// CUDA graph capture or eager decode step executes.
+pub fn max_w4a4_decode_sk3_workspace_bytes(sm_count: u32, h: u32, inter: u32) -> Result<usize> {
+    let split_k_gu = default_w4a4_decode_split_k(sm_count, h);
+    let split_k_down = default_w4a4_decode_split_k(sm_count, inter);
+    let plan_gu = plan_w4a4_decode_sk3(W4A4_DECODE_SK3_MAX_M, inter, h, split_k_gu)?;
+    let plan_down = plan_w4a4_decode_sk3(W4A4_DECODE_SK3_MAX_M, h, inter, split_k_down)?;
+    Ok(plan_gu.workspace_bytes.max(plan_down.workspace_bytes))
 }
 
 /// Select the deterministic default `split_k` factor from hardware SM count
@@ -426,16 +553,25 @@ pub fn w4a4_decode_sk3_ffn_preflight_ok(
             && w.weight_scale_2.is_finite()
             && w.weight_scale_2 > 0.0
     };
-    let bf16_buf_ok = |p: DevicePtr| !p.is_null() && p.0.is_multiple_of(2);
     nvfp4_quantize_k.0 != 0
         && act_mul.0 != 0
         && weight_ok(gate_proj)
         && weight_ok(up_proj)
         && weight_ok(down_proj)
-        && bf16_buf_ok(input)
-        && bf16_buf_ok(gate_out)
-        && bf16_buf_ok(up_out)
-        && bf16_buf_ok(output)
+        && w4a4_decode_sk3_runtime_buffers_ok(input, gate_out, up_out, output)
+}
+
+/// Pre-launch pointer and 2B BF16 alignment check for runtime FFN activation
+/// and output arena pointers on a load-time-prepared SK3 layer.
+#[must_use]
+pub fn w4a4_decode_sk3_runtime_buffers_ok(
+    input: DevicePtr,
+    gate_out: DevicePtr,
+    up_out: DevicePtr,
+    output: DevicePtr,
+) -> bool {
+    let bf16_buf_ok = |p: DevicePtr| !p.is_null() && p.0.is_multiple_of(2);
+    bf16_buf_ok(input) && bf16_buf_ok(gate_out) && bf16_buf_ok(up_out) && bf16_buf_ok(output)
 }
 
 /// Pre-launch pointer and alignment check for NVFP4 activation scratch
