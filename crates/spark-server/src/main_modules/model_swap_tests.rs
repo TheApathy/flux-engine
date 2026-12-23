@@ -505,6 +505,27 @@ fn reconcile_switch_profile_strips_conflicting_dflash_and_batched_k5_gates() {
 }
 
 #[test]
+fn deepseek_switch_checks_batch_before_accepting() {
+    use clap::Parser as _;
+
+    let mut config = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+    config.model_type = "deepseek_v41".into();
+    let mut args = crate::cli::ServeArgs::parse_from(["serve", "local-model"]);
+    for batch in [1, 16] {
+        args.max_batch_size = batch;
+        super::preflight_switch_model_gates(&config, &args, |_| None).unwrap();
+    }
+    for batch in [0, 17, 256] {
+        args.max_batch_size = batch;
+        let err = super::preflight_switch_model_gates(&config, &args, |_| None).unwrap_err();
+        assert!(err.to_string().contains("--max-batch-size"), "{err:#}");
+    }
+    config.model_type = "qwen3_next".into();
+    args.max_batch_size = 17;
+    super::preflight_switch_model_gates(&config, &args, |_| None).unwrap();
+}
+
+#[test]
 fn preflight_switch_model_gates_catches_qwen4_concurrency_and_glm53_speculation() {
     use clap::Parser as _;
 
@@ -568,6 +589,20 @@ fn preflight_switch_model_gates_catches_qwen4_concurrency_and_glm53_speculation(
     let glm_plain = crate::cli::ServeArgs::parse_from(["serve", "/models/GLM-5.3-Flash-FQ4"]);
     super::preflight_switch_model_gates(&glm_cfg, &glm_plain, |_| None)
         .expect("GLM-5.3 target-only switch passes preflight");
+}
+
+#[test]
+fn deepseek_rejects_invalid_prospective_chunk_before_switch() {
+    use clap::Parser as _;
+    let mut config = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+    config.model_type = "deepseek_v41".into();
+    let args = crate::cli::ServeArgs::parse_from(["serve", "local-model", "--max-batch-size", "2"]);
+    for (chunk, valid) in [("0", false), ("8192", true), ("8193", false)] {
+        let result = super::preflight_switch_model_gates(&config, &args, |key| {
+            (key == "ATLAS_DSV41_CHUNK").then(|| chunk.to_owned())
+        });
+        assert_eq!(result.is_ok(), valid, "{chunk}: {result:?}");
+    }
 }
 
 #[test]

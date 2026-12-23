@@ -83,6 +83,9 @@ class KernelContract:
     entry_spill_ceilings: tuple[tuple[str, int, int, int], ...] = ()
     l2_discard_entries: tuple[str, ...] = ()
     required_ptx_entries: tuple[str, ...] = ()
+    # Minimum per-entry `bar.warp.sync` counts (e.g. >= 2 enforcing WAR pre-copy +
+    # RAW post-copy warp barriers around SMEM staging loops under sm_121a ITS).
+    min_warp_barriers_entries: tuple[tuple[str, int], ...] = ()
 
 
 CRITICAL_KERNELS: tuple[KernelContract, ...] = (
@@ -644,6 +647,16 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "tans_bf16_dequant_bf16",
             "tans_bf16_gemv_bf16",
             "tans_bf16_gemv_fp32out",
+            "tans_bf16_gemv_bf16_mtile4",
+            "tans_bf16_gemv_dual_bf16",
+            "tans_bf16_gemv_silu_input_bf16",
+        ),
+        min_warp_barriers_entries=(
+            ("tans_bf16_gemv_bf16", 4),
+            ("tans_bf16_gemv_fp32out", 4),
+            ("tans_bf16_gemv_bf16_mtile4", 8),
+            ("tans_bf16_gemv_dual_bf16", 16),
+            ("tans_bf16_gemv_silu_input_bf16", 8),
         ),
     ),
     # Lossless unquantized GPU tANS-FP8 ("DFloat6-tANS") dequant + fused GEMV kernels:
@@ -654,6 +667,10 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "tans_fp8_dequant_fp8",
             "tans_fp8_gemv_bf16",
             "tans_fp8_gemv_fp32out",
+        ),
+        min_warp_barriers_entries=(
+            ("tans_fp8_gemv_bf16", 2),
+            ("tans_fp8_gemv_fp32out", 2),
         ),
     ),
     # Wave 3A Book-of-Proof zero-spill kernels:
@@ -688,6 +705,7 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "dyadic_bf16_stage2_exact_fp32",
             "dyadic_bf16_reconstruct_exact",
         ),
+        min_warp_barriers_entries=(("dyadic_bf16_stage0_gemv_fp32", 8),),
     ),
     # Wave 4A Book-of-Proof zero-spill kernels:
     # - FQ15 Complement-Quotient Subset-Tree LUT + Inclusion-Exclusion Power-Set LUT GEMV (49,024 B smem)
@@ -708,6 +726,8 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
             "lmhead_collect_witness_set_fp32",
             "voronoi_bf16_dequant_rows",
             "voronoi_bf16_decode_rows_gemv_fp32",
+            "lmhead_compute_hidden_seg_l2_upper_bf16",
+            "lmhead_collect_witness_set_segmented_soa_fp32",
         ),
     ),
     # Wave 5D Book-of-Proof zero-spill kernel:
@@ -732,6 +752,7 @@ DISCARD_L2_PTX_RE = re.compile(
     r"^\s*(?:@!?%p\d+\s+)?discard\.global\.L2\b",
     re.MULTILINE,
 )
+WARP_BARRIER_PTX_RE = re.compile(r"\bbar\.warp\.sync\b")
 CCTL_RML2_SASS_RE = re.compile(r"\bCCTL\.E\.RML2\b")
 ODD_DESC_UR_SASS_RE = re.compile(r"\bdesc\[UR\d*[13579]\]")
 PTXAS_ENTRY_RE = re.compile(r"Compiling entry function '([^']+)'")
@@ -1271,6 +1292,17 @@ def _verify_single_kernel(contract: KernelContract, tmpdir: Path) -> KernelIsaPr
                 f"{rel}:{fn_name}: expected >0 discard.global.L2 instructions in PTX, found 0!"
             )
         total_l2_ptx += hits
+
+    # Scoped per-entry PTX warp-barrier checks (WAR + RAW barrier pairs under sm_121a ITS)
+    for fn_name, min_barriers in contract.min_warp_barriers_entries:
+        if fn_name not in ptx_entries:
+            raise AssertionError(f"{rel}: warp-barrier target `{fn_name}` missing from PTX!")
+        hits = len(WARP_BARRIER_PTX_RE.findall(ptx_entries[fn_name]))
+        if hits < min_barriers:
+            raise AssertionError(
+                f"{rel}:{fn_name}: expected >={min_barriers} bar.warp.sync instructions in PTX "
+                f"(WAR+RAW SMEM staging barriers), found {hits}!"
+            )
 
     # 2. Assemble sm_121a CUBIN via `ptxas -arch=sm_121a -O3 -v` (verbatim `build.rs` pipeline)
     ptxas_cmd = [

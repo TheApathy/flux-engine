@@ -102,10 +102,19 @@ impl EymSpikeScratch {
         // Resolve kernels before allocating so missing PTX never leaks VRAM.
         let vt_proj_k = gpu.kernel(EYM_SPIKE_KERNEL_MODULE, EYM_SPIKE_VT_PROJ_KERNEL)?;
         let u_add_k = gpu.kernel(EYM_SPIKE_KERNEL_MODULE, EYM_SPIKE_U_ADD_KERNEL)?;
+        ensure!(
+            vt_proj_k.0 != 0 && u_add_k.0 != 0,
+            "EYM spike kernels resolved to null KernelHandle(0)"
+        );
         let tmp_r = gpu.alloc(bytes)?;
         ensure!(
             !tmp_r.is_null(),
             "EYM spike scratch allocation returned NULL"
+        );
+        ensure!(
+            tmp_r.0.is_multiple_of(F32_BYTES as u64),
+            "EYM spike scratch tmp_r ({:#x}) is not 4-byte aligned",
+            tmp_r.0
         );
 
         Ok(Self {
@@ -526,6 +535,49 @@ impl EymSpikeSidecar {
         Ok(Some(*entry))
     }
 
+    /// Take exclusive ownership of a projection's EYM spike weights by `prefix`, removing
+    /// the entry from the sidecar so unclaimed entries can later be freed via
+    /// [`Self::free_unclaimed`] without leaking UMA/VRAM or double-freeing claimed weights.
+    ///
+    /// # Errors
+    /// Returns an error (leaving the entry untouched) if a matching entry exists whose
+    /// `(n, k)` disagrees with `(expected_n, expected_k)`.
+    pub fn claim_for_module(
+        &mut self,
+        prefix: &str,
+        expected_n: usize,
+        expected_k: usize,
+    ) -> Result<Option<EymSpikeWeights>> {
+        let Some(matched_key) = self.lookup_prefix(prefix).map(|(k, _)| k.to_owned()) else {
+            return Ok(None);
+        };
+        let entry = self.entries[&matched_key];
+        ensure!(
+            entry.n == expected_n && entry.k == expected_k,
+            "EYM spike shape mismatch for {prefix:?} (matched {matched_key:?} in {}): got [N={}, K={}, R={}], expected [N={expected_n}, K={expected_k}]",
+            self.source_path.display(),
+            entry.n,
+            entry.k,
+            entry.rank,
+        );
+        Ok(self.entries.remove(&matched_key))
+    }
+
+    /// Free GPU device buffers for every sidecar entry that was never claimed by a layer.
+    ///
+    /// Prevents multi-hundred-MiB UMA leaks when a sidecar contains entries for projections
+    /// not wired into the active model (e.g. `q/k/v/gate/up` entries when only `o_proj`/`down_proj`
+    /// consume spikes).
+    pub fn free_unclaimed(mut self, gpu: &dyn GpuBackend) -> usize {
+        let mut freed_modules = 0usize;
+        for (_, weights) in self.entries.drain() {
+            let _ = gpu.free(weights.u);
+            let _ = gpu.free(weights.vt);
+            freed_modules += 1;
+        }
+        freed_modules
+    }
+
     fn lookup_prefix(&self, prefix: &str) -> Option<(&str, &EymSpikeWeights)> {
         if let Some((k, v)) = self.entries.get_key_value(prefix) {
             return Some((k.as_str(), v));
@@ -636,6 +688,18 @@ fn validate_spike_call(
     ensure!(
         !tmp_r_f32.is_null(),
         "EYM spike scratch tmp_r_f32 pointer is NULL"
+    );
+    ensure!(
+        x_bf16.0.is_multiple_of(BF16_BYTES as u64)
+            && y_bf16.0.is_multiple_of(BF16_BYTES as u64)
+            && spike.u.0.is_multiple_of(BF16_BYTES as u64)
+            && spike.vt.0.is_multiple_of(BF16_BYTES as u64),
+        "EYM spike BF16 pointers must be 2-byte aligned"
+    );
+    ensure!(
+        tmp_r_f32.0.is_multiple_of(F32_BYTES as u64),
+        "EYM spike scratch tmp_r_f32 pointer ({:#x}) must be 4-byte aligned",
+        tmp_r_f32.0
     );
     Ok(())
 }
@@ -1425,6 +1489,86 @@ mod tests {
             0,
             "failed upload must free prior allocations"
         );
+        assert_eq!(gpu.invalid_free_count(), 0);
+    }
+
+    #[test]
+    fn claim_for_module_and_free_unclaimed_reclaims_unused_uma_and_validates_alignment() {
+        let gpu = MockGpuBackend::new();
+        let st = TempSafetensors::write(&[
+            (
+                "model.layers.0.self_attn.o_proj.eym_u",
+                "BF16",
+                &[4, 2],
+                bf16_bytes(&[0.25; 8]),
+            ),
+            (
+                "model.layers.0.self_attn.o_proj.eym_vt",
+                "BF16",
+                &[2, 4],
+                bf16_bytes(&[0.5; 8]),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.eym_u",
+                "BF16",
+                &[4, 2],
+                bf16_bytes(&[0.1; 8]),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.eym_vt",
+                "BF16",
+                &[2, 4],
+                bf16_bytes(&[0.2; 8]),
+            ),
+        ]);
+
+        let mut sidecar = EymSpikeSidecar::load_from_path(&st.path, &gpu).expect("load");
+        assert_eq!(gpu.alloc_count(), 4);
+
+        let claimed = sidecar
+            .claim_for_module("layers.0.self_attn.o_proj", 4, 4)
+            .expect("claim o_proj")
+            .expect("present");
+        // Second claim of the same module returns None (ownership transferred).
+        assert!(
+            sidecar
+                .claim_for_module("layers.0.self_attn.o_proj", 4, 4)
+                .expect("second claim")
+                .is_none()
+        );
+        let freed = sidecar.free_unclaimed(&gpu);
+        assert_eq!(freed, 1, "unclaimed q_proj must be freed");
+        assert_eq!(
+            gpu.alloc_count(),
+            2,
+            "only claimed o_proj (u + vt) should remain allocated"
+        );
+
+        // Misaligned BF16 / FP32 pointers must fail closed before kernel launch.
+        assert!(
+            validate_spike_call(
+                DevicePtr(0x1001),
+                DevicePtr(0x2000),
+                &claimed,
+                DevicePtr(0x3000),
+                1
+            )
+            .is_err()
+        );
+        assert!(
+            validate_spike_call(
+                DevicePtr(0x1000),
+                DevicePtr(0x2000),
+                &claimed,
+                DevicePtr(0x3002),
+                1
+            )
+            .is_err()
+        );
+
+        gpu.free(claimed.u).expect("free u");
+        gpu.free(claimed.vt).expect("free vt");
+        assert_eq!(gpu.alloc_count(), 0);
         assert_eq!(gpu.invalid_free_count(), 0);
     }
 }

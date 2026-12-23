@@ -609,7 +609,10 @@ mod tests {
         EYM_SPIKE_KERNEL_MODULE, EYM_SPIKE_U_ADD_KERNEL, EYM_SPIKE_VT_PROJ_KERNEL, EymSpikeScratch,
         EymSpikeWeights,
     };
-    use crate::weight_map::tans_lossless::TANS_BF16_GEMV_BF16_KERNEL;
+    use crate::weight_map::tans_lossless::{
+        TANS_BF16_GEMV_BF16_KERNEL, TANS_BF16_GEMV_BF16_MTILE4_KERNEL,
+        TANS_BF16_GEMV_DUAL_BF16_KERNEL,
+    };
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum RecordedArg {
@@ -1420,7 +1423,10 @@ mod tests {
             assert_eq!(gpu.inner.invalid_free_count(), 0);
             assert!(layer.has_tans_bf16());
             assert!(layer.has_tans_bf16_prefill());
-            assert!(!layer.can_forward_kgamma());
+            // Only a loader selects cuBLASLt; a directly built layer must stay on `gpu` kernels.
+            assert!(!layer.tans_scratch_cublas);
+            assert!(layer.can_forward_kgamma());
+            assert!(layer.exact_kgamma_applicable(4));
             assert!(!layer.wide_kgamma_ready(64));
             // Raw BF16 pointers were actually freed from the backend.
             assert!(gpu.inner.read_alloc(gate_w.weight).is_none());
@@ -1516,20 +1522,72 @@ mod tests {
             assert_eq!(prefill_launches[8].module, EYM_SPIKE_KERNEL_MODULE);
             assert_eq!(prefill_launches[8].func_name, EYM_SPIKE_U_ADD_KERNEL);
 
-            // Bandwidth-bound small batch via forward_prefill (M = 2 <= 3): stays on fused GEMV!
+            // Bandwidth-bound small batch via forward_prefill (M = 2 <= 3): stays on fused GEMV
+            // (dual gate+up + gelu_mul + mtile4 down + 2 EYM = 5 launches).
             layer
                 .forward_prefill(input, 2, &ctx, 43)
                 .expect("tans gemv prefill m=2");
             let small_m_launches = gpu.take_launches();
-            assert_eq!(small_m_launches.len(), 6);
-            assert_eq!(small_m_launches[0].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(small_m_launches[0].grid[1], 2);
-            assert_eq!(small_m_launches[1].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(small_m_launches[2].func_name, "gelu_mul");
-            assert_eq!(small_m_launches[3].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(small_m_launches[3].grid[1], 2);
-            assert_eq!(small_m_launches[4].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
-            assert_eq!(small_m_launches[5].func_name, EYM_SPIKE_U_ADD_KERNEL);
+            assert_eq!(small_m_launches.len(), 5);
+            assert_eq!(
+                small_m_launches[0].func_name,
+                TANS_BF16_GEMV_DUAL_BF16_KERNEL
+            );
+            assert_eq!(small_m_launches[0].grid, [16, 1, 2]);
+            assert_eq!(small_m_launches[1].func_name, "gelu_mul");
+            assert_eq!(
+                small_m_launches[2].func_name,
+                TANS_BF16_GEMV_BF16_MTILE4_KERNEL
+            );
+            assert_eq!(small_m_launches[2].grid, [8, 1, 1]);
+            assert_eq!(small_m_launches[3].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
+            assert_eq!(small_m_launches[4].func_name, EYM_SPIKE_U_ADD_KERNEL);
+        }
+
+        // Case 4: `compress_bf16_weights_to_tans_releasing_with` frees newly uploaded tANS buffers
+        // when `release_raw` fails (L1 zero-leak rollback).
+        {
+            let gpu = RecordingGpu::new();
+            let mut layer = DenseFfnLayer::new_with_activation(
+                DenseFfnWeights {
+                    gate_proj: QuantizedWeight::null(),
+                    up_proj: QuantizedWeight::null(),
+                    down_proj: QuantizedWeight::null(),
+                },
+                FfnActivation::SiLU,
+                &gpu,
+            )
+            .expect("layer");
+            let gate_w = upload_bf16(&gpu, 21, cfg.intermediate_size, cfg.hidden_size);
+            let up_w = upload_bf16(&gpu, 22, cfg.intermediate_size, cfg.hidden_size);
+            let down_w = upload_bf16(&gpu, 23, cfg.hidden_size, cfg.intermediate_size);
+            layer.set_bf16_weights(gate_w, up_w, down_w);
+            let scratch = Arc::new(
+                LosslessPrefillScratch::for_max_bf16_shape(
+                    &gpu,
+                    cfg.intermediate_size,
+                    cfg.hidden_size,
+                )
+                .expect("scratch"),
+            );
+            let allocs_before = gpu.inner.alloc_count();
+            let err = layer
+                .compress_bf16_weights_to_tans_releasing_with(
+                    &gpu,
+                    cfg.hidden_size,
+                    cfg.intermediate_size,
+                    scratch,
+                    |_raw| anyhow::bail!("simulated release_consumed_alias failure"),
+                )
+                .expect_err("release_raw failure must fail closed");
+            assert!(err.to_string().contains("simulated release_consumed_alias"));
+            assert_eq!(
+                gpu.inner.alloc_count(),
+                allocs_before,
+                "newly allocated tANS buffers must be freed on release_raw failure"
+            );
+            assert_eq!(gpu.inner.invalid_free_count(), 0);
+            assert!(!layer.has_tans_bf16());
         }
     }
 }

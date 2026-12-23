@@ -458,6 +458,9 @@ impl Dsv41Model {
                 threads,
             )?
         };
+        // Take ownership of `V41Forward::load` GPU buffers immediately so any failure during
+        // DSpark loading, seed allocation, or spine NVFP4 quantization frees them cleanly (`K7`).
+        fwd.own_allocations(shared.clone());
         kernels_owned.mxfp8_scratch = fwd.scratch.mxfp8_scratch;
         let kernels = &kernels_owned;
         let ops = Ops {
@@ -498,7 +501,6 @@ impl Dsv41Model {
                 }
             );
         }
-        fwd.own_allocations(shared.clone());
         fwd.vision = load_vision(store, model_dir, dims.hidden, &shared)?;
         // Build shared 16 KB QTIP LUT4096 once (preferring direct `qtip_lut4096_f16.bin` over
         // `qtip_lut256_f16.bin`) and isolate backbone vs MTP LUTs if MTP ships a distinct local LUT

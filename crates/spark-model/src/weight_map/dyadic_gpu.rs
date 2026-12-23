@@ -252,6 +252,29 @@ fn validate_dyadic_layout(layout: &DyadicSeriesGpuTileLayout) -> Result<(u32, u3
         prev = off;
     }
 
+    let max_nb = super::tans_lossless::tans_table_max_nb(&layout.tans_table);
+    for rt in 0..num_row_tiles {
+        let r_len = (layout.rows - rt * TANS_BF16_TILE_ROWS).min(TANS_BF16_TILE_ROWS);
+        for kt in 0..num_k_tiles {
+            let tile_idx = rt * num_k_tiles + kt;
+            let start = usize::try_from(layout.tile_offsets[tile_idx])
+                .context("Dyadic-BF16 tile start offset exceeds usize")?;
+            let end = usize::try_from(layout.tile_offsets[tile_idx + 1])
+                .context("Dyadic-BF16 tile end offset exceeds usize")?;
+            let k_len = (layout.cols - kt * TANS_BF16_TILE_K).min(TANS_BF16_TILE_K);
+            let lane_len = r_len * (k_len / TANS_WARP_LANES);
+            super::tans_lossless::validate_tans_warp_tile_header_and_bounds(
+                &layout.exp_blob[start..end],
+                &layout.tans_table,
+                max_nb,
+                lane_len,
+                TANS_TAIL_PAD_BYTES,
+                "Dyadic-BF16",
+                tile_idx,
+            )?;
+        }
+    }
+
     Ok((n_u32, k_u32, elems, raw_bf16_bytes))
 }
 
@@ -605,17 +628,17 @@ impl DyadicBf16GpuWeight {
             "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} batch size M must be > 0"
         );
         ensure!(
-            !input.is_null(),
-            "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} input pointer is NULL"
+            !input.is_null() && input.0.is_multiple_of(16),
+            "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} input pointer must be non-null and 16-byte aligned"
         );
         ensure!(
-            !output_fp32.is_null(),
-            "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} output pointer is NULL"
+            !output_fp32.is_null() && output_fp32.0.is_multiple_of(F32_BYTES as u64),
+            "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} output pointer must be non-null and 4-byte aligned"
         );
         if let Some(cache_ptr) = out_exp_cache {
             ensure!(
-                !cache_ptr.is_null(),
-                "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} out_exp_cache is Some(DevicePtr::NULL); pass None to omit caching"
+                !cache_ptr.is_null() && cache_ptr.0.is_multiple_of(8),
+                "{DYADIC_BF16_STAGE0_GEMV_FP32_KERNEL} out_exp_cache must be non-null and 8-byte aligned; pass None to omit caching"
             );
         }
         let (n_u32, k_u32) = self.validate_device_state()?;
@@ -715,16 +738,16 @@ impl DyadicBf16GpuWeight {
             "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} batch size M must be > 0"
         );
         ensure!(
-            !input.is_null(),
-            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} input pointer is NULL"
+            !input.is_null() && input.0.is_multiple_of(16),
+            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} input pointer must be non-null and 16-byte aligned"
         );
         ensure!(
-            !exp_cache.is_null(),
-            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} exp_cache pointer is NULL"
+            !exp_cache.is_null() && exp_cache.0.is_multiple_of(8),
+            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} exp_cache pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !y_inout_fp32.is_null(),
-            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} y_inout pointer is NULL"
+            !y_inout_fp32.is_null() && y_inout_fp32.0.is_multiple_of(F32_BYTES as u64),
+            "{DYADIC_BF16_STAGE1_REFINE_FP32_KERNEL} y_inout pointer must be non-null and 4-byte aligned"
         );
         let (n_u32, k_u32) = self.validate_device_state()?;
 
@@ -826,16 +849,16 @@ impl DyadicBf16GpuWeight {
             "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} batch size M must be > 0"
         );
         ensure!(
-            !input.is_null(),
-            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} input pointer is NULL"
+            !input.is_null() && input.0.is_multiple_of(16),
+            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} input pointer must be non-null and 16-byte aligned"
         );
         ensure!(
-            !exp_cache.is_null(),
-            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} exp_cache pointer is NULL"
+            !exp_cache.is_null() && exp_cache.0.is_multiple_of(8),
+            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} exp_cache pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !y_inout_fp32.is_null(),
-            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} y_inout pointer is NULL"
+            !y_inout_fp32.is_null() && y_inout_fp32.0.is_multiple_of(F32_BYTES as u64),
+            "{DYADIC_BF16_STAGE2_EXACT_FP32_KERNEL} y_inout pointer must be non-null and 4-byte aligned"
         );
         let (n_u32, k_u32) = self.validate_device_state()?;
 
@@ -1023,8 +1046,8 @@ impl DyadicBf16GpuWeight {
             "{DYADIC_BF16_RECONSTRUCT_KERNEL} called with null KernelHandle(0)"
         );
         ensure!(
-            !out_bf16.is_null(),
-            "{DYADIC_BF16_RECONSTRUCT_KERNEL} output pointer is NULL"
+            !out_bf16.is_null() && out_bf16.0.is_multiple_of(16),
+            "{DYADIC_BF16_RECONSTRUCT_KERNEL} output pointer must be non-null and 16-byte aligned"
         );
         let (n_u32, k_u32) = self.validate_device_state()?;
         let num_row_tiles = n_u32.div_ceil(DYADIC_TILE_ROWS_U32);
@@ -1125,16 +1148,16 @@ impl DyadicBf16GpuWeight {
             "Dyadic-BF16 m2_packed pointer is NULL"
         );
         ensure!(
-            !self.exp_blob.is_null(),
-            "Dyadic-BF16 exp_blob pointer is NULL"
+            !self.exp_blob.is_null() && self.exp_blob.0.is_multiple_of(4),
+            "Dyadic-BF16 exp_blob pointer must be non-null and 4-byte aligned"
         );
         ensure!(
-            !self.tile_offsets.is_null(),
-            "Dyadic-BF16 tile_offsets pointer is NULL"
+            !self.tile_offsets.is_null() && self.tile_offsets.0.is_multiple_of(8),
+            "Dyadic-BF16 tile_offsets pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !self.decode_table.is_null(),
-            "Dyadic-BF16 decode_table pointer is NULL"
+            !self.decode_table.is_null() && self.decode_table.0.is_multiple_of(4),
+            "Dyadic-BF16 decode_table pointer must be non-null and 4-byte aligned"
         );
         Ok((n_u32, k_u32))
     }
@@ -1927,5 +1950,101 @@ mod tests {
         }
         assert_eq!(gpu.inner.alloc_count(), 0);
         assert_eq!(gpu.inner.invalid_free_count(), 0);
+    }
+
+    #[test]
+    fn dyadic_rejects_crafted_tile_headers_and_misaligned_pointers() {
+        let gpu = RecordingGpu::new();
+        let bits = make_synthetic_bf16(0xD1AD, 4 * 2048);
+        let valid = DyadicSeriesBf16Matrix::encode_bf16(&bits, 4, 2048)
+            .expect("valid dyadic matrix")
+            .to_gpu_tile_layout()
+            .expect("valid dyadic layout");
+
+        // 1. Tile shorter than 128-byte header (V8).
+        let mut short_tile = valid.clone();
+        short_tile.exp_blob = vec![0u8; 64 + TANS_TAIL_PAD_BYTES];
+        short_tile.tile_offsets = vec![0, 64];
+        assert!(
+            DyadicBf16GpuWeight::upload_from_layout(&gpu, &short_tile).is_err(),
+            "Dyadic tile shorter than 128B header must fail closed"
+        );
+
+        // 2. Out-of-bounds lane_offset=65535 (V8).
+        let mut bad_off = valid.clone();
+        bad_off.exp_blob[64 + 62..64 + 64].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(
+            DyadicBf16GpuWeight::upload_from_layout(&gpu, &bad_off).is_err(),
+            "Dyadic lane_offset=65535 must fail closed"
+        );
+
+        // 3. Adversarial lane-31 SMEM/tile overread (V8).
+        let mut overread = valid.clone();
+        let tile_end = overread.tile_offsets[1] as usize;
+        let payload_len = u16::try_from(tile_end - 128).expect("payload_len u16");
+        overread.exp_blob[64 + 62..64 + 64].copy_from_slice(&payload_len.to_le_bytes());
+        assert!(
+            DyadicBf16GpuWeight::upload_from_layout(&gpu, &overread).is_err(),
+            "Dyadic adversarial lane-31 bitstream overrunning SMEM/tile limit must fail closed"
+        );
+
+        // 4. Misaligned input / exp_cache / output / out_bf16 pointers fail closed (V7).
+        let w = DyadicBf16GpuWeight::upload_from_layout(&gpu, &valid).expect("upload valid dyadic");
+        let kernels = DyadicBf16Kernels::resolve(&gpu).expect("resolve dyadic kernels");
+        let input = gpu.alloc(2048 * BF16_BYTES + 16).expect("input");
+        let out_fp32 = gpu.alloc(4 * F32_BYTES + 16).expect("out_fp32");
+        let exp_cache = gpu.alloc(4 * 2048 + 16).expect("exp_cache");
+        let out_bf16 = gpu.alloc(4 * 2048 * BF16_BYTES + 16).expect("out_bf16");
+
+        assert!(
+            w.gemv_stage0_fp32_batched(
+                &gpu,
+                kernels.stage0_gemv_fp32,
+                input.offset(8),
+                out_fp32,
+                Some(exp_cache),
+                1,
+                0,
+            )
+            .is_err(),
+            "unaligned uint4 input pointer on stage0 must fail closed"
+        );
+        assert!(
+            w.gemv_stage0_fp32_batched(
+                &gpu,
+                kernels.stage0_gemv_fp32,
+                input,
+                out_fp32,
+                Some(exp_cache.offset(4)),
+                1,
+                0,
+            )
+            .is_err(),
+            "unaligned uint2 exp_cache pointer on stage0 must fail closed"
+        );
+        assert!(
+            w.refine_stage1_fp32_batched(
+                &gpu,
+                kernels.stage1_refine_fp32,
+                input,
+                exp_cache,
+                out_fp32.offset(2),
+                1,
+                0,
+            )
+            .is_err(),
+            "unaligned fp32 output pointer on stage1 must fail closed"
+        );
+        assert!(
+            w.reconstruct_exact_bf16(&gpu, kernels.reconstruct_exact, out_bf16.offset(8), 0)
+                .is_err(),
+            "unaligned uint4 out_bf16 pointer on reconstruct must fail closed"
+        );
+        assert!(gpu.take_launches().is_empty());
+
+        w.free(&gpu).expect("free w");
+        for ptr in [input, out_fp32, exp_cache, out_bf16] {
+            gpu.free(ptr).expect("free io");
+        }
     }
 }

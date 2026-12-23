@@ -116,7 +116,22 @@ fn preflight_model_config(args: &cli::ServeArgs) -> Result<atlas_core::config::M
 }
 
 fn preflight_kernel_target(args: &cli::ServeArgs) -> Result<String> {
-    Ok(preflight_model_config(args)?.model_type)
+    let config = preflight_model_config(args)?;
+    validate_switch_batch(&config.model_type, args.max_batch_size)?;
+    Ok(config.model_type)
+}
+
+/// A successful exec destroys the old server even if the new loader later
+/// refuses the batch. Check the same bound before acceptance and explicit unload.
+pub(super) fn validate_switch_batch(model_type: &str, batch: usize) -> Result<()> {
+    if model_type == "deepseek_v41" {
+        let limit = spark_model::model::dsv41::DSV41_MAX_BATCH_SIZE;
+        anyhow::ensure!(
+            (1..=limit).contains(&batch),
+            "DeepSeek-V4.1 --max-batch-size {batch} is outside 1..={limit}"
+        );
+    }
+    Ok(())
 }
 
 fn host_bound_listener(host: &ModelHost) -> Option<(String, u16)> {
@@ -868,6 +883,7 @@ fn preflight_switch_model_gates(
     args: &cli::ServeArgs,
     effective_env: impl Fn(&str) -> Option<String>,
 ) -> Result<()> {
+    validate_switch_batch(&config.model_type, args.max_batch_size)?;
     anyhow::ensure!(
         !args.qwen4_qsa || config.is_qwen4_exp(),
         "--qwen4-qsa requires a qwen4_exp checkpoint"
@@ -876,6 +892,9 @@ fn preflight_switch_model_gates(
         !(config.is_qwen4_exp() && args.max_seq_len > 2048 && !args.qwen4_qsa),
         "Qwen4 contexts above 2048 require --qwen4-qsa; dense fallback is intentionally capped"
     );
+    if config.model_type == "deepseek_v41" {
+        spark_model::factory::parse_dsv41_chunk(effective_env("ATLAS_DSV41_CHUNK").as_deref())?;
+    }
     if config.is_qwen4_exp() {
         let batched_k5 = spark_model::layers::qwen4_verify_lanes::parse_batched_k5_selector(
             effective_env("ATLAS_QWEN4_BATCHED_K5").as_deref(),

@@ -2,7 +2,7 @@
 
 //! Speculative K-gamma / multi-sequence batched verification forward passes for `DenseFfnLayer`.
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use spark_runtime::gpu::DevicePtr;
 
 use super::layer::{DenseFfnLayer, FfnActivation};
@@ -527,6 +527,17 @@ impl DenseFfnLayer {
         rows: u32,
         stream: u64,
     ) -> Result<()> {
+        if let Some(ref tans_w) = self.tans_bf16_weights {
+            if self.tans_bf16_gemv_k.0 != 0 {
+                let _ = self.forward_tans_bf16_rows(input, rows as usize, tans_w, ctx, stream)?;
+                return Ok(());
+            }
+            if self.bf16_weights.is_none() {
+                bail!(
+                    "DenseFfnLayer has tANS-BF16 weights without raw BF16 fallback, but tans_bf16_gemv_bf16 kernel is not loaded (rows={rows})"
+                );
+            }
+        }
         let h = ctx.config.hidden_size as u32;
         let inter = ctx.config.intermediate_size as u32;
         let gate_out = ctx.buffers.expert_gate_out();
@@ -957,11 +968,29 @@ impl DenseFfnLayer {
     ) -> Result<()> {
         let det_batch = crate::layers::deterministic_batch::deterministic_batch_policy()?;
         debug_assert!(
-            n > 1 || self.decode_tc_parity_route() || ops::w4a4_decode_sk3_enabled(),
+            n > 1
+                || self.has_tans_bf16()
+                || self.decode_tc_parity_route()
+                || ops::w4a4_decode_sk3_enabled(),
             "forward_kgamma is for batched verify; use forward() at n=1"
         );
         let h = ctx.config.hidden_size as u32;
         let inter = ctx.config.intermediate_size as u32;
+
+        // Lossless tANS-BF16 batched decode / verify dispatch (`M_TILE=4` fused dual + SiLU-down).
+        // Per-row FP32 accumulation order is bit-exact with single-token `forward()`, so this also
+        // satisfies `ATLAS_DETERMINISTIC_BATCH=1` without falling back to serial per-row launches.
+        if let Some(ref tans_w) = self.tans_bf16_weights {
+            if self.tans_bf16_gemv_k.0 != 0 {
+                let _ = self.forward_tans_bf16_rows(input, n as usize, tans_w, ctx, stream)?;
+                return Ok(());
+            }
+            if self.bf16_weights.is_none() {
+                bail!(
+                    "DenseFfnLayer has tANS-BF16 weights without raw BF16 fallback, but tans_bf16_gemv_bf16 kernel is not loaded (rows={n})"
+                );
+            }
+        }
 
         // Decode/verify-only Hadamard-64 QTIP dense FFN sidecar (`M <= 64`).
         if !det_batch.is_enabled()
@@ -1691,6 +1720,7 @@ impl DenseFfnLayer {
             && exact_ffn_auto_kgamma_applicable(
                 rows,
                 self.bf16_weights.is_none()
+                    && self.tans_bf16_weights.is_none()
                     && !self.has_w3_gemm()
                     && self.activation == FfnActivation::SiLU,
             )
@@ -1707,6 +1737,7 @@ impl DenseFfnLayer {
             || rows < crate::layers::TC_VERIFY_MIN_ROWS as u32
             || rows > FFN_KGAMMA_WIDE_MAX_ROWS
             || self.bf16_weights.is_some()
+            || self.tans_bf16_weights.is_some()
             || self.has_w3_gemm()
             || self.activation != FfnActivation::SiLU
         {
@@ -1731,10 +1762,14 @@ impl DenseFfnLayer {
     /// explicit `ATLAS_FFN_KGAMMA_M16=1` opt-in.
     ///
     /// On GB10 (`<= 64` SMs) this is strictly the exact W4+SiLU dispatcher for
-    /// `rows in 2..=32`. On `> 64`-SM GPUs (unless `ATLAS_FFN_TC=0`) this also
-    /// admits `rows in 4..=256` when the transposed tensor-core FFN kernels are
-    /// ready so `M = 4, 8, 16, 32, 64` never fall back to per-token loops.
+    /// `rows in 2..=32` (plus lossless `tANS-BF16` for `rows in 1..=32`). On
+    /// `> 64`-SM GPUs (unless `ATLAS_FFN_TC=0`) this also admits `rows in 4..=256`
+    /// when the transposed tensor-core FFN kernels are ready so `M = 4, 8, 16, 32, 64`
+    /// never fall back to per-token loops.
     pub fn exact_kgamma_applicable(&self, rows: u32) -> bool {
+        if self.has_tans_bf16() && (1..=32).contains(&rows) {
+            return true;
+        }
         if self.qtip_sidecar.is_some()
             && self.down_proj_eym.is_none()
             && self.activation == FfnActivation::SiLU

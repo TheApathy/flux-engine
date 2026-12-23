@@ -63,6 +63,9 @@ const FLXP_PREAMBLE_BYTES: usize = 72;
 /// Streaming read/write chunk size for SHA-256 hashing and pack assembly (`64 KiB`).
 const STREAM_CHUNK_BYTES: usize = 64 * 1024;
 
+/// Largest buffer [`ProgressivePackManifest::verify_archive`] holds while re-reading payloads.
+const VERIFY_CHUNK_BYTES: usize = 1024 * 1024;
+
 /// Default NVMe Plane-1 LRU cache budget when `ATLAS_PROGRESSIVE_EXACT=nvme` omits cache size (`2 GiB`).
 const DEFAULT_NVME_CACHE_MIB: usize = 2048;
 
@@ -534,6 +537,49 @@ impl ProgressivePackManifest {
             .with_context(|| format!("failed to open FLXP01 archive {}", path.display()))?;
         Self::from_file(&file)
             .with_context(|| format!("failed to parse FLXP01 manifest {}", path.display()))
+    }
+
+    /// Authenticate the whole archive (manifest plus every Plane-0 and Plane-1 payload)
+    /// without keeping any payload in memory.
+    ///
+    /// Use this to check an archive. [`ProgressiveWeightStore::open`] is for serving from it and
+    /// keeps the payloads resident, which on a unified-memory host costs the size of the archive.
+    ///
+    /// # Errors
+    /// Fails for anything [`Self::open`] rejects, for an unreadable payload, and for a payload
+    /// whose SHA-256 differs from the manifest.
+    pub fn verify_archive(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open FLXP01 archive {}", path.display()))?;
+        let manifest = Self::from_file(&file)
+            .with_context(|| format!("failed to parse FLXP01 manifest {}", path.display()))?;
+        let reader = PositionalFileReader::new(file);
+        let mut buf = vec![0u8; VERIFY_CHUNK_BYTES];
+        for entry in manifest.entries() {
+            for (plane, offset, len, sha256) in [
+                (
+                    "plane0",
+                    entry.plane0_offset,
+                    entry.plane0_len,
+                    &entry.plane0_sha256,
+                ),
+                (
+                    "plane1",
+                    entry.plane1_offset,
+                    entry.plane1_len,
+                    &entry.plane1_sha256,
+                ),
+            ] {
+                let actual = hash_blob(&reader, &mut buf, offset, len).with_context(|| {
+                    format!(
+                        "failed to read FLXP01 tensor '{}' {plane} ({len} bytes at offset {offset})",
+                        entry.name
+                    )
+                })?;
+                ensure_blob_sha256(&entry.name, plane, &actual, sha256)?;
+            }
+        }
+        Ok(manifest)
     }
 
     fn from_file(file: &File) -> Result<Self> {
@@ -1810,12 +1856,48 @@ fn read_and_verify_blob(
             "failed to read FLXP01 tensor '{tensor_name}' {plane_name} ({len} bytes at offset {offset})"
         )
     })?;
-    let actual_sha256 = sha256_bytes(&buf);
+    ensure_blob_sha256(
+        tensor_name,
+        plane_name,
+        &sha256_bytes(&buf),
+        expected_sha256,
+    )?;
+    Ok(buf)
+}
+
+fn ensure_blob_sha256(
+    tensor_name: &str,
+    plane_name: &str,
+    actual: &[u8; 32],
+    expected: &[u8; 32],
+) -> Result<()> {
     ensure!(
-        actual_sha256 == *expected_sha256,
+        actual == expected,
         "FLXP01 tensor '{tensor_name}' {plane_name} SHA-256 mismatch (corrupt or tampered archive)"
     );
-    Ok(buf)
+    Ok(())
+}
+
+/// SHA-256 of `len` bytes at `offset`, read through `buf` one piece at a time.
+fn hash_blob(
+    reader: &PositionalFileReader,
+    buf: &mut [u8],
+    offset: u64,
+    len: u64,
+) -> Result<[u8; 32]> {
+    ensure!(!buf.is_empty(), "hash_blob needs a non-empty buffer");
+    let mut ctx = DigestContext::new(&SHA256);
+    let mut done = 0u64;
+    while done < len {
+        let piece = usize::try_from(len - done).map_or(buf.len(), |left| left.min(buf.len()));
+        let at = offset
+            .checked_add(done)
+            .context("FLXP01 payload offset overflows u64")?;
+        reader.read_exact_at(&mut buf[..piece], at)?;
+        ctx.update(&buf[..piece]);
+        done += piece as u64;
+    }
+    Ok(digest_to_array(ctx.finish().as_ref()))
 }
 
 fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -2384,6 +2466,80 @@ mod tests {
         assert_eq!(u.lru_hits, 0);
         assert_eq!(u.cached_bytes_current, 0);
         assert_eq!(u.cache_evictions, 0);
+    }
+
+    fn flip_bit(path: &Path, offset: u64) {
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+        let mut byte = [0u8; 1];
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.read_exact(&mut byte).unwrap();
+        file.seek(SeekFrom::Start(offset)).unwrap();
+        file.write_all(&[byte[0] ^ 0x01]).unwrap();
+    }
+
+    #[test]
+    fn hash_blob_matches_whole_buffer_digest_for_any_piece_size() {
+        let tmp = TempPackDir::new("hash-blob");
+        let path = tmp.path("blob");
+        let data = deterministic_blob(9, 1000);
+        std::fs::write(&path, &data).unwrap();
+        let reader = PositionalFileReader::new(File::open(&path).unwrap());
+        for piece in [1, 7, 499, 500, 501, 4096] {
+            let mut buf = vec![0u8; piece];
+            for (offset, len) in [(0usize, 1000usize), (0, 500), (250, 750), (1000, 0)] {
+                assert_eq!(
+                    hash_blob(&reader, &mut buf, offset as u64, len as u64).unwrap(),
+                    sha256_bytes(&data[offset..offset + len]),
+                    "piece={piece} offset={offset} len={len}"
+                );
+            }
+        }
+        assert!(hash_blob(&reader, &mut [0u8; 64], 900, 101).is_err());
+    }
+
+    #[test]
+    fn verify_archive_checks_every_byte_of_both_planes() {
+        let tmp = TempPackDir::new("verify-archive");
+        let path = tmp.path("verify.flxp01");
+        // Plane-1 spans several read pieces, so a flip in the last one proves the loop finishes.
+        let mut writer = ProgressivePackWriter::create(&path).unwrap();
+        for (name, seed) in [("t_a", 1), ("t_b", 3)] {
+            let p0 = deterministic_blob(seed, 128);
+            let p1 = deterministic_blob(seed + 1, 2 * VERIFY_CHUNK_BYTES + 5);
+            writer
+                .append_tensor(ProgressiveTensorSpec::dense(name, 16, 16, None), &p0, &p1)
+                .unwrap();
+        }
+        let written = writer.finish().unwrap();
+        let verified = ProgressivePackManifest::verify_archive(&path).unwrap();
+        assert_eq!(verified.manifest_sha256(), written.manifest_sha256());
+        assert_eq!(verified.len(), 2);
+
+        for name in ["t_a", "t_b"] {
+            let entry = written.get(name).unwrap();
+            for (plane, offset) in [
+                ("plane0", entry.plane0_offset),
+                ("plane0", entry.plane0_offset + entry.plane0_len - 1),
+                ("plane1", entry.plane1_offset),
+                ("plane1", entry.plane1_offset + VERIFY_CHUNK_BYTES as u64),
+                ("plane1", entry.plane1_offset + entry.plane1_len - 1),
+            ] {
+                flip_bit(&path, offset);
+                let err = ProgressivePackManifest::verify_archive(&path)
+                    .expect_err("a flipped payload bit must be refused");
+                let msg = format!("{err:#}");
+                assert!(
+                    msg.contains(&format!("'{name}' {plane} SHA-256 mismatch")),
+                    "{msg}"
+                );
+                flip_bit(&path, offset);
+            }
+        }
+        ProgressivePackManifest::verify_archive(&path).unwrap();
     }
 
     #[test]

@@ -732,6 +732,9 @@ struct QtipQwen4Kernels {
     buckets_from_offsets: KernelHandle,
     reduce_slots8_bf16: KernelHandle,
     reduce_slots8_blend_bf16: KernelHandle,
+    /// Optional 0-SMEM/0-barrier `gatepre` twin (`qwen4_qtip_reduce_slots8_blend_gatepre_bf16`)
+    /// consuming precomputed `[rows]` FP32 shared-expert gate scalars from `upmix_roof`.
+    reduce_slots8_blend_gatepre_bf16: KernelHandle,
     /// Indexed by `[bits_idx (0..7 for bits_x2=4..=10)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
     stage1_small: [[KernelHandle; 4]; 7],
     /// Indexed by `[bits_idx (0..7 for bits_x2=4..=10)][mt_idx (0..4 for M_TILE=8,16,24,32)]`.
@@ -1175,6 +1178,11 @@ pub(crate) fn ensure_qtip_runtime_ready(
         buckets_from_offsets: req("qwen4_qtip_buckets_from_offsets")?,
         reduce_slots8_bf16: req("qwen4_qtip_reduce_slots8_bf16")?,
         reduce_slots8_blend_bf16: req("qwen4_qtip_reduce_slots8_blend_bf16")?,
+        reduce_slots8_blend_gatepre_bf16: crate::layers::try_kernel(
+            gpu,
+            "qwen4_qtip_moe",
+            "qwen4_qtip_reduce_slots8_blend_gatepre_bf16",
+        ),
         stage1_small,
         stage2_small,
         stage1_pf64_8w,
@@ -2113,7 +2121,107 @@ impl MoeLayer {
         }
         Ok(())
     }
+}
 
+/// Explicit default-OFF opt-in switch for QTIP prefill precomputed shared-expert gate blend (`W8-2`).
+///
+/// Separate from `ATLAS_QWEN4_PREFILL_MHC_GATEPRE` so existing recipes that already enable
+/// `MHC_GATEPRE=1` on QTIP prefill (e.g. `recipes/flux-qwen4-35b-qtip-bf16dense.env`) do not
+/// silently change numerics (`hc_fast_sigmoid_tanh` vs `1 / (1 + __expf(-v))` and reduction order).
+pub(crate) const QTIP_PREFILL_GATEPRE_SELECTOR: &str = "ATLAS_QWEN4_QTIP_PREFILL_GATEPRE";
+
+/// Strictly parse [`QTIP_PREFILL_GATEPRE_SELECTOR`] from an optional OS string (default OFF,
+/// fail-closed on non-UTF-8 or unknown tokens).
+pub(crate) fn parse_qtip_prefill_gatepre_os(raw: Option<&std::ffi::OsStr>) -> Result<bool> {
+    let Some(os_val) = raw else {
+        return Ok(false);
+    };
+    let s = os_val.to_str().ok_or_else(|| {
+        anyhow::anyhow!("{QTIP_PREFILL_GATEPRE_SELECTOR}: environment value must be valid UTF-8")
+    })?;
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "0" | "off" | "false" => Ok(false),
+        "1" | "on" | "true" => Ok(true),
+        other => anyhow::bail!(
+            "{QTIP_PREFILL_GATEPRE_SELECTOR}: unknown value {other:?} (expected 0, 1, off, on, false, true)"
+        ),
+    }
+}
+
+/// Process-wide cached opt-in state for [`QTIP_PREFILL_GATEPRE_SELECTOR`] (default OFF).
+pub(crate) fn qtip_prefill_gatepre_enabled() -> Result<bool> {
+    static ENABLED: OnceLock<std::result::Result<bool, String>> = OnceLock::new();
+    ENABLED
+        .get_or_init(|| {
+            let raw = std::env::var_os(QTIP_PREFILL_GATEPRE_SELECTOR);
+            parse_qtip_prefill_gatepre_os(raw.as_deref()).map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
+/// Shared-expert blend mode fused into [`MoeLayer::forward_qtip_prefill_chunked`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum QtipPrefillSharedBlend {
+    /// Do not fuse shared-expert blend into QTIP slot reduction.
+    None,
+    /// Fuse 8-slot reduction + inline `sigmoid(dot(normed, gate_w)) * shared_down`.
+    InlineGate {
+        shared_down: DevicePtr,
+        gate_w: DevicePtr,
+    },
+    /// Fuse 8-slot reduction + precomputed `gate_scalars[tok] * shared_down` (`W8-2`,
+    /// zero DRAM re-read of `normed`, falling back to `InlineGate` if the `gatepre` kernel
+    /// handle is absent on the compiled target).
+    PrecomputedGate {
+        shared_down: DevicePtr,
+        gate_scalars: DevicePtr,
+        fallback_gate_w: DevicePtr,
+    },
+}
+
+impl QtipPrefillSharedBlend {
+    /// Construct the strongest valid fused blend mode for `(shared_down, gate_w, gate_scalars)`.
+    #[inline]
+    #[must_use]
+    pub(crate) fn from_gate(
+        shared_down: DevicePtr,
+        gate_w: DevicePtr,
+        gate_scalars: Option<DevicePtr>,
+    ) -> Self {
+        match gate_scalars {
+            Some(gs) if !gs.is_null() && gs.0.is_multiple_of(4) => Self::PrecomputedGate {
+                shared_down,
+                gate_scalars: gs,
+                fallback_gate_w: gate_w,
+            },
+            _ => Self::InlineGate {
+                shared_down,
+                gate_w,
+            },
+        }
+    }
+
+    /// Returns `true` when QTIP slot reduction fuses the shared-expert blend.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn is_fused(self) -> bool {
+        !matches!(self, Self::None)
+    }
+
+    /// Returns `true` iff `PrecomputedGate` can launch `reduce_slots8_blend_gatepre_bf16`.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn uses_gatepre_kernel(self, gatepre_kernel: KernelHandle) -> bool {
+        matches!(self, Self::PrecomputedGate { .. }) && gatepre_kernel.0 != 0
+    }
+}
+
+impl MoeLayer {
     /// Chunked prefill routed-MoE dispatch for arbitrary `rows` (`M > 8192`, e.g. `16K+`
     /// wide prefill chunks) writing reduced `[rows, H]` BF16 routed output directly into
     /// `output` in `<= cap`-row slices so `expert_down_out` and QTIP scratch never overflow.
@@ -2129,7 +2237,7 @@ impl MoeLayer {
         indices_dev: DevicePtr,
         weights_dev: DevicePtr,
         output: DevicePtr,
-        shared_blend: Option<(DevicePtr, DevicePtr)>,
+        shared_blend: QtipPrefillSharedBlend,
         rows: usize,
         ctx: &ForwardContext,
         stream: u64,
@@ -2216,26 +2324,64 @@ impl MoeLayer {
                 stream,
             )?;
 
-            if let Some((shared_down, gate_w)) = shared_blend {
-                let shared_slice = shared_down.offset(off * h * 2);
-                KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_blend_bf16)
-                    .grid([chunk as u32, 1, 1])
-                    .block([256, 1, 1])
-                    .arg_ptr(slot_out_bf16)
-                    .arg_ptr(shared_slice)
-                    .arg_ptr(in_slice)
-                    .arg_ptr(gate_w)
-                    .arg_ptr(out_slice)
-                    .arg_i32(chunk as i32)
-                    .launch(stream)?;
-            } else {
-                KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
-                    .grid([chunk as u32, 1, 1])
-                    .block([256, 1, 1])
-                    .arg_ptr(slot_out_bf16)
-                    .arg_ptr(out_slice)
-                    .arg_i32(chunk as i32)
-                    .launch(stream)?;
+            match shared_blend {
+                QtipPrefillSharedBlend::PrecomputedGate {
+                    shared_down,
+                    gate_scalars,
+                    ..
+                } if shared_blend
+                    .uses_gatepre_kernel(rt.kernels.reduce_slots8_blend_gatepre_bf16) =>
+                {
+                    let shared_slice = shared_down.offset(off * h * 2);
+                    let gate_scalars_slice = gate_scalars.offset(off * 4);
+                    KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_blend_gatepre_bf16)
+                        .grid([chunk as u32, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(slot_out_bf16)
+                        .arg_ptr(shared_slice)
+                        .arg_ptr(gate_scalars_slice)
+                        .arg_ptr(out_slice)
+                        .arg_i32(chunk as i32)
+                        .launch(stream)?;
+                    static GATEPRE_LOGGED: AtomicBool = AtomicBool::new(false);
+                    if !GATEPRE_LOGGED.swap(true, Ordering::Relaxed) {
+                        tracing::info!(
+                            "QWEN4_QTIP_PREFILL_GATEPRE_ENGAGED layer={} rows={rows} chunk={chunk} H={}",
+                            qtip.layer_idx,
+                            qtip.hidden_size
+                        );
+                    }
+                }
+                QtipPrefillSharedBlend::InlineGate {
+                    shared_down,
+                    gate_w,
+                }
+                | QtipPrefillSharedBlend::PrecomputedGate {
+                    shared_down,
+                    fallback_gate_w: gate_w,
+                    ..
+                } => {
+                    let shared_slice = shared_down.offset(off * h * 2);
+                    KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_blend_bf16)
+                        .grid([chunk as u32, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(slot_out_bf16)
+                        .arg_ptr(shared_slice)
+                        .arg_ptr(in_slice)
+                        .arg_ptr(gate_w)
+                        .arg_ptr(out_slice)
+                        .arg_i32(chunk as i32)
+                        .launch(stream)?;
+                }
+                QtipPrefillSharedBlend::None => {
+                    KernelLaunch::new(ctx.gpu, rt.kernels.reduce_slots8_bf16)
+                        .grid([chunk as u32, 1, 1])
+                        .block([256, 1, 1])
+                        .arg_ptr(slot_out_bf16)
+                        .arg_ptr(out_slice)
+                        .arg_i32(chunk as i32)
+                        .launch(stream)?;
+                }
             }
             Self::maybe_add_centroid_w2(qtip, &rt, out_slice, chunk, ctx.gpu, stream)?;
 
@@ -2243,14 +2389,18 @@ impl MoeLayer {
         }
 
         if !QTIP_PREFILL_RECEIPT_LOGGED.swap(true, Ordering::Relaxed) {
-            tracing::info!(
-                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode={} chunk_cap={cap} experts={} H={} I={} w13_bx2={} w2_bx2={}",
-                qtip.layer_idx,
-                if shared_blend.is_some() {
+            let mode_label =
+                if shared_blend.uses_gatepre_kernel(rt.kernels.reduce_slots8_blend_gatepre_bf16) {
+                    "fused_reduce_blend_gatepre_pf64"
+                } else if shared_blend.is_fused() {
                     "fused_reduce_blend_pf64"
                 } else {
                     "chunked_pf64_8w"
-                },
+                };
+            tracing::info!(
+                "QWEN4_QTIP_PREFILL_ENGAGED layer={} rows={rows} mode={} chunk_cap={cap} experts={} H={} I={} w13_bx2={} w2_bx2={}",
+                qtip.layer_idx,
+                mode_label,
                 qtip.num_experts,
                 qtip.hidden_size,
                 qtip.inter_size,
@@ -3014,5 +3164,73 @@ mod tests {
         )
         .expect("try_bennett_tc_grouped_proj should not error on no-op");
         assert!(!launched);
+    }
+
+    #[test]
+    fn qtip_prefill_shared_blend_selects_gatepre_and_falls_back_cleanly() {
+        let shared = DevicePtr(0x1000);
+        let gate_w = DevicePtr(0x2000);
+        let gs = DevicePtr(0x3000);
+        let k_ok = KernelHandle(99);
+        let k_null = KernelHandle(0);
+
+        let pre = QtipPrefillSharedBlend::from_gate(shared, gate_w, Some(gs));
+        assert!(pre.is_fused());
+        assert!(pre.uses_gatepre_kernel(k_ok));
+        assert!(!pre.uses_gatepre_kernel(k_null));
+
+        // Unaligned or null gate_scalars fall back to InlineGate cleanly.
+        let bad_align = QtipPrefillSharedBlend::from_gate(shared, gate_w, Some(DevicePtr(0x3002)));
+        assert_eq!(
+            bad_align,
+            QtipPrefillSharedBlend::InlineGate {
+                shared_down: shared,
+                gate_w,
+            }
+        );
+        let null_gs = QtipPrefillSharedBlend::from_gate(shared, gate_w, Some(DevicePtr::NULL));
+        assert_eq!(
+            null_gs,
+            QtipPrefillSharedBlend::InlineGate {
+                shared_down: shared,
+                gate_w,
+            }
+        );
+        let absent = QtipPrefillSharedBlend::from_gate(shared, gate_w, None);
+        assert_eq!(
+            absent,
+            QtipPrefillSharedBlend::InlineGate {
+                shared_down: shared,
+                gate_w,
+            }
+        );
+        assert!(!QtipPrefillSharedBlend::None.is_fused());
+        assert!(!QtipPrefillSharedBlend::None.uses_gatepre_kernel(k_ok));
+    }
+
+    #[test]
+    fn qtip_prefill_gatepre_policy_defaults_off_and_fails_closed() {
+        use std::ffi::OsStr;
+
+        assert!(!parse_qtip_prefill_gatepre_os(None).unwrap());
+        for off in ["", "0", "off", "FALSE", " off "] {
+            assert!(!parse_qtip_prefill_gatepre_os(Some(OsStr::new(off))).unwrap());
+        }
+        for on in ["1", "on", "TRUE", " 1 "] {
+            assert!(parse_qtip_prefill_gatepre_os(Some(OsStr::new(on))).unwrap());
+        }
+        for bad in ["2", "yes", "gatepre", "bogus"] {
+            assert!(
+                parse_qtip_prefill_gatepre_os(Some(OsStr::new(bad))).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let err = parse_qtip_prefill_gatepre_os(Some(OsStr::from_bytes(&[0xFF, 0xFE])))
+                .expect_err("non-UTF-8 ATLAS_QWEN4_QTIP_PREFILL_GATEPRE must fail closed");
+            assert!(err.to_string().contains("valid UTF-8"));
+        }
     }
 }

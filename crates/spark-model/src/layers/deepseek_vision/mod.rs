@@ -244,15 +244,23 @@ impl DeepSeekVisionEncoder {
 
     /// Synchronizes the default stream and frees the lazily allocated scratch arena
     /// if resident. Subsequent `forward*` calls transparently reallocate it.
+    ///
+    /// Fails closed on synchronization failure: if `synchronize` returns an error,
+    /// in-flight GPU kernels may still reference `live.arena`, so the arena is
+    /// deliberately leaked rather than freed to prevent a GPU use-after-free.
     pub fn release_scratch(&self, gpu: &dyn GpuBackend) -> Result<()> {
         let mut slot = self.arena_slot.lock();
         let Some(live) = slot.take() else {
             return Ok(());
         };
-        let sync_res = gpu.synchronize(gpu.default_stream());
-        let free_res = gpu.free(live.arena);
-        sync_res?;
-        free_res
+        if let Err(e) = gpu.synchronize(gpu.default_stream()) {
+            tracing::warn!(
+                "DeepSeekVisionEncoder release_scratch sync failed ({e:#}); leaking scratch arena {:#x} to avoid GPU UAF",
+                live.arena.0
+            );
+            return Err(e);
+        }
+        gpu.free(live.arena)
     }
 
     /// Explicit teardown for owners retaining the backend. The checkpoint's
@@ -273,10 +281,18 @@ impl Drop for DeepSeekVisionEncoder {
             return;
         };
         if let Err(e) = owner.bind_to_thread() {
-            tracing::warn!("DeepSeekVisionEncoder drop bind_to_thread failed: {e}");
+            tracing::warn!(
+                "DeepSeekVisionEncoder drop bind_to_thread failed ({e:#}); leaking scratch arena {:#x} to avoid GPU UAF",
+                live.arena.0
+            );
+            return;
         }
         if let Err(e) = owner.synchronize(owner.default_stream()) {
-            tracing::warn!("DeepSeekVisionEncoder drop sync failed: {e}");
+            tracing::warn!(
+                "DeepSeekVisionEncoder drop sync failed ({e:#}); leaking scratch arena {:#x} to avoid GPU UAF",
+                live.arena.0
+            );
+            return;
         }
         if let Err(e) = owner.free(live.arena) {
             tracing::warn!(
@@ -284,5 +300,209 @@ impl Drop for DeepSeekVisionEncoder {
                 live.arena.0
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod release_tests {
+    use super::*;
+    use parking_lot::Mutex;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    struct FailSyncGpu {
+        inner: MockGpuBackend,
+        fail_bind: AtomicBool,
+        fail_sync: AtomicBool,
+        free_calls: AtomicUsize,
+    }
+
+    impl FailSyncGpu {
+        fn new(fail_bind: bool, fail_sync: bool) -> Self {
+            Self {
+                inner: MockGpuBackend::new(),
+                fail_bind: AtomicBool::new(fail_bind),
+                fail_sync: AtomicBool::new(fail_sync),
+                free_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl GpuBackend for FailSyncGpu {
+        fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+            self.inner.alloc(bytes)
+        }
+        fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+            self.inner.alloc_managed(bytes)
+        }
+        fn free(&self, ptr: DevicePtr) -> Result<()> {
+            self.free_calls.fetch_add(1, Ordering::Relaxed);
+            self.inner.free(ptr)
+        }
+        fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+            self.inner.copy_h2d(src, dst)
+        }
+        fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+            self.inner.copy_d2h(src, dst)
+        }
+        fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+            self.inner.copy_d2d(src, dst, bytes)
+        }
+        fn copy_d2d_async(
+            &self,
+            src: DevicePtr,
+            dst: DevicePtr,
+            bytes: usize,
+            stream: u64,
+        ) -> Result<()> {
+            self.inner.copy_d2d_async(src, dst, bytes, stream)
+        }
+        fn kernel(&self, module: &str, name: &str) -> Result<KernelHandle> {
+            self.inner.kernel(module, name)
+        }
+        fn launch(
+            &self,
+            kernel: KernelHandle,
+            grid: [u32; 3],
+            block: [u32; 3],
+            shared_mem: u32,
+            stream: u64,
+            args: &mut [*mut std::ffi::c_void],
+        ) -> Result<()> {
+            self.inner
+                .launch(kernel, grid, block, shared_mem, stream, args)
+        }
+        fn synchronize(&self, stream: u64) -> Result<()> {
+            if self.fail_sync.load(Ordering::Relaxed) {
+                anyhow::bail!("injected synchronize failure");
+            }
+            self.inner.synchronize(stream)
+        }
+        fn default_stream(&self) -> u64 {
+            self.inner.default_stream()
+        }
+        fn bind_to_thread(&self) -> Result<()> {
+            if self.fail_bind.load(Ordering::Relaxed) {
+                anyhow::bail!("injected bind_to_thread failure");
+            }
+            self.inner.bind_to_thread()
+        }
+        fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+            self.inner.memset(ptr, value, bytes)
+        }
+        fn memset_async(&self, ptr: DevicePtr, value: u8, bytes: usize, stream: u64) -> Result<()> {
+            self.inner.memset_async(ptr, value, bytes, stream)
+        }
+        fn total_memory(&self) -> Result<usize> {
+            self.inner.total_memory()
+        }
+        fn free_memory(&self) -> Result<usize> {
+            self.inner.free_memory()
+        }
+    }
+
+    fn dummy_encoder_with_arena(
+        owner: Option<Arc<dyn GpuBackend>>,
+        arena: DevicePtr,
+    ) -> DeepSeekVisionEncoder {
+        let geometry = Geometry::new(1024, 2816, 16, 14, 3, 16, 5120).expect("geometry");
+        let scratch = Scratch {
+            pixels: arena,
+            hidden: arena,
+            norm: arena,
+            qkv: arena,
+            query: arena,
+            key: arena,
+            value: arena,
+            attention: arena,
+            wide: arena,
+            scores: arena,
+            probs: arena,
+            angles: arena,
+            output: arena,
+        };
+        let zero_lin = weights::Linear {
+            weight: DevicePtr::NULL,
+            bias: DevicePtr::NULL,
+            n: 0,
+            k: 0,
+        };
+        let weights = Weights {
+            patch: zero_lin,
+            blocks: Vec::new(),
+            norm: DevicePtr::NULL,
+            align1: zero_lin,
+            align2: zero_lin,
+            special: [DevicePtr::NULL; 5],
+        };
+        let kernels = Kernels {
+            angles: KernelHandle(0),
+            linear: KernelHandle(0),
+            scores: KernelHandle(0),
+            attention_value: KernelHandle(0),
+            norm: KernelHandle(0),
+            add: KernelHandle(0),
+            swiglu: KernelHandle(0),
+            gelu: KernelHandle(0),
+            rope: KernelHandle(0),
+            softmax: KernelHandle(0),
+            unfold: KernelHandle(0),
+        };
+        DeepSeekVisionEncoder {
+            geometry,
+            weights,
+            kernels,
+            scratch_offsets: [0; 13],
+            scratch_bytes: 256,
+            arena_slot: Mutex::new(Some(ScratchArena { arena, scratch })),
+            owner,
+        }
+    }
+
+    #[test]
+    fn release_scratch_and_drop_leak_arena_on_failed_sync_or_bind_instead_of_uaf() {
+        // 1. release_scratch with failing synchronize must NOT free arena.
+        let gpu_fail_sync = FailSyncGpu::new(false, true);
+        let arena1 = gpu_fail_sync.alloc(256).expect("alloc 1");
+        let enc1 = dummy_encoder_with_arena(None, arena1);
+        assert!(enc1.release_scratch(&gpu_fail_sync).is_err());
+        assert_eq!(
+            gpu_fail_sync.free_calls.load(Ordering::Relaxed),
+            0,
+            "failed sync in release_scratch must leak arena rather than UAF"
+        );
+
+        // 2. Drop with failing bind_to_thread must NOT free arena.
+        let gpu_fail_bind = Arc::new(FailSyncGpu::new(true, false));
+        let arena2 = gpu_fail_bind.alloc(256).expect("alloc 2");
+        {
+            let _enc2 = dummy_encoder_with_arena(Some(gpu_fail_bind.clone()), arena2);
+        }
+        assert_eq!(
+            gpu_fail_bind.free_calls.load(Ordering::Relaxed),
+            0,
+            "failed bind_to_thread in Drop must leak arena rather than UAF"
+        );
+
+        // 3. Drop with failing synchronize must NOT free arena.
+        let gpu_drop_sync = Arc::new(FailSyncGpu::new(false, true));
+        let arena3 = gpu_drop_sync.alloc(256).expect("alloc 3");
+        {
+            let _enc3 = dummy_encoder_with_arena(Some(gpu_drop_sync.clone()), arena3);
+        }
+        assert_eq!(
+            gpu_drop_sync.free_calls.load(Ordering::Relaxed),
+            0,
+            "failed synchronize in Drop must leak arena rather than UAF"
+        );
+
+        // 4. Healthy Drop frees arena once.
+        let gpu_ok = Arc::new(FailSyncGpu::new(false, false));
+        let arena4 = gpu_ok.alloc(256).expect("alloc 4");
+        {
+            let _enc4 = dummy_encoder_with_arena(Some(gpu_ok.clone()), arena4);
+        }
+        assert_eq!(gpu_ok.free_calls.load(Ordering::Relaxed), 1);
     }
 }

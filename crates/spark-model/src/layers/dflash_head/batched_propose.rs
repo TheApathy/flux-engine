@@ -569,13 +569,17 @@ fn count_dedicated_rejection_q_sinks(
 ///
 /// Never assigns any slot in `0..configured_lanes` (which may hold live `shared_q`
 /// rows for active peer sequences outside the current batch) and never falls back
-/// to slot `0`. Returns `false` if dedicated sinks are exhausted so the caller can
+/// to slot `0`. Fails closed when `configured_lanes <= 1` or when any active batch
+/// slot already lies outside `0..configured_lanes`, mirroring
+/// [`count_dedicated_rejection_q_sinks`] and [`assign_padded_rejection_q_sinks`].
+/// Returns `false` if dedicated sinks are exhausted so the caller can
 /// fail closed out of probabilistic rejection mode.
 #[allow(clippy::too_many_arguments)]
 #[must_use]
 fn assign_active_rejection_q_sinks(
     actual_b: usize,
     needs_sink: &[bool; DFLASH_BATCH_MAX_SEQS],
+    active_slots: &[Option<usize>],
     configured_lanes: usize,
     total_q_slots: usize,
     slot_stride: usize,
@@ -587,7 +591,14 @@ fn assign_active_rejection_q_sinks(
     if !needs_sink.iter().take(actual_b).any(|&need| need) {
         return true;
     }
-    if slot_stride == 0 || actual_b > DFLASH_BATCH_MAX_SEQS {
+    if configured_lanes <= 1
+        || slot_stride == 0
+        || actual_b > DFLASH_BATCH_MAX_SEQS
+        || active_slots
+            .iter()
+            .take(actual_b)
+            .any(|slot| slot.is_some_and(|s| s >= configured_lanes))
+    {
         return false;
     }
     let cap = total_q_slots.min(DFLASH_BATCH_MAX_SEQS);
@@ -2120,6 +2131,7 @@ impl BlockDiffusionDraftHead {
             if !assign_active_rejection_q_sinks(
                 b,
                 &needs_sink,
+                &rejection_slots_buf[..b],
                 configured_lanes,
                 total_q_slots,
                 slot_stride,
@@ -6492,6 +6504,7 @@ mod tests {
         // Witness W_DF_NEEDS_SINK: configured_lanes = 4, total_q_slots = 4 (no dedicated sinks >= 4).
         let mut needs_sink = [false; DFLASH_BATCH_MAX_SEQS];
         needs_sink[1] = true;
+        let active_slots = [Some(0), None];
         let mut used_slots = [false; DFLASH_BATCH_MAX_SEQS];
         used_slots[0] = true;
         let mut q_row_bases = [0u32; DFLASH_BATCH_MAX_SEQS];
@@ -6499,6 +6512,7 @@ mod tests {
             !assign_active_rejection_q_sinks(
                 2,
                 &needs_sink,
+                &active_slots,
                 4,
                 4,
                 16,
@@ -6509,10 +6523,45 @@ mod tests {
             ),
             "must fail closed rather than assigning live slot in 0..4 or aliasing slot 0"
         );
+        // N1: configured_lanes <= 1 (unregistered/non-batched lane table) must fail closed even
+        // when total_q_slots > 1, because slots >= 1 may belong to concurrent peer sequences.
+        assert!(
+            !assign_active_rejection_q_sinks(
+                2,
+                &needs_sink,
+                &active_slots,
+                1,
+                8,
+                16,
+                8,
+                128,
+                &mut used_slots,
+                &mut q_row_bases,
+            ),
+            "configured_lanes <= 1 must fail closed rather than clobbering peer shared_q slots"
+        );
+        // Active batch slot >= configured_lanes must also fail closed.
+        let oob_active = [Some(4), None];
+        assert!(
+            !assign_active_rejection_q_sinks(
+                2,
+                &needs_sink,
+                &oob_active,
+                4,
+                8,
+                16,
+                8,
+                128,
+                &mut used_slots,
+                &mut q_row_bases,
+            ),
+            "active slot >= configured_lanes must fail closed"
+        );
         // When a dedicated sink slot >= configured_lanes exists, assign strictly >= configured_lanes.
         assert!(assign_active_rejection_q_sinks(
             2,
             &needs_sink,
+            &active_slots,
             4,
             5,
             16,

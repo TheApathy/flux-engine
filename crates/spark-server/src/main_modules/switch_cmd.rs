@@ -866,7 +866,7 @@ fn validate_target_and_serve_args(entry: &CatalogEntry, args: &SwitchArgs) -> Re
         .map_err(|err| anyhow::anyhow!("invalid switch arguments: {err}"))?;
     let crate::cli::Command::Serve(serve_args) = parsed.command;
     crate::cli::validate_serve_args(&serve_args).map_err(anyhow::Error::msg)?;
-    Ok(())
+    super::model_swap::validate_switch_batch(&entry.model_type, serve_args.max_batch_size)
 }
 
 /// Build the argv used when `flux-cli switch` launches `flux-cli serve` directly
@@ -1585,6 +1585,20 @@ mod tests {
 
     #[test]
     fn offload_first_fails_closed_on_invalid_kv_cache_dtype_without_unloading() {
+        assert_refused_before_unload("muse_glimmer", None, Some("bogus_dtype"), "kv-cache-dtype");
+    }
+
+    #[test]
+    fn offload_first_refuses_oversized_deepseek_batch_without_unloading() {
+        assert_refused_before_unload("deepseek_v41", Some(17), None, "max-batch-size");
+    }
+
+    fn assert_refused_before_unload(
+        model_type: &str,
+        batch: Option<usize>,
+        kv: Option<&str>,
+        expected: &str,
+    ) {
         use std::io::Read as _;
         use std::sync::Arc;
         use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -1614,7 +1628,7 @@ mod tests {
             path: PathBuf::from("/models/Target-Model"),
             serve_spec: "/models/Target-Model".to_string(),
             source: "local".to_string(),
-            model_type: "muse_glimmer".to_string(),
+            model_type: model_type.to_string(),
             architectures: vec![],
             quant: "nvfp4".to_string(),
             size_bytes: 20 * 1024 * 1024 * 1024,
@@ -1679,21 +1693,21 @@ mod tests {
             no_drafter: false,
             draft_model: None,
             max_seq_len: None,
-            max_batch_size: None,
-            kv_cache_dtype: Some("bogus_dtype".to_string()),
+            max_batch_size: batch,
+            kv_cache_dtype: kv.map(str::to_owned),
             no_wait: true,
             timeout: 10,
             delta_pack: None,
         };
 
-        let err =
-            run_switch(args).expect_err("invalid --kv-cache-dtype must fail closed before offload");
+        let result = run_switch(args);
         done.store(true, Ordering::Release);
         let _ = std::net::TcpStream::connect(("127.0.0.1", port));
         handle.join().expect("mock server thread");
 
+        let err = result.expect_err("invalid switch must fail before offload");
         assert!(
-            err.to_string().contains("kv-cache-dtype"),
+            err.to_string().contains(expected),
             "unexpected error: {err:#}"
         );
         assert_eq!(

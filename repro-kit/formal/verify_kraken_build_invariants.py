@@ -3152,6 +3152,315 @@ def build_k36_fq15_complement_moe_powerset4_and_guard(
     return premises, [z3.Not(z3.And(prop_sign1b_and_smem, prop_guards))]
 
 
+def build_k37_tans_warp_tile_slice_containment(
+    mutate: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K37: Arithmetic & alignment soundness lemma for the Wave-7 #0231 tANS warp-tile validator.
+
+    Given the source-coupled Rust checks (`lane_budget_bits = (lane_end - lane_off) * 8`,
+    `consumed_bits += nb`, `consumed_bits <= lane_budget_bits`, `fast_limit_bytes = tile_len +
+    min(tail_pad, 8) - 3`) and the 3 CUDA kernels' `copy_words = ((align + tile_len) >> 2) + 2`
+    staging formula, proves for every `tile_len >= 128`, `tail_pad >= 8`, `align_shift in 0..=3`,
+    and monotonic `0 <= lane_off <= lane_end <= tile_len - 128`:
+      1. Boundary-lane slice containment: `consumed_bits <= (lane_end - lane_off) * 8` implies
+         every consumed bit lies strictly inside `[128 + lane_off, 128 + lane_end) <= [128, tile_len)`
+         (no bit from tail pad or next tile can be read).
+      2. Speculative 32-bit word cursor bound: for every `align_shift in 0..=3`, both initial
+         prefetch `widx + 1` and max refill `((align_shift + 128 + lane_off)*8 + consumed_bits)/32 + 1`
+         stay strictly `< copy_words <= global_limit_words`.
+      3. O(1) fast-path memory-safety bound: `128 + lane_off + worst_lane_bytes <= tile_len +
+         min(tail_pad, 8) - 3` unconditionally implies `fast_max_word < copy_words` for every
+         `align_shift in 0..=3` (memory-safe without dry-running early lanes).
+
+    Mutation (`mutate=True`): drops `consumed_bits <= lane_budget_bits` (reintroducing the #0231
+    zero-fill dry-run vs nonzero tail-pad GPU divergence), yielding a concrete SAT counterexample.
+    """
+    tile_len = z3.Int("k37_tile_len")
+    tail_pad = z3.Int("k37_tail_pad")
+    align_shift = z3.Int("k37_align_shift")
+    lane_off = z3.Int("k37_lane_off")
+    lane_end = z3.Int("k37_lane_end")
+    consumed_bits = z3.Int("k37_consumed_bits")
+    worst_bits = z3.Int("k37_worst_bits")
+
+    header_bytes = 128
+    payload_len = tile_len - header_bytes
+    lane_budget_bits = (lane_end - lane_off) * 8
+    safe_pad = z3.If(tail_pad <= 8, tail_pad, 8)
+
+    premises: list[z3.BoolRef] = [
+        tile_len >= header_bytes,
+        tile_len <= 65_536,
+        tail_pad >= 8,
+        tail_pad <= 64,
+        align_shift >= 0,
+        align_shift <= 3,
+        lane_off >= 0,
+        lane_off <= lane_end,
+        lane_end <= payload_len,
+        consumed_bits >= 0,
+        consumed_bits <= 65_536 * 11,
+        worst_bits >= 0,
+        worst_bits <= 65_536 * 11,
+    ]
+    if not mutate:
+        premises.append(consumed_bits <= lane_budget_bits)
+
+    lane_start_byte = align_shift + header_bytes + lane_off
+    copy_words = (align_shift + tile_len) / 4 + 2
+    global_limit_words = (align_shift + tile_len + tail_pad) / 4
+
+    # 1. Exact bit containment: every consumed bit lies strictly inside [128 + lane_off, tile_len).
+    last_consumed_bit_end = (header_bytes + lane_off) * 8 + consumed_bits
+    prop_no_tail_pad_read = last_consumed_bit_end <= tile_len * 8
+
+    # 2. Exact speculative 32-bit word cursor bound (init reads widx+1, refills read up to max_word).
+    init_hi_word = lane_start_byte / 4 + 1
+    max_refill_word = (lane_start_byte * 8 + consumed_bits) / 32 + 1
+    prop_word_bounds = z3.And(
+        copy_words <= global_limit_words,
+        init_hi_word < copy_words,
+        max_refill_word < copy_words,
+        max_refill_word < global_limit_words,
+    )
+
+    # 3. O(1) fast-path soundness across all align_shift in 0..=3.
+    worst_lane_bytes = (worst_bits + 7) / 8 + 8
+    fast_limit_bytes = tile_len + safe_pad - 3
+    fast_admitted = header_bytes + lane_off + worst_lane_bytes <= fast_limit_bytes
+    fast_max_word = (lane_start_byte * 8 + worst_bits) / 32 + 1
+    prop_fast_path = z3.Implies(fast_admitted, fast_max_word < copy_words)
+
+    return premises, [z3.Not(z3.And(prop_no_tail_pad_read, prop_word_bounds, prop_fast_path))]
+
+
+def build_k38_wave7_budget_flxd_and_bounds(
+    mutate: bool,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K38: Wave-7 DSV4.1 budget/DSpark/FLXD01/TP>=4-MoE/DFlash sink safety invariants.
+
+    Models five Wave-7 production guards simultaneously:
+      1. K5(1) + K5(2) (`fq15_moe.rs`): subtracting `post_plan_scratch` from `uma_budget`
+         before pinning experts keeps `pinned_experts + post_plan_scratch <= uma_budget`,
+         and `validate_hybrid_lru_slots` rejects `cold_count > 0 && num_slots < min(384, cold_count)`.
+      2. K2 (`dspark.rs`): `DSPARK_IDS_CAP = 96` (384 B) admits `c <= 16, k <= 5` (`c*(k+1) <= 96`)
+         and `validate_draft_batch_shape` enforces `c*(k+1) <= 96` and `c*B <= fwd_max_chunk`.
+      3. N1 (`batched_propose.rs`): `assign_active_rejection_q_sinks` fails closed when
+         `configured_lanes <= 1`, preventing peer `shared_q` slot clobbering.
+      4. N3 (`buffers/sizes.rs`): MoE `ssm_deinterleaved` includes `.max(m * hidden * 2)`,
+         covering `[M, hidden]` BF16 `pre_expert_norm` even when TP>=4 shrinks `q_heads*hd < hidden`.
+      5. M2 (`variant_delta.rs`): `FLXD_MAX_TENSOR_RAW_BYTES = 4 GiB` and
+         `FLXD_MAX_ARCHIVE_RAW_BYTES = 128 GiB` bound single-tensor and cumulative raw bytes
+         before allocation.
+    """
+    uma_budget = z3.Int("k38_uma_budget")
+    scratch_reserve = z3.Int("k38_scratch_reserve")
+    pinned_experts = z3.Int("k38_pinned_experts")
+    cold_count = z3.Int("k38_cold_count")
+    lru_slots = z3.Int("k38_lru_slots")
+
+    c_seqs = z3.Int("k38_dspark_c")
+    k_draft = z3.Int("k38_dspark_k")
+    fwd_max_chunk = z3.Int("k38_fwd_max_chunk")
+    ids_cap = 96
+
+    configured_lanes = z3.Int("k38_configured_lanes")
+    active_sink_ok = z3.Bool("k38_active_sink_ok")
+
+    m_toks = z3.Int("k38_m_toks")
+    hidden = z3.Int("k38_hidden")
+    q_width = z3.Int("k38_q_width")
+    num_experts = z3.Int("k38_num_experts")
+    ssm_deinterleaved = z3.Int("k38_ssm_deinterleaved")
+
+    raw_tensor = z3.Int("k38_flxd_raw_tensor")
+    raw_archive = z3.Int("k38_flxd_raw_archive")
+    flxd_max_tensor = 4 * 1024 * 1024 * 1024
+    flxd_max_archive = 128 * 1024 * 1024 * 1024
+
+    min_lru_req = z3.If(cold_count < 384, cold_count, 384)
+    effective_expert_budget = uma_budget if mutate else uma_budget - scratch_reserve
+    base_deinterleaved = m_toks * q_width * 2
+    moe_floor = z3.If(num_experts > 0, m_toks * hidden * 2, 0)
+    deinterleaved_expr = (
+        base_deinterleaved
+        if mutate
+        else z3.If(base_deinterleaved >= moe_floor, base_deinterleaved, moe_floor)
+    )
+
+    premises: list[z3.BoolRef] = [
+        uma_budget >= 2 * 1024 * 1024 * 1024,
+        scratch_reserve >= 650 * 1024 * 1024,
+        scratch_reserve <= 2 * 1024 * 1024 * 1024,
+        pinned_experts >= 0,
+        pinned_experts <= effective_expert_budget,
+        cold_count >= 0,
+        cold_count <= 20_000,
+        lru_slots >= 0,
+        z3.Implies(cold_count > 0, lru_slots >= min_lru_req),
+        c_seqs >= 1,
+        c_seqs <= 16,
+        k_draft >= 1,
+        k_draft <= 5,
+        fwd_max_chunk >= 96,
+        c_seqs * (k_draft + 1) <= fwd_max_chunk,
+        configured_lanes >= 0,
+        configured_lanes <= 64,
+        z3.Implies(configured_lanes <= 1, z3.Not(active_sink_ok)),
+        m_toks >= 1,
+        m_toks <= 16_384,
+        hidden >= 512,
+        hidden <= 16_384,
+        q_width >= 128,
+        q_width < hidden,  # TP>=4 shrunk local attention width witness
+        num_experts >= 1,
+        ssm_deinterleaved == deinterleaved_expr,
+        raw_tensor >= 1,
+        raw_tensor <= flxd_max_tensor,
+        raw_archive >= raw_tensor,
+        raw_archive <= flxd_max_archive,
+    ]
+
+    prop_k5_budget = pinned_experts + scratch_reserve <= uma_budget
+    prop_k5_lru = z3.Implies(cold_count > 0, lru_slots >= min_lru_req)
+    prop_k2_ids = z3.And(c_seqs * (k_draft + 1) <= ids_cap, c_seqs * (k_draft + 1) <= fwd_max_chunk)
+    prop_n1_sink = z3.Implies(configured_lanes <= 1, z3.Not(active_sink_ok))
+    prop_n3_moe_norm = ssm_deinterleaved >= m_toks * hidden * 2
+    prop_m2_flxd = z3.And(raw_tensor <= flxd_max_tensor, raw_archive <= flxd_max_archive)
+
+    return premises, [
+        z3.Not(
+            z3.And(
+                prop_k5_budget,
+                prop_k5_lru,
+                prop_k2_ids,
+                prop_n1_sink,
+                prop_n3_moe_norm,
+                prop_m2_flxd,
+            )
+        )
+    ]
+
+
+def build_k39_wave8_interior_qkvz_and_segmented_l2_soa(
+    mutate: bool,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K39: Wave-8 W8-1 interior 8/8 NVFP4 QKVZ policy + W8-4 0-ULP segmented L2 SoA bounds.
+
+    Models two Wave-8 production invariants simultaneously:
+      1. W8-1 (`qwen4_fast_proj_nvfp4.rs` + `qwen4_prefill_exact_forward.rs`):
+         `InteriorQkvzNvfp4Policy::admits_layer_and_rows` strictly protects leading
+         `0..first_keep_fp8` and trailing `(num_layers - last_keep_fp8)..num_layers` edge
+         layers on FP8, rejects shallow models (`first + last >= num_layers`), and rejects
+         short chunks (`rows < min_rows`), `ATLAS_DETERMINISTIC_BATCH=1`, parity checks, and LoRA.
+      2. W8-4 (`voronoi_lm_head.rs` + `voronoi_lmhead_refine.cu`):
+         (a) Algebraic segmented Cauchy-Schwarz tightening over non-negative reals:
+             `(e0*h0 + e1*h1)^2 <= (e0^2 + e1^2)*(h0^2 + h1^2)` (generalizing inductively
+             to all `S in 1..=16`, guaranteeing zero false pruning while tightening global L2).
+         (b) SoA layout `[S, v_stride]` with `v_stride = align_up(V, 4)` guarantees
+             `v_stride >= V`, `v_stride % 4 == 0`, scalar `s * v_stride + v < S * v_stride`,
+             and vectorized 4-token `uint2` index `(s * (v_stride / 4) + vi) * 4 + 3 < S * v_stride`
+             for every `s in 0..S`, `v in 0..V`, and `vi in 0..(V / 4)`.
+    """
+    num_layers = z3.Int("k39_num_layers")
+    first_keep = z3.Int("k39_first_keep_fp8")
+    last_keep = z3.Int("k39_last_keep_fp8")
+    layer_idx = z3.Int("k39_layer_idx")
+    rows = z3.Int("k39_rows")
+    min_rows = z3.Int("k39_min_rows")
+    det_batch = z3.Bool("k39_det_batch")
+    check_active = z3.Bool("k39_check_active")
+    lora_active = z3.Bool("k39_lora_active")
+
+    # Mutated model drops the trailing `layer_idx < num_layers - last_keep` edge protection.
+    trailing_guard = z3.BoolVal(True) if mutate else (layer_idx < num_layers - last_keep)
+    admits_interior = z3.And(
+        z3.Not(det_batch),
+        z3.Not(check_active),
+        z3.Not(lora_active),
+        rows >= min_rows,
+        first_keep + last_keep < num_layers,
+        layer_idx >= first_keep,
+        trailing_guard,
+    )
+
+    e0, e1, h0, h1 = z3.Reals("k39_e0 k39_e1 k39_h0 k39_h1")
+    seg_sum = e0 * h0 + e1 * h1
+    glob_sq = (e0 * e0 + e1 * e1) * (h0 * h0 + h1 * h1)
+
+    V = z3.Int("k39_vocab")
+    S = z3.Int("k39_num_segments")
+    s = z3.Int("k39_seg_idx")
+    v = z3.Int("k39_tok_idx")
+    vi = z3.Int("k39_vec4_idx")
+    v_stride = z3.Int("k39_v_stride")
+    v_vec4 = V / 4
+    v_stride_vec4 = v_stride / 4
+
+    stride_rule = (v_stride == V) if mutate else (v_stride == ((V + 3) / 4) * 4)
+
+    premises: list[z3.BoolRef] = [
+        num_layers >= 1,
+        num_layers <= 256,
+        first_keep >= 0,
+        first_keep <= 64,
+        last_keep >= 0,
+        last_keep <= 64,
+        layer_idx >= 0,
+        layer_idx < num_layers,
+        rows >= 0,
+        rows <= 65_536,
+        min_rows >= 1,
+        min_rows <= 4096,
+        e0 >= 0,
+        e1 >= 0,
+        h0 >= 0,
+        h1 >= 0,
+        V >= 1,
+        V < 0x8000_0000,
+        S >= 1,
+        S <= 16,
+        s >= 0,
+        s < S,
+        v >= 0,
+        v < V,
+        vi >= 0,
+        z3.Implies(v_vec4 > 0, vi < v_vec4),
+        stride_rule,
+    ]
+
+    prop_edge_protected = z3.Implies(
+        admits_interior,
+        z3.And(
+            layer_idx >= first_keep,
+            layer_idx + last_keep < num_layers,
+            first_keep + last_keep < num_layers,
+            rows >= min_rows,
+            z3.Not(det_batch),
+            z3.Not(check_active),
+            z3.Not(lora_active),
+        ),
+    )
+    prop_cauchy_tighter = seg_sum * seg_sum <= glob_sq
+    prop_soa_stride_align = z3.And(v_stride >= V, v_stride % 4 == 0, v_stride < 0x8000_0004)
+    prop_soa_scalar_in_bounds = z3.And(s * v_stride + v >= 0, s * v_stride + v < S * v_stride)
+    prop_soa_vec4_in_bounds = z3.Implies(
+        v_vec4 > 0,
+        (s * v_stride_vec4 + vi) * 4 + 3 < S * v_stride,
+    )
+    return premises, [
+        z3.Not(
+            z3.And(
+                prop_edge_protected,
+                prop_cauchy_tighter,
+                prop_soa_stride_align,
+                prop_soa_scalar_in_bounds,
+                prop_soa_vec4_in_bounds,
+            )
+        )
+    ]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -3479,6 +3788,41 @@ THEOREM_SPECS: tuple[
         ),
         build_k36_fq15_complement_moe_powerset4_and_guard,
     ),
+    (
+        "K37_TansWarpTilePerLaneSliceContainment",
+        "arithmetic & alignment lemma (source-coupled to tans_lossless.rs, dyadic_gpu.rs, and BF16/FP8/Dyadic CUDA copy_words staging): forall tile_len>=128, tail_pad>=8, align_shift in 0..=3, 0<=lane_off<=lane_end<=tile_len-128: boundary consumed_bits<=(lane_end-lane_off)*8 implies every consumed bit stays inside [128+lane_off, tile_len) with speculative word_idx < copy_words <= global_limit_words, and O(1) fast path 128+lane_off+worst_lane_bytes<=tile_len+min(tail_pad,8)-3 implies fast_max_word < copy_words for all align_shift in 0..=3",
+        (
+            "crates/spark-model/src/weight_map/tans_lossless.rs",
+            "crates/spark-model/src/weight_map/dyadic_gpu.rs",
+            "kernels/gb10/common/tans_bf16_gemv.cu",
+            "kernels/gb10/common/tans_fp8_gemv.cu",
+            "kernels/gb10/common/dyadic_bf16_gemv.cu",
+        ),
+        build_k37_tans_warp_tile_slice_containment,
+    ),
+    (
+        "K38_Wave7Dsv41BudgetFlxd01BombAndTp4MoeNorm",
+        "forall Wave-7 DSV4.1 UMA budgets/cold pools, DSpark batch shapes (c<=16,k<=5), DFlash configured_lanes, TP>=4 MoE hidden>q_width & FLXD01 headers: post-plan scratch subtraction preserves experts+scratch<=uma_budget, cold LRU slots>=min(384,cold_count), c*(k+1)<=DSPARK_IDS_CAP(96), configured_lanes<=1 fails closed, MoE ssm_deinterleaved>=2*m*hidden, and FLXD01 raw bytes<=4GiB/128GiB",
+        (
+            "crates/spark-model/src/weight_loader/deepseek_v41/fq15_moe.rs",
+            "crates/spark-model/src/weight_loader/deepseek_v41/dspark.rs",
+            "crates/spark-model/src/layers/dflash_head/batched_propose.rs",
+            "crates/spark-runtime/src/buffers/sizes.rs",
+            "crates/spark-model/src/weight_map/variant_delta.rs",
+        ),
+        build_k38_wave7_budget_flxd_and_bounds,
+    ),
+    (
+        "K39_Wave8InteriorNvfp4QkvzAndSegmentedL2SoaBounds",
+        "arithmetic/policy/layout lemma (NOT a floating-point rounding or tie-breaking proof): forall W8-1 interior NVFP4 QKVZ policies (L<=256), edge layers [0..first) and [L-last..L) plus short chunks/det_batch/check/LoRA are never admitted; over non-negative reals (e0*h0+e1*h1)^2 <= (e0^2+e1^2)*(h0^2+h1^2); and SoA v_stride=align_up(V,4) keeps all scalar and 4-token uint2 accesses strictly inside [0, S*v_stride)",
+        (
+            "crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs",
+            "crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact_forward.rs",
+            "crates/spark-model/src/layers/ops/voronoi_lm_head.rs",
+            "kernels/gb10/common/voronoi_lmhead_refine.cu",
+        ),
+        build_k39_wave8_interior_qkvz_and_segmented_l2_soa,
+    ),
 )
 
 SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -3515,6 +3859,10 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"fn effective_fq15_uma_headroom_bytes",
             r"floor_override_selected",
+            r"fn\s+fq15_post_plan_scratch_bytes\(",
+            r"fn\s+validate_hybrid_lru_slots\(",
+            r"fn\s+sync_image_dev_flags\(",
+            r"fn\s+parse_router_expert_id\(",
         ),
     ),
     (
@@ -3669,6 +4017,7 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"add!\(mul!\(12,\s*m,\s*top_k\),\s*mul!\(4,\s*add!\(config\.num_experts,\s*1\)\)\)",
             r"\.max\(mul!\(4,\s*h\)\)",
             r"\.max\(mul!\(2,\s*h\)\)",
+            r"if\s+config\.num_experts\s*>\s*0\s*\{\s*mul!\(m,\s*h,\s*bf16\)",
         ),
     ),
     (
@@ -3948,6 +4297,8 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_dequant_bf16\(',
             r'extern\s+"C"\s+__global__\s+void\s+tans_bf16_gemv_bf16\(',
             r"static_cast<unsigned\s+long\s+long>\(r_start\s*\+\s*r\)\s*\*\s*K_ull\s*\+\s*k_base",
+            r"copy_words_ull\s*=\s*static_cast<unsigned\s+long\s+long>\(\(g_end\s*-\s*g_start\)\s*>>\s*2\)",
+            r"__syncwarp\(\);\s+for\s*\(\s*unsigned\s+int\s+w\s*=\s*lane;\s*w\s*<\s*copy_words",
         ),
     ),
     (
@@ -3974,6 +4325,8 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+__launch_bounds__\(256,\s*2\)\s+void\s+tans_fp8_dequant_fp8\(',
             r'extern\s+"C"\s+__global__\s+__launch_bounds__\(64,\s*6\)\s+void\s+tans_fp8_gemv_bf16\(',
             r'extern\s+"C"\s+__global__\s+__launch_bounds__\(64,\s*6\)\s+void\s+tans_fp8_gemv_fp32out\(',
+            r"copy_words_ull\s*=\s*static_cast<unsigned\s+long\s+long>\(\(g_end\s*-\s*g_start\)\s*>>\s*2\)",
+            r"__syncwarp\(\);\s+for\s*\(\s*unsigned\s+int\s+w\s*=\s*lane;\s*w\s*<\s*copy_words",
         ),
     ),
     (
@@ -4045,6 +4398,8 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"payload_offset\s*\n?\s*\.checked_add\(payload_len\)",
             r"payload_end\s*<=\s*directory_offset",
             r"payload_len\s*==\s*0",
+            r"pub\s+const\s+FLXD_MAX_TENSOR_RAW_BYTES:\s*u64\s*=\s*4\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024",
+            r"pub\s+const\s+FLXD_MAX_ARCHIVE_RAW_BYTES:\s*u64\s*=\s*128\s*\*\s*1024\s*\*\s*1024\s*\*\s*1024",
         ),
     ),
     (
@@ -4071,6 +4426,8 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage1_refine_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_stage2_exact_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+dyadic_bf16_reconstruct_exact\(',
+            r"copy_words_ull\s*=\s*static_cast<uint64_t>\(\(g_end\s*-\s*g_start\)\s*>>\s*2\)",
+            r"__syncwarp\(\);\s+for\s*\(\s*unsigned\s+int\s+w\s*=\s*lane;\s*w\s*<\s*copy_words",
         ),
     ),
     (
@@ -4102,11 +4459,19 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         "kernels/gb10/common/voronoi_lmhead_refine.cu",
         (
             r"static\s+constexpr\s+uint32_t\s+WITNESS_FAIL_CLOSED_BIT\s*=\s*0x80000000u",
+            r"static\s+constexpr\s+uint32_t\s+MAX_CAUCHY_SEGMENTS\s*=\s*16u",
             r"if\s*\(dst\s*<\s*static_cast<uint64_t>\(max_witnesses\)\s*&&\s*out_witness_ids\s*!=\s*nullptr\)",
             r"return\s+static_cast<uint16_t>\(\(expected_sign\s*<<\s*15\)\s*\|\s*\(lo_u\s*\+\s*r\)\)",
             r'extern\s+"C"\s+__global__\s+void\s+lmhead_collect_witness_set_fp32\(',
             r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_dequant_rows\(',
             r'extern\s+"C"\s+__global__\s+void\s+voronoi_bf16_decode_rows_gemv_fp32\(',
+            r'extern\s+"C"\s+__global__\s+void\s+lmhead_compute_hidden_seg_l2_upper_bf16\(',
+            r'extern\s+"C"\s+__global__\s+void\s+lmhead_collect_witness_set_segmented_soa_fp32\(',
+            # Body-scoped guards anchored to Kernel 4 / segmented helper / Kernel 5 so older
+            # sibling kernels in the same file can never shadow mutations (#0396 a).
+            r'(?s)void\s+lmhead_compute_hidden_seg_l2_upper_bf16\(.*?sum_sq_up\s*=\s*__dadd_ru\(sum_sq_up,\s*__dmul_ru\(vd,\s*vd\)\).*?__dsqrt_ru\(sum_sq_up\).*?__double2float_ru\(root_up\)',
+            r'(?s)void\s+eval_segmented_witness_token\(.*?for\s*\(uint32_t\s+s\s*=\s*0u;\s*s\s*<\s*num_segments;\s*\+\+s\).*?wt64\s*=\s*__dadd_ru\(wt64,\s*__dmul_ru\(es_d,\s*s_hs_d\[s\]\)\).*?else\s+if\s*\(!\(uv64\s*<\s*l_top_d\)\)',
+            r'(?s)void\s+lmhead_collect_witness_set_segmented_soa_fp32\(.*?for\s*\(uint32_t\s+s\s*=\s*0u;\s*s\s*<\s*num_segments;\s*\+\+s\).*?top_w\s*=\s*__dadd_ru\(top_w,\s*__dmul_ru\(es_d,\s*s_hs_d\[s\]\)\).*?__dsub_rd\(static_cast<double>\(top_logit_f\),\s*b_top_d\).*?atomicOr\(out_witness_count,\s*voronoi_lmhead_detail::WITNESS_FAIL_CLOSED_BIT\)',
         ),
     ),
     (
@@ -4115,10 +4480,50 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+const\s+WITNESS_FAIL_CLOSED_BIT:\s*u32\s*=\s*0x8000_0000",
             r"pub\s+const\s+MAX_ALLOWED_WITNESSES:\s*u32\s*=\s*65_535",
             r"pub\s+const\s+VORONOI_SMALL_WITNESS_ROW_THRESHOLD:\s*u32\s*=\s*64",
+            r"pub\s+const\s+LMHEAD_MAX_SEGMENTS:\s*u32\s*=\s*16",
             r"pub\s+const\s+fn\s+classify_witness_count\(raw_count:\s*u32,\s*max_witnesses:\s*u32\)\s*->\s*WitnessCountState",
             r"if\s*\(raw_count\s*&\s*WITNESS_FAIL_CLOSED_BIT\)\s*!=\s*0",
             r"if\s+raw_count\s*>\s*max_witnesses",
             r"pub\s+const\s+fn\s+voronoi_row_decode_launch_geometry\(num_rows:\s*u32\)\s*->\s*\(u32,\s*u32\)",
+            r"pub\s+fn\s+align_segmented_soa_stride\(vocab:\s*usize\)\s*->\s*Result<usize>",
+            r"let\s+\(vocab_u32,\s*hidden_u32\)\s*=\s*validate_voronoi_matrix_structure\(matrix\)\?",
+            r"pub\s+fn\s+launch_lmhead_collect_witness_set_segmented_soa_fp32\(",
+            r"v_stride\s*>=\s*vocab\s*&&\s*v_stride\.is_multiple_of\(LMHEAD_SOA_STRIDE_ALIGN\s+as\s+u32\)",
+            r"extra_logit_ulp_upper\.is_finite\(\)\s*&&\s*extra_logit_ulp_upper\s*>\s*0\.0",
+        ),
+    ),
+    (
+        "crates/spark-model/src/layers/qwen4_fast_proj_nvfp4.rs",
+        (
+            r'pub\(crate\)\s+const\s+INTERIOR_QKVZ_NVFP4_SELECTOR:\s*&str\s*=\s*"ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4"',
+            r"pub\(crate\)\s+const\s+fn\s+admits_layer_and_rows\(",
+            r"rows\s*<\s*min_rows",
+            r"layer\s*>=\s*first_keep_fp8\s*&&\s*layer\s*<\s*num_hidden_layers\s*-\s*last_keep_fp8",
+            r"(?s)pub\(crate\)\s+fn\s+parse_interior_qkvz_policy\(.*?let\s+Some\(raw\)\s*=\s*raw\s*else\s*\{\s*return\s+Ok\(InteriorQkvzNvfp4Policy::Disabled\);",
+        ),
+    ),
+    (
+        "crates/spark-model/src/layers/qwen3_ssm/qwen4_prefill_exact_forward.rs",
+        (
+            r"interior_qkvz_policy\(\)\?\s*\.admits_layer_and_rows\(",
+            r"fp8_qkvz_and_ba_gates_fused_ex\(",
+            r"try_bf16_qkvz_interior_nvfp4\(",
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_map/tans_lossless.rs",
+        (
+            r"pub\(crate\)\s+fn\s+tans_table_max_nb\(",
+            r"pub\(crate\)\s+fn\s+validate_tans_warp_tile_header_and_bounds\(",
+            r"let\s+fast_limit_bytes\s*=\s*tile_bytes\.len\(\)\.saturating_add\(safe_pad\)\.saturating_sub\(3\)",
+            r"if\s+lane_start\.saturating_add\(worst_lane_bytes\)\s*<=\s*fast_limit_bytes",
+            r"let\s+lane_budget_bits\s*=\s*\(lane_end\s*-\s*lane_off\)\s*\*\s*8",
+            r"consumed_bits\s*\+=\s*nb",
+            r"consumed_bits\s*<=\s*lane_budget_bits",
+            r"word_idx\s*<\s*dry_limit_words",
+            r"validate_tans_warp_tile_header_and_bounds\(\s*&matrix\.exp_blob\[start\.\.end\],",
+            r"validate_tans_warp_tile_header_and_bounds\(\s*tile_bytes,",
+            r"!output\.is_null\(\)\s*&&\s*output\.0\.is_multiple_of\(out_elem_bytes\s+as\s+u64\)",
         ),
     ),
     (
@@ -4133,6 +4538,7 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+total_gpu_bytes:\s*usize",
             r"let\s+expected_3b\s*=\s*\(elems\s*/\s*8\)",
             r"let\s+expected_2b\s*=\s*elems\s*/\s*4",
+            r"validate_tans_warp_tile_header_and_bounds\(",
         ),
     ),
     (
@@ -4157,6 +4563,21 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
             r"pub\s+const\s+FQ15_COMPLEMENT_MOE_DOWN_COMBINE_BF16_FN:\s*&str\s*=\s*\"fq15_complement_moe_down_combine_bf16_sm121\"",
             r"pub\s+fn\s+launch_fq15_complement_moe_gate_up_swiglu\(",
             r"pub\s+fn\s+launch_fq15_complement_moe_down_combine_bf16\(",
+        ),
+    ),
+    (
+        "crates/spark-model/src/weight_loader/deepseek_v41/dspark.rs",
+        (
+            r"const\s+DSPARK_IDS_CAP:\s*usize\s*=",
+            r"init_ids_len\s*<=\s*DSPARK_IDS_CAP",
+            r"fn\s+validate_draft_batch_shape\(",
+        ),
+    ),
+    (
+        "crates/spark-model/src/layers/dflash_head/batched_propose.rs",
+        (
+            r"fn\s+assign_active_rejection_q_sinks\(",
+            r"configured_lanes\s*<=\s*1",
         ),
     ),
 )

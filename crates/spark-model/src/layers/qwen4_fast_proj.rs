@@ -2948,7 +2948,7 @@ fn fp8_act_and_ba_gates_kernel(gpu: &dyn GpuBackend) -> Result<KernelHandle> {
 /// Fuses `act [m, 2560]` BF16 -> `a8` E4M3 quantization with the `[m, 2560] x [96, 2560]^T`
 /// `ba_gates` MMA + `A_log`/`dt_bias` transform into `gates_out`, then runs the FP8 tensor-scale
 /// GEMM for `qkvz_weight` into `qkvz_out`. Reads `act` (`83.89 MB` at `m=16384`) once instead of twice.
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub(crate) fn fp8_qkvz_and_ba_gates_fused(
     gpu: &dyn GpuBackend,
     act: DevicePtr,
@@ -2964,6 +2964,43 @@ pub(crate) fn fp8_qkvz_and_ba_gates_fused(
     planar: bool,
     stream: u64,
 ) -> Result<()> {
+    fp8_qkvz_and_ba_gates_fused_ex(
+        gpu,
+        act,
+        qkvz_weight,
+        qkvz_out,
+        ba_weight,
+        a_log,
+        dt_bias,
+        gates_out,
+        m,
+        n_qkvz,
+        k,
+        planar,
+        false,
+        stream,
+    )
+}
+
+/// Extended [`fp8_qkvz_and_ba_gates_fused`] accepting opt-in `allow_interior_nvfp4`
+/// (`ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4`) for interior GDN layers on full prefill chunks.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn fp8_qkvz_and_ba_gates_fused_ex(
+    gpu: &dyn GpuBackend,
+    act: DevicePtr,
+    qkvz_weight: &QuantizedWeight,
+    qkvz_out: DevicePtr,
+    ba_weight: DevicePtr,
+    a_log: DevicePtr,
+    dt_bias: DevicePtr,
+    gates_out: DevicePtr,
+    m: usize,
+    n_qkvz: usize,
+    k: usize,
+    planar: bool,
+    allow_interior_nvfp4: bool,
+    stream: u64,
+) -> Result<()> {
     let Some((ba_gates_dim, _nv, vheads_per_group)) = nvfp4::qkvz_ba_geometry(n_qkvz, k) else {
         anyhow::bail!("{FP8_SELECTOR}: unsupported fused QKVZ+BA shape m={m} n={n_qkvz} k={k}");
     };
@@ -2973,7 +3010,7 @@ pub(crate) fn fp8_qkvz_and_ba_gates_fused(
     );
     clear_bypassed_fp8_shared_act();
     if crate::layers::qwen4_prefill_native::fp8_lookup(qkvz_weight, n_qkvz, k, None)?.is_none()
-        && nvfp4::try_qkvz_and_ba_gates_fused(
+        && nvfp4::try_qkvz_and_ba_gates_fused_ex(
             gpu,
             act,
             qkvz_weight,
@@ -2986,6 +3023,7 @@ pub(crate) fn fp8_qkvz_and_ba_gates_fused(
             n_qkvz,
             k,
             planar,
+            allow_interior_nvfp4,
             stream,
         )?
     {

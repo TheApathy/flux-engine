@@ -129,6 +129,15 @@ impl Qwen3SsmLayer {
         let qkvz_pad_guard = crate::layers::qwen4_fast_proj::PadRowsGuard::enter(
             ctx.buffers.sizes().ssm_deinterleaved / (s.qkvz * 2),
         );
+        let interior_qkvz_nvfp4 = crate::layers::qwen4_fast_proj::nvfp4::interior_qkvz_policy()?
+            .admits_layer_and_rows(
+                self.layer_idx,
+                ctx.config.num_hidden_layers,
+                rows,
+                crate::layers::deterministic_batch::deterministic_batch_policy_checked()?,
+                check.is_some(),
+                self.active_loop_lora().is_some(),
+            );
         if fused_ba {
             static LOGGED_FUSED_BA: std::sync::Once = std::sync::Once::new();
             LOGGED_FUSED_BA.call_once(|| {
@@ -138,7 +147,7 @@ impl Qwen3SsmLayer {
                 );
             });
             let planar = super::qwen4_ba_gemm::uses_planar_fi_gates(rows);
-            crate::layers::qwen4_fast_proj::fp8_qkvz_and_ba_gates_fused(
+            crate::layers::qwen4_fast_proj::fp8_qkvz_and_ba_gates_fused_ex(
                 ctx.gpu,
                 input,
                 self.qkvz_nvfp4.as_ref().expect("admitted NVFP4 QKVZ"),
@@ -151,34 +160,52 @@ impl Qwen3SsmLayer {
                 s.qkvz,
                 h,
                 planar,
+                interior_qkvz_nvfp4,
                 stream,
             )?;
         } else if fast.ssm {
-            let projection = if fp8_ssm {
-                "fp8_cublaslt_non_bit_exact"
-            } else {
-                "dequant_cublaslt_bf16_non_bit_exact"
-            };
-            static LOGGED: std::sync::Once = std::sync::Once::new();
-            LOGGED.call_once(|| {
-                tracing::info!(
-                    "SSM_PREFILL_FAST_ENGAGED selector={} rows={rows} projection={projection}",
-                    crate::layers::qwen4_fast_proj::SELECTOR
-                );
-            });
-            crate::layers::qwen4_fast_proj::proj_gemm_ex(
-                ctx.gpu,
-                fp8_ssm,
-                input,
-                self.qkvz_nvfp4.as_ref().expect("admitted NVFP4 QKVZ"),
-                deinterleaved,
-                rows,
-                s.qkvz,
-                h,
-                s.qkvz,
-                None,
-                stream,
-            )?;
+            let qkvz_w = self.qkvz_nvfp4.as_ref().expect("admitted NVFP4 QKVZ");
+            let handled_interior_nvfp4 = fp8_ssm
+                && interior_qkvz_nvfp4
+                && crate::layers::qwen4_prefill_native::fp8_lookup(qkvz_w, s.qkvz, h, None)?
+                    .is_none()
+                && crate::layers::qwen4_fast_proj::nvfp4::try_bf16_qkvz_interior_nvfp4(
+                    ctx.gpu,
+                    input,
+                    qkvz_w,
+                    deinterleaved,
+                    rows,
+                    s.qkvz,
+                    h,
+                    stream,
+                )?;
+            if !handled_interior_nvfp4 {
+                let projection = if fp8_ssm {
+                    "fp8_cublaslt_non_bit_exact"
+                } else {
+                    "dequant_cublaslt_bf16_non_bit_exact"
+                };
+                static LOGGED: std::sync::Once = std::sync::Once::new();
+                LOGGED.call_once(|| {
+                    tracing::info!(
+                        "SSM_PREFILL_FAST_ENGAGED selector={} rows={rows} projection={projection}",
+                        crate::layers::qwen4_fast_proj::SELECTOR
+                    );
+                });
+                crate::layers::qwen4_fast_proj::proj_gemm_ex(
+                    ctx.gpu,
+                    fp8_ssm,
+                    input,
+                    qkvz_w,
+                    deinterleaved,
+                    rows,
+                    s.qkvz,
+                    h,
+                    s.qkvz,
+                    None,
+                    stream,
+                )?;
+            }
         } else if projection_mode.uses_gemm(Projection::Qkvz) {
             self.project_prefill_gemm(Projection::Qkvz, input, deinterleaved, rows, ctx, stream)?;
         } else {

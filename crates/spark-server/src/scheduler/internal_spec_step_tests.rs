@@ -1177,6 +1177,132 @@ fn batch_sampled_spec_verifies_pointmass_with_grammar_and_post_think_guard() {
 }
 
 #[test]
+fn internal_drafts_and_sampled_bonus_each_toggle_fence_once() {
+    for (first, bonus, before, after) in [
+        (40, 41, false, true),
+        (40, 41, true, false),
+        (41, 40, false, true),
+        (40, 40, false, false),
+    ] {
+        let (mut seqs, _rx) = active();
+        let seq = &mut seqs[0];
+        seq.inside_thinking = true;
+        seq.enable_thinking = true;
+        seq.think_end_token = Some(120);
+        seq.in_code_fence = before;
+        seq.temperature = 0.7;
+        seq.seed = Some(91);
+        let logits = [
+            bf16_row(&[(first, 40.0)], -20.0),
+            bf16_row(&[(bonus, 40.0)], -20.0),
+        ]
+        .concat();
+        let model = TestModel::new_sampled(
+            VerifyReply::Frame(vec![first as u32], vec![first as u32, bonus as u32]),
+            1,
+            logits,
+            Some(f32_probs_row(&[(first, 1.0)])),
+        );
+        step_internal_spec_sampled(
+            &model,
+            &mut seqs,
+            &mut vec![true],
+            Some(120),
+            Some(121),
+            Some(40),
+            None,
+            None,
+            &[],
+            false,
+        );
+        assert_eq!(*model.commits.lock().unwrap(), vec![1]);
+        assert_eq!(seqs[0].in_code_fence, after);
+    }
+}
+
+#[test]
+fn batch_sampled_fences_are_lane_local() {
+    let model = TestModel::new_batch(
+        BatchVerifyReply::Frames(vec![(vec![40], vec![40, 41]), (vec![41], vec![41, 40])]),
+        vec![41, 40],
+    );
+    *model.target_logits.lock().unwrap() = [40, 41, 41, 40]
+        .into_iter()
+        .flat_map(|id| bf16_row(&[(id, 40.0)], -20.0))
+        .collect();
+    let (mut seqs, _rxs) = active_batch(2);
+    for seq in &mut seqs {
+        seq.inside_thinking = true;
+        seq.enable_thinking = true;
+        seq.think_end_token = Some(120);
+        seq.temperature = 0.7;
+        seq.seed = Some(91);
+    }
+    seqs[1].in_code_fence = true;
+    step_internal_spec_batch_sampled(
+        &model,
+        &mut seqs,
+        &mut vec![true; 2],
+        Some(120),
+        Some(121),
+        Some(40),
+        None,
+        None,
+        &[],
+        false,
+    );
+    assert_eq!(*model.batch_commits.lock().unwrap(), vec![vec![1, 1]]);
+    assert!(seqs[0].in_code_fence);
+    assert!(!seqs[1].in_code_fence);
+}
+
+#[test]
+fn greedy_internal_fence_at_budget_defers_close() {
+    let model = TestModel::new_sampled(
+        VerifyReply::Frame(vec![40], vec![40, 41]),
+        1,
+        [
+            bf16_row(&[(40, 40.0)], -20.0),
+            bf16_row(&[(41, 40.0)], -20.0),
+        ]
+        .concat(),
+        None,
+    );
+    model.next_token.store(41, Ordering::SeqCst);
+    let model = OffsetLogitsModel(model);
+    let (mut seqs, _rx) = active();
+    let seq = &mut seqs[0];
+    seq.inside_thinking = true;
+    seq.enable_thinking = true;
+    seq.think_end_token = Some(120);
+    seq.thinking_budget = Some(100);
+    seq.thinking_tokens = 98;
+    seq.remaining = 4096;
+    seq.max_output_tokens = 4096;
+    step_internal_spec(
+        &model,
+        &mut seqs,
+        &mut vec![true],
+        Some(120),
+        Some(121),
+        Some(40),
+        None,
+        None,
+        &[],
+        false,
+    );
+    assert_eq!(*model.0.commits.lock().unwrap(), vec![1]);
+    assert_eq!(seqs[0].output_tokens, vec![40, 41]);
+    assert!(seqs[0].in_code_fence);
+    assert!(seqs[0].force_end_thinking);
+    assert!(!super::super::confidence::should_inject_think_end(
+        seqs[0].force_end_thinking,
+        seqs[0].in_code_fence,
+        false
+    ));
+}
+
+#[test]
 fn dspark_stays_active_during_thinking_with_think_nudge_and_yields_only_during_injection() {
     use crate::scheduler::think_nudge::{
         NewlineClass, ThinkNudgeConfig, ThinkNudgePolicy, ThinkNudgeState,
@@ -1220,6 +1346,58 @@ fn dspark_stays_active_during_thinking_with_think_nudge_and_yields_only_during_i
         common_spec_eligible_with_serving(seq, &model, false, true),
         "DSpark must stay active while ThinkNudge is watching inside <think>"
     );
+
+    // At 19 observations the next 40 expires the four-token boundary wait.
+    // The committed frame must end there, before the forced token 49.
+    for sampled in [false, true] {
+        let (mut lanes, _rx) = active();
+        let lane = &mut lanes[0];
+        lane.inside_thinking = true;
+        lane.enable_thinking = true;
+        lane.think_end_token = Some(120);
+        lane.max_output_tokens = 4096;
+        lane.remaining = 4096;
+        lane.think_nudge = seq.think_nudge.clone();
+        for _ in 0..19 {
+            lane.thinking_tokens += 1;
+            lane.output_tokens.push(40);
+            crate::scheduler::think_nudge::on_thinking_token(lane, 40);
+        }
+        assert!(!crate::scheduler::think_nudge::injection_pending(lane));
+        lane.temperature = if sampled { 0.7 } else { 0.0 };
+        lane.seed = Some(42);
+        let model = TestModel::new_sampled(
+            VerifyReply::Frame(vec![40, 40], vec![40, 40, 40]),
+            2,
+            bf16_row(&[(40, 40.0)], -20.0).repeat(3),
+            Some(f32_probs_row(&[(40, 1.0)]).repeat(2)),
+        );
+        if sampled {
+            step_sampled(&model, &mut lanes, &mut vec![true]);
+            assert_eq!(*model.commits.lock().unwrap(), vec![0]);
+        } else {
+            model.next_token.store(40, Ordering::SeqCst);
+            let model = OffsetLogitsModel(model);
+            step_internal_spec(
+                &model,
+                &mut lanes,
+                &mut vec![true],
+                Some(120),
+                Some(121),
+                None,
+                None,
+                None,
+                &[],
+                false,
+            );
+            assert_eq!(*model.0.commits.lock().unwrap(), vec![0]);
+        }
+        assert_eq!(lanes[0].output_tokens.len(), 20);
+        assert_eq!(
+            crate::scheduler::think_nudge::forced_token(&lanes[0]),
+            Some(49)
+        );
+    }
 
     // Feed repetitive thinking tokens until ThinkNudge queues an injection.
     for _ in 0..40 {

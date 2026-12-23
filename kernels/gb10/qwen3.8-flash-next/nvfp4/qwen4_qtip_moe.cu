@@ -377,18 +377,18 @@ __device__ __forceinline__ float qtip_dot_row16_f32_lut4(
 // ============================================================================
 template <int BITS_X2, int M_TILE>
 __device__ __forceinline__ void stage1_tc_body(
-    const __half2* __restrict__ X_had_h2,   // [M, 1024] pre-rotated Had-64 scaled __half2
+    const __half2* __restrict__ X_had_h2,   // [M, 1280] pre-rotated Had-64 scaled __half2 (H=2560)
     const float* __restrict__ X_sc,         // [M] per-token scale
-    const uint4* __restrict__ W13_q,        // [256, n_blks, 128, 2 * BITS_X2] uint4
-    const __half* __restrict__ W13_rs,      // [256, n_blks, 32] __half (0..15=gate, 16..31=up)
+    const uint4* __restrict__ W13_q,        // [512, n_blks, 160, 2 * BITS_X2] uint4
+    const __half* __restrict__ W13_rs,      // [512, n_blks, 32] __half (0..15=gate, 16..31=up)
     const uint32_t* __restrict__ d_lut256,  // [256] canonical HYB-2048 __half2 LUT (1 KB)
     const int32_t* __restrict__ active_exps,
     const int32_t* __restrict__ active_offsets,
     const int32_t* __restrict__ num_active,
     const int32_t* __restrict__ exp_counts,
     const int32_t* __restrict__ exp_toks,
-    float* __restrict__ inter_out,          // [M * 8, I_r] float32
-    float* __restrict__ inter_amax,         // [M * 8] float32 (nullable)
+    float* __restrict__ inter_out,          // [M * 10, I_r] float32
+    float* __restrict__ inter_amax,         // [M * 10] float32 (nullable)
     int I_r,
     int n_blks
 ) {
@@ -414,13 +414,18 @@ __device__ __forceinline__ void stage1_tc_body(
         reinterpret_cast<uint4*>(sLUT4)[tid + 128] = make_uint4(lv1, lv1, lv1, lv1);
     }
 
+    constexpr int H_DIM = 2560;
     constexpr int U4_PAIR = 2 * BITS_X2;
     constexpr int BURST_K = 2;
     constexpr int BURST_U4 = BURST_K * U4_PAIR;
     constexpr int WORDS_TILE = 4 * BITS_X2;
-    constexpr int N_BURSTS_W = 20;
+    constexpr int K_BLKS_TOTAL = H_DIM / 16;          // 160 K-groups of 16
+    constexpr int KWID_K_BLKS = K_BLKS_TOTAL / 4;     // 40 K-groups per warp (640 elems = 320 half2)
+    constexpr int N_BURSTS_W = KWID_K_BLKS / BURST_K; // 20
+    constexpr int H_H2 = H_DIM / 2;                   // 1280 half2 per token
+    constexpr int KWID_H2 = KWID_K_BLKS * 8;          // 320 half2 per warp
 
-    W13_q += ((static_cast<int64_t>(e) * n_blks + n_blk) * 160 + kwid * 40) * U4_PAIR;
+    W13_q += ((static_cast<int64_t>(e) * n_blks + n_blk) * K_BLKS_TOTAL + kwid * KWID_K_BLKS) * U4_PAIR;
 
     __shared__ int s_toks[M_TILE];
     alignas(16) __shared__ __half2 s_W[4][32][8];
@@ -436,7 +441,7 @@ __device__ __forceinline__ void stage1_tc_body(
     // Fast single-token warp-dot path (`cnt == 1`, zero `s_W` writes, `ld.global.cs`).
     if (cnt == 1) {
         const int tok = qtip_ld_cg_i32(exp_toks + off_base);
-        const __half2* px = X_had_h2 + static_cast<int64_t>(tok) * 1280;
+        const __half2* px = X_had_h2 + static_cast<int64_t>(tok) * H_H2;
         float acc = 0.0f;
         uint4 pref_q = make_uint4(0u, 0u, 0u, 0u);
         uint4 pref_q2 = make_uint4(0u, 0u, 0u, 0u);
@@ -449,7 +454,7 @@ __device__ __forceinline__ void stage1_tc_body(
 
         #pragma unroll 1
         for (int burst = 0; burst < N_BURSTS_W; ++burst) {
-            const int k0 = kwid * 32 + burst * BURST_K;
+            const int k0 = kwid * KWID_K_BLKS + burst * BURST_K;
             if (lane < BURST_U4) s_B[kwid][lane] = pref_q;
             if constexpr (BURST_U4 > 32) {
                 if (lane + 32 < BURST_U4) s_B[kwid][lane + 32] = pref_q2;
@@ -495,7 +500,7 @@ __device__ __forceinline__ void stage1_tc_body(
     }
 
     // Tensor Core path (`mma.m16n8k16`, single-read `M_TILE` in `{8, 16, 24, 32}`).
-    const __half2* X_had_w = X_had_h2 + kwid * 320;
+    const __half2* X_had_w = X_had_h2 + kwid * KWID_H2;
     const int ld_r = lane & 15;
     const int ld_c = ((lane >> 4) ^ ((ld_r >> 2) & 1)) * 4;
     const int xb_r = lane & 7;
@@ -692,11 +697,11 @@ __device__ __forceinline__ void stage2_tc_body(
     constexpr int BURST_K = 2;
     constexpr int BURST_U4 = BURST_K * U4_PAIR;
     constexpr int WORDS_TILE = 4 * BITS_X2;
-    constexpr int N_HAD64 = G_DOWN / 4;         // 8
-    constexpr int HAD64_PER_KTILE = 2;          // 128 elements per k-tile
-    constexpr int N_KTILES = N_HAD64 / HAD64_PER_KTILE; // 4
+    constexpr int N_HAD64 = G_DOWN / 4;                 // 10
+    constexpr int HAD64_PER_KTILE = 2;                  // 128 elements per k-tile
+    constexpr int N_KTILES = N_HAD64 / HAD64_PER_KTILE; // 5
     constexpr int N_BURSTS_KT = HAD64_PER_KTILE * 2;    // 4
-    constexpr int N_BURSTS_TOT = G_DOWN / BURST_K;      // 16
+    constexpr int N_BURSTS_TOT = G_DOWN / BURST_K;      // 20
     constexpr int K_TILE_E = HAD64_PER_KTILE * 64;      // 128
     constexpr int K_TILE_H2 = K_TILE_E / 2 + 4;         // 68
 

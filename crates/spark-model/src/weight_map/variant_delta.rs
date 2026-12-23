@@ -41,6 +41,11 @@ pub const FLXD_VERSION: u32 = 1;
 pub const FLXD_MAX_TENSORS: usize = 65_536;
 /// Hard upper bound on `FLXD01` authenticated directory bytes (`64 MiB`).
 pub const FLXD_MAX_HEADER_BYTES: usize = 64 * 1024 * 1024;
+/// Hard upper bound on a single tensor's uncompressed raw byte size (`4 GiB`)
+/// to reject tiny compressed decompression bombs before allocating host/GPU buffers.
+pub const FLXD_MAX_TENSOR_RAW_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// Hard upper bound on cumulative uncompressed raw bytes across an entire `FLXD01` archive (`128 GiB`).
+pub const FLXD_MAX_ARCHIVE_RAW_BYTES: u64 = 128 * 1024 * 1024 * 1024;
 /// Hard upper bound on model or tensor UTF-8 name byte length.
 pub const FLXD_MAX_NAME_BYTES: usize = 4096;
 /// Byte width of SHA-256 digests and Merkle roots in `FLXD01`.
@@ -714,8 +719,13 @@ fn decode_modular_delta_payload(
     num_elems: u64,
     payload: &[u8],
 ) -> Result<Vec<u8>> {
-    let raw_bytes = usize::try_from(dtype.raw_byte_len(num_elems)?)
-        .context("FLXD01 tensor byte length exceeds usize")?;
+    let raw_bytes_u64 = dtype.raw_byte_len(num_elems)?;
+    ensure!(
+        raw_bytes_u64 <= FLXD_MAX_TENSOR_RAW_BYTES,
+        "FLXD01 ModularDelta raw byte length {raw_bytes_u64} exceeds maximum {FLXD_MAX_TENSOR_RAW_BYTES}"
+    );
+    let raw_bytes =
+        usize::try_from(raw_bytes_u64).context("FLXD01 tensor byte length exceeds usize")?;
     ensure!(
         payload.len() >= MODULAR_PAYLOAD_HEADER_BYTES,
         "FLXD01 ModularDelta payload truncated ({} bytes)",
@@ -1341,6 +1351,7 @@ impl<R: Read + Seek> VariantDeltaPackReader<R> {
         let empty_sha = sha256_bytes(&[]);
         let mut entries = Vec::with_capacity(tensor_count);
         let mut index = HashMap::with_capacity(tensor_count);
+        let mut cumulative_raw_bytes = 0u64;
 
         for idx in 0..tensor_count {
             let name = read_bounded_utf8(dir_body, &mut cursor, &format!("entry[{idx}].name"))?;
@@ -1373,6 +1384,18 @@ impl<R: Read + Seek> VariantDeltaPackReader<R> {
             let raw_bytes = dtype
                 .raw_byte_len(num_elems)
                 .with_context(|| format!("FLXD01 entry[{idx}] ({name:?})"))?;
+            ensure!(
+                raw_bytes <= FLXD_MAX_TENSOR_RAW_BYTES,
+                "FLXD01 entry[{idx}] ({name:?}) raw byte length {raw_bytes} exceeds maximum {FLXD_MAX_TENSOR_RAW_BYTES}"
+            );
+            cumulative_raw_bytes = cumulative_raw_bytes
+                .checked_add(raw_bytes)
+                .filter(|&tot| tot <= FLXD_MAX_ARCHIVE_RAW_BYTES)
+                .with_context(|| {
+                    format!(
+                        "FLXD01 archive cumulative raw bytes exceed maximum {FLXD_MAX_ARCHIVE_RAW_BYTES}"
+                    )
+                })?;
             ensure!(
                 payload_offset >= FLXD_PREAMBLE_BYTES as u64,
                 "FLXD01 entry[{idx}] ({name:?}) payload_offset {payload_offset} overlaps preamble"
@@ -1681,6 +1704,16 @@ impl VariantDeltaHotSwapper {
             dtype.kernel_name()
         );
         let _raw_bytes = dtype.raw_byte_len(num_elems)?;
+        if dtype == VariantDeltaDtype::Bf16 {
+            ensure!(
+                base.0.is_multiple_of(2) && zz_delta.0.is_multiple_of(2) && out.0.is_multiple_of(2),
+                "{} requires 2-byte aligned BF16 pointers (base={:#x}, zz_delta={:#x}, out={:#x})",
+                dtype.kernel_name(),
+                base.0,
+                zz_delta.0,
+                out.0,
+            );
+        }
 
         let (kernel, count_arg, vec_count) = match dtype {
             VariantDeltaDtype::U4 => {
@@ -1798,6 +1831,10 @@ impl VariantDeltaHotSwapper {
                     "RawReplace byte length mismatch: expected {expected}, got {}",
                     raw_target_bytes.len()
                 );
+                // Synchronize `stream` before synchronous default-stream H2D copy so
+                // prior async GPU work reading `weights` on `stream` cannot race.
+                gpu.synchronize(stream)
+                    .context("synchronizing stream before RawReplace H2D copy")?;
                 gpu.copy_h2d(raw_target_bytes, weights)
                     .context("copying RawReplace tensor payload H2D")
             }
@@ -1825,20 +1862,31 @@ impl VariantDeltaHotSwapper {
                     "temporary GPU delta buffer allocation returned NULL"
                 );
 
-                let exec_res = gpu
+                let launch_res = gpu
                     .copy_h2d(zz_delta_bytes, d_zz)
                     .context("copying ZigZag delta buffer H2D")
                     .and_then(|()| {
                         self.apply_device(
                             gpu, *dtype, weights, d_zz, weights, *num_elems, direction, stream,
                         )
-                    })
-                    .and_then(|()| {
-                        gpu.synchronize(stream)
-                            .context("synchronizing stream before freeing temporary delta buffer")
                     });
-                let free_res = gpu.free(d_zz).context("freeing temporary GPU delta buffer");
-                exec_res.and(free_res)
+                if let Err(err) = launch_res {
+                    // Kernel was never launched onto `stream`, so freeing `d_zz` is safe.
+                    let _ = gpu.free(d_zz);
+                    return Err(err);
+                }
+                if let Err(sync_err) = gpu
+                    .synchronize(stream)
+                    .context("synchronizing stream before freeing temporary delta buffer")
+                {
+                    // Kernel may still be executing against `d_zz`; leak rather than GPU UAF.
+                    tracing::warn!(
+                        "VariantDeltaHotSwapper sync failed ({sync_err:#}); leaking temporary delta buffer {:#x} to avoid GPU UAF",
+                        d_zz.0
+                    );
+                    return Err(sync_err);
+                }
+                gpu.free(d_zz).context("freeing temporary GPU delta buffer")
             }
         }
     }
@@ -2581,5 +2629,193 @@ mod tests {
         for ptr in [w_u4, d_u4, w_u8, d_u8, w_bf16, d_bf16] {
             gpu.free(ptr).expect("free");
         }
+    }
+
+    #[test]
+    fn flxd01_rejects_decompression_bomb_and_leaks_temp_on_failed_sync() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        // M2: crafted small archive claiming > FLXD_MAX_TENSOR_RAW_BYTES must fail at parse time
+        // before any allocation.
+        let mut bomb = Vec::new();
+        let dummy_payload = [1u8; 16];
+        let dummy_sha = sha256_bytes(&dummy_payload);
+        let payload_offset = FLXD_PREAMBLE_BYTES as u64;
+        let directory_offset = payload_offset + dummy_payload.len() as u64;
+        let base_m = [0x11u8; 32];
+        let target_m = [0x22u8; 32];
+
+        let mut dir_body = Vec::new();
+        dir_body.extend_from_slice(&base_m);
+        dir_body.extend_from_slice(&target_m);
+        for s in ["base", "target", "bomb.w"] {
+            dir_body.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            dir_body.extend_from_slice(s.as_bytes());
+        }
+        dir_body.push(VariantDeltaDtype::U8.as_u8());
+        dir_body.push(VariantTensorMode::ModularDelta.as_u8());
+        dir_body.extend_from_slice(&[0u8; 2]);
+        dir_body.extend_from_slice(&(FLXD_MAX_TENSOR_RAW_BYTES + 1).to_le_bytes());
+        dir_body.extend_from_slice(&payload_offset.to_le_bytes());
+        dir_body.extend_from_slice(&(dummy_payload.len() as u64).to_le_bytes());
+        dir_body.extend_from_slice(&dummy_sha);
+        let dir_sha = sha256_bytes(&dir_body);
+        dir_body.extend_from_slice(&dir_sha);
+
+        let mut preamble = [0u8; FLXD_PREAMBLE_BYTES];
+        preamble[0..8].copy_from_slice(FLXD_MAGIC);
+        preamble[8..12].copy_from_slice(&FLXD_VERSION.to_le_bytes());
+        preamble[12..16].copy_from_slice(&1u32.to_le_bytes());
+        preamble[16..24].copy_from_slice(&directory_offset.to_le_bytes());
+        preamble[24..32].copy_from_slice(&(dir_body.len() as u64).to_le_bytes());
+        preamble[32..64].copy_from_slice(&base_m);
+        preamble[64..96].copy_from_slice(&target_m);
+        bomb.extend_from_slice(&preamble);
+        bomb.extend_from_slice(&dummy_payload);
+        bomb.extend_from_slice(&dir_body);
+
+        let err = VariantDeltaPackReader::from_bytes(&bomb)
+            .expect_err("decompression bomb exceeding FLXD_MAX_TENSOR_RAW_BYTES must be rejected");
+        assert!(
+            format!("{err:#}").contains("exceeds maximum"),
+            "unexpected error: {err:#}"
+        );
+
+        // M1: misaligned BF16 pointer fails closed.
+        let gpu_base = RecordingGpu::new();
+        let swapper = VariantDeltaHotSwapper::resolve(&gpu_base).expect("resolve");
+        assert!(
+            swapper
+                .apply_device(
+                    &gpu_base,
+                    VariantDeltaDtype::Bf16,
+                    DevicePtr(0x1001),
+                    DevicePtr(0x2000),
+                    DevicePtr(0x1001),
+                    16,
+                    DeltaDirection::Apply,
+                    0,
+                )
+                .is_err(),
+            "odd-aligned BF16 pointer must be rejected"
+        );
+
+        // M1: ModularDelta with failing synchronize must NOT free d_zz (avoid GPU UAF),
+        // and RawReplace must synchronize `stream` before copy_h2d.
+        struct SyncGuardGpu {
+            inner: RecordingGpu,
+            fail_sync: AtomicBool,
+            sync_calls: AtomicUsize,
+            free_calls: AtomicUsize,
+        }
+        impl GpuBackend for SyncGuardGpu {
+            fn alloc(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc(bytes)
+            }
+            fn alloc_managed(&self, bytes: usize) -> Result<DevicePtr> {
+                self.inner.alloc_managed(bytes)
+            }
+            fn free(&self, ptr: DevicePtr) -> Result<()> {
+                self.free_calls.fetch_add(1, Ordering::Relaxed);
+                self.inner.free(ptr)
+            }
+            fn copy_h2d(&self, src: &[u8], dst: DevicePtr) -> Result<()> {
+                self.inner.copy_h2d(src, dst)
+            }
+            fn copy_d2h(&self, src: DevicePtr, dst: &mut [u8]) -> Result<()> {
+                self.inner.copy_d2h(src, dst)
+            }
+            fn copy_d2d(&self, src: DevicePtr, dst: DevicePtr, bytes: usize) -> Result<()> {
+                self.inner.copy_d2d(src, dst, bytes)
+            }
+            fn copy_d2d_async(
+                &self,
+                src: DevicePtr,
+                dst: DevicePtr,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.copy_d2d_async(src, dst, bytes, stream)
+            }
+            fn kernel(&self, module: &str, name: &str) -> Result<KernelHandle> {
+                self.inner.kernel(module, name)
+            }
+            fn launch(
+                &self,
+                kernel: KernelHandle,
+                grid: [u32; 3],
+                block: [u32; 3],
+                shared_mem: u32,
+                stream: u64,
+                args: &mut [*mut std::ffi::c_void],
+            ) -> Result<()> {
+                self.inner
+                    .launch(kernel, grid, block, shared_mem, stream, args)
+            }
+            fn synchronize(&self, stream: u64) -> Result<()> {
+                self.sync_calls.fetch_add(1, Ordering::Relaxed);
+                if self.fail_sync.load(Ordering::Relaxed) {
+                    bail!("injected sync error");
+                }
+                self.inner.synchronize(stream)
+            }
+            fn default_stream(&self) -> u64 {
+                self.inner.default_stream()
+            }
+            fn memset(&self, ptr: DevicePtr, value: u8, bytes: usize) -> Result<()> {
+                self.inner.memset(ptr, value, bytes)
+            }
+            fn memset_async(
+                &self,
+                ptr: DevicePtr,
+                value: u8,
+                bytes: usize,
+                stream: u64,
+            ) -> Result<()> {
+                self.inner.memset_async(ptr, value, bytes, stream)
+            }
+            fn total_memory(&self) -> Result<usize> {
+                self.inner.total_memory()
+            }
+            fn free_memory(&self) -> Result<usize> {
+                self.inner.free_memory()
+            }
+        }
+
+        let gpu = SyncGuardGpu {
+            inner: RecordingGpu::new(),
+            fail_sync: AtomicBool::new(true),
+            sync_calls: AtomicUsize::new(0),
+            free_calls: AtomicUsize::new(0),
+        };
+        let w = gpu.alloc(64).expect("alloc w");
+        let mod_delta = DecodedTensorDelta::ModularDelta {
+            dtype: VariantDeltaDtype::U8,
+            num_elems: 64,
+            zz_delta_bytes: vec![0u8; 64],
+        };
+        assert!(
+            swapper
+                .apply_decoded_in_place(&gpu, w, &mod_delta, DeltaDirection::Apply, 7)
+                .is_err()
+        );
+        assert_eq!(
+            gpu.free_calls.load(Ordering::Relaxed),
+            0,
+            "failed sync after kernel launch must leak d_zz rather than UAF"
+        );
+
+        let raw_delta = DecodedTensorDelta::RawReplace {
+            dtype: VariantDeltaDtype::U8,
+            num_elems: 64,
+            raw_target_bytes: vec![0x33u8; 64],
+        };
+        assert!(
+            swapper
+                .apply_decoded_in_place(&gpu, w, &raw_delta, DeltaDirection::Apply, 7)
+                .is_err(),
+            "RawReplace must fail closed if synchronizing stream fails before copy_h2d"
+        );
+        assert!(gpu.inner.take_h2d_copies().len() <= 1);
     }
 }

@@ -914,6 +914,40 @@ impl MoeLayer {
             let is_ep_prefill =
                 ctx.config.ep_world_size > 1 && ctx.comm.is_some_and(|c| c.world_size() > 1);
             let gate_w = self.weights.shared_expert_gate.weight;
+            // Always drain any stale `GATE_SCALARS_READY` entry, but only forward precomputed
+            // gate scalars into QTIP's `reduce_slots8_blend_gatepre_bf16` when explicitly opted in
+            // via `ATLAS_QWEN4_QTIP_PREFILL_GATEPRE=1` so existing recipes that set
+            // `ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1` never change numerics silently (#0394).
+            let qtip_gatepre_opt_in =
+                mode.is_ok() && super::qtip_backend::qtip_prefill_gatepre_enabled()?;
+            let drained_gate_scalars =
+                super::qwen4_compact_ops::take_gate_scalars(input, gate_w, num_tokens);
+            let mut precomputed_gate_scalars = if qtip_gatepre_opt_in {
+                drained_gate_scalars
+            } else {
+                DevicePtr::NULL
+            };
+            // On QTIP prefill, `qwen4_compact_ops` does not run, so any `gate_scalars`
+            // precomputed by `upmix_roof` / `prefill_fused` (`ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1`)
+            // remain in `MXFP8_READY`. When `ATLAS_QWEN4_QTIP_PREFILL_GATEPRE=1` is enabled,
+            // consume that exact matching record here so `reduce_slots8_blend_gatepre_bf16`
+            // reuses the precomputed gate scalars without re-reading `[num_tokens, H]` BF16
+            // `normed` from DRAM.
+            let h_usize = ctx.config.hidden_size;
+            if qtip_gatepre_opt_in
+                && precomputed_gate_scalars.is_null()
+                && ctx.buffers.sizes().expert_up_out >= num_tokens * (h_usize + h_usize / 32)
+            {
+                let xq = ctx.buffers.expert_up_out();
+                let xs = xq.offset(num_tokens * h_usize);
+                let ss_ptr = ctx.buffers.moe_gate_scalars();
+                if let Some(pre) = crate::layers::qwen4_hyper::prefill_fused::take_prequant_mxfp8(
+                    input, xq, xs, num_tokens, stream,
+                ) && pre.has_gate_scalars(gate_w, ss_ptr)
+                {
+                    precomputed_gate_scalars = ss_ptr;
+                }
+            }
             let qtip_fused_blend = if mode.is_ok()
                 && has_shared
                 && !is_ep_prefill
@@ -926,9 +960,13 @@ impl MoeLayer {
                 if use_overlap {
                     overlap_join_guard.join()?;
                 }
-                Some((shared_down_out, gate_w))
+                super::qtip_backend::QtipPrefillSharedBlend::from_gate(
+                    shared_down_out,
+                    gate_w,
+                    Some(precomputed_gate_scalars),
+                )
             } else {
-                None
+                super::qtip_backend::QtipPrefillSharedBlend::None
             };
             let routed_res = match mode {
                 Ok(qtip) => self.forward_qtip_prefill_chunked(
@@ -955,16 +993,11 @@ impl MoeLayer {
             let join_res = shared_overlap_guard.join();
             routed_res?;
             join_res?;
-            let _ = super::qwen4_compact_ops::take_gate_scalars(
-                input,
-                self.weights.shared_expert_gate.weight,
-                num_tokens,
-            );
             let _ = crate::layers::qwen4_hyper::pending::take_shared_out_mxfp8(
                 shared_down_out,
                 num_tokens,
             );
-            if has_shared && !is_ep_prefill && qtip_fused_blend.is_none() {
+            if has_shared && !is_ep_prefill && !qtip_fused_blend.is_fused() {
                 if use_overlap {
                     overlap_join_guard.join()?;
                 }
@@ -1050,6 +1083,19 @@ impl MoeLayer {
         // IMPORTANT: write to scratch (ssm_deinterleaved), NOT in-place — `input` is
         // the residual and must be preserved for the subsequent residual add.
         let expert_input = if let Some(ref norm_w) = self.pre_expert_norm {
+            let need_bytes = num_tokens
+                .checked_mul(h as usize)
+                .and_then(|elems| elems.checked_mul(2))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "MoE pre_expert_norm buffer size overflow (M={num_tokens}, H={h})"
+                    )
+                })?;
+            anyhow::ensure!(
+                need_bytes <= ctx.buffers.sizes().ssm_deinterleaved,
+                "MoE pre_expert_norm needs {need_bytes} B (M={num_tokens}, H={h}) but ssm_deinterleaved is only {} B",
+                ctx.buffers.sizes().ssm_deinterleaved,
+            );
             let normed_buf = ctx.buffers.ssm_deinterleaved();
             let n_tokens = num_tokens as u32;
             let eps = ctx.config.rms_norm_eps as f32;

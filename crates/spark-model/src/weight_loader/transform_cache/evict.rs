@@ -641,6 +641,7 @@ mod tests {
         let index = super::super::CacheIndex {
             format_version: CACHE_FORMAT_VERSION,
             fingerprint: "aaaa".into(),
+            blob_file: super::super::default_blob_file(),
             blob_len: 512,
             entries: Vec::new(),
         };

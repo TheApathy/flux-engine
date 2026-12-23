@@ -35,6 +35,19 @@ use spark_runtime::weights::WeightStore;
 pub fn preflight(store: &WeightStore, config: &ModelConfig, use_speculative: bool) -> Result<()> {
     // Model-agnostic checks — driven purely by `store.names()` and
     // `config` (which already carries the parsed `config.json` values).
+    // Validate `pp_layer_offset + num_hidden_layers` BEFORE `check_layer_count`
+    // so an overflowing config fails closed instead of wrapping or mis-reporting
+    // missing layers inside `check_layer_count`.
+    let expected_end = config
+        .pp_layer_offset
+        .checked_add(config.num_hidden_layers)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Pre-flight: pp_layer_offset ({}) + num_hidden_layers ({}) overflows",
+                config.pp_layer_offset,
+                config.num_hidden_layers,
+            )
+        })?;
     check_quant_method(config)?;
     check_embedding_and_head(store)?;
     let max_layer_idx = check_layer_count(store, config)?;
@@ -46,16 +59,6 @@ pub fn preflight(store: &WeightStore, config: &ModelConfig, use_speculative: boo
     // consumability. The only model family where Atlas currently bails
     // rather than ignoring extra MTP layers is MiniMax — but the check
     // itself is discovery-based, not name-based.
-    let expected_end = config
-        .pp_layer_offset
-        .checked_add(config.num_hidden_layers)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "Pre-flight: pp_layer_offset ({}) + num_hidden_layers ({}) overflows",
-                config.pp_layer_offset,
-                config.num_hidden_layers,
-            )
-        })?;
     if use_speculative && max_layer_idx >= expected_end {
         check_mtp_consumability(config)?;
     }
@@ -433,5 +436,25 @@ mod tests {
             "model.layers.3.x",
         ]);
         assert!(super::preflight(&complete, &cfg, false).is_ok());
+    }
+
+    #[test]
+    fn pp_layer_offset_plus_num_hidden_layers_overflow_fails_before_layer_count() {
+        let mut cfg = atlas_core::config::ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.model_type = "qwen3_next".to_string();
+        cfg.pp_world_size = 2;
+        cfg.pp_rank = 1;
+        cfg.pp_layer_offset = usize::MAX;
+        cfg.num_hidden_layers = 4;
+        cfg.num_experts = 0;
+
+        let st = store(&["model.embed_tokens.weight", "model.layers.0.x"]);
+        let err = super::preflight(&st, &cfg, false)
+            .expect_err("overflowing pp_layer_offset + num_hidden_layers must fail closed");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("overflows"),
+            "overflow check must fire before check_layer_count; got: {msg}"
+        );
     }
 }

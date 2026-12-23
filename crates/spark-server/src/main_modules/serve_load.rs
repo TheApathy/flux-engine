@@ -1250,10 +1250,7 @@ pub(crate) fn load_model(
         let dsv41_dir = std::env::var_os("ATLAS_DSV41_MODEL_DIR")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| model_dir.clone());
-        let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
+        let max_chunk = spark_model::factory::dsv41_chunk()?;
         let dsv41_model = spark_model::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             &store,

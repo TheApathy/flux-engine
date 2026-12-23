@@ -273,8 +273,60 @@ fn header_estimation_rejects_shape_and_byte_overflow() {
     assert!(estimate_has_fp8(&paths, &|_| false).is_err());
 }
 
+/// Regression: every shard in a Hugging Face cache snapshot is a link to
+/// `../../blobs/<sha>`, outside the snapshot directory that is passed as `model_dir`.
+#[cfg(unix)]
 #[test]
-fn index_shard_resolution_rejects_traversal_absolute_symlink_escape_and_non_regular() {
+fn huggingface_cache_snapshot_with_linked_shards_loads() {
+    let repo = Fixture::new();
+    repo.shard("source.safetensors", &[("w", 16)]);
+    let snapshot = repo.0.join("snapshots/rev");
+    std::fs::create_dir_all(&snapshot).unwrap();
+    std::fs::create_dir(repo.0.join("blobs")).unwrap();
+    std::fs::rename(repo.0.join("source.safetensors"), repo.0.join("blobs/sha")).unwrap();
+    std::os::unix::fs::symlink("../../blobs/sha", snapshot.join("model.safetensors")).unwrap();
+
+    assert_eq!(
+        resolve_shard_path(&snapshot, "model.safetensors").unwrap(),
+        snapshot.join("model.safetensors")
+    );
+    let gpu = MockGpuBackend::new();
+    assert!(loader(0).load(&snapshot, &gpu, 0).is_ok());
+    assert!(
+        crate::fast_weights::FastSafetensorsLoader::new()
+            .load(&snapshot, &gpu, 0)
+            .is_ok()
+    );
+}
+
+/// Without an index the loader discovers shards by name. Opening a FIFO blocks until a
+/// writer appears, so it must be refused before the open. Runs on its own thread so a
+/// regression fails instead of hanging the suite.
+#[cfg(unix)]
+#[test]
+fn unindexed_fifo_shard_is_refused_without_blocking() {
+    use std::os::unix::ffi::OsStrExt;
+    let fixture = Fixture::new();
+    let fifo = fixture.0.join("model.safetensors-00001.safetensors");
+    let c_path = std::ffi::CString::new(fifo.as_os_str().as_bytes()).unwrap();
+    // SAFETY: `c_path` is a valid NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(c_path.as_ptr(), 0o600) }, 0);
+
+    let dir = fixture.0.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let result = loader(0).load(&dir, &MockGpuBackend::new(), 0);
+        let _ = tx.send(result.err().map(|e| format!("{e:#}")));
+    });
+    let error = rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("loader blocked opening a FIFO shard")
+        .expect("a FIFO shard must be refused");
+    assert!(error.contains("not a regular file"), "{error}");
+}
+
+#[test]
+fn index_shard_resolution_rejects_traversal_absolute_and_non_regular() {
     let fixture = Fixture::new();
     let outside = Fixture::new();
     outside.shard("outside.safetensors", &[("w", 16)]);
@@ -300,28 +352,18 @@ fn index_shard_resolution_rejects_traversal_absolute_symlink_escape_and_non_regu
     std::fs::create_dir(fixture.0.join("dir.safetensors")).unwrap();
     assert!(resolve_shard_path(&fixture.0, "dir.safetensors").is_err());
 
-    // Symlink escaping model_dir must be rejected by both SafetensorsLoader and FastSafetensorsLoader.
+    // A link is no way around the regular-file check, and a dangling link is an error.
     #[cfg(unix)]
-    {
-        std::os::unix::fs::symlink(
-            outside.0.join("outside.safetensors"),
-            fixture.0.join("escape.safetensors"),
-        )
-        .unwrap();
-        assert!(resolve_shard_path(&fixture.0, "escape.safetensors").is_err());
-
-        fixture.index(
-            "model.safetensors.index.json",
-            &[("w", "escape.safetensors")],
-        );
-        let gpu = MockGpuBackend::new();
-        assert!(loader(0).load(&fixture.0, &gpu, 0).is_err());
+    for (name, target) in [
+        ("device.safetensors", "/dev/zero"),
+        ("linked_dir.safetensors", "dir.safetensors"),
+        ("dangling.safetensors", "missing.safetensors"),
+    ] {
+        std::os::unix::fs::symlink(target, fixture.0.join(name)).unwrap();
         assert!(
-            crate::fast_weights::FastSafetensorsLoader::new()
-                .load(&fixture.0, &gpu, 0)
-                .is_err()
+            resolve_shard_path(&fixture.0, name).is_err(),
+            "resolve_shard_path must reject {name:?} -> {target:?}"
         );
-        assert_eq!(gpu.alloc_count(), 0);
     }
 
     // Traversal via index JSON is rejected before any GPU allocation.

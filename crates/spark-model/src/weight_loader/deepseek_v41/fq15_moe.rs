@@ -1082,6 +1082,9 @@ pub struct Fq15RoutedMoe {
     all_mask: DevicePtr,
     logits_dev: DevicePtr,
     image_dev: DevicePtr,
+    /// Tracks whether `image_dev` holds any non-zero multimodal token flags; allows text-only
+    /// prefill and CUDA-graphed decode/verify passes to skip H2D/memset completely (`K1`).
+    image_dev_dirty: std::sync::atomic::AtomicBool,
     route_idx_dev: DevicePtr,
     route_w_dev: DevicePtr,
     x_rot_dev: DevicePtr,
@@ -1440,9 +1443,171 @@ fn plan_apex_hybrid_budget(
         desired_slots
             .max(min_slots)
             .min(cold_count)
-            .min(max_budget_slots.max(1))
+            .min(max_budget_slots)
     };
     (pinned, slot_bytes, num_slots, pinned_bytes, cold_count)
+}
+
+/// Validates that a hybrid cold LRU pool has enough slots to serve an entire 384-expert prefill
+/// chunk without crashing `ExpertLruCache::select_victim` (`K5(2)`).
+fn validate_hybrid_lru_slots(
+    cold_count: usize,
+    num_slots: usize,
+    slot_bytes: usize,
+    uma_budget_bytes: u64,
+    post_plan_scratch_bytes: u64,
+) -> Result<()> {
+    let min_slots = ROUTER_EXPERTS.min(cold_count);
+    ensure!(
+        cold_count == 0 || num_slots >= min_slots,
+        "insufficient UMA budget for hybrid MoE cold LRU pool: need at least {min_slots} slots \
+         ({:.2} GiB at {:.2} MiB/slot) for a full prefill chunk, only {num_slots} fit in {:.2} GiB \
+         net MoE budget (after reserving {:.1} MiB post-plan scratch)",
+        (min_slots * slot_bytes) as f64 / (1024.0 * 1024.0 * 1024.0),
+        slot_bytes as f64 / (1024.0 * 1024.0),
+        uma_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0),
+        post_plan_scratch_bytes as f64 / (1024.0 * 1024.0),
+    );
+    Ok(())
+}
+
+/// Computes the exact post-plan GPU/pinned scratch bytes allocated by
+/// [`Fq15RoutedMoe::load_with_shared_lut`] after expert pinning/residency planning (`K5(1)`).
+///
+/// Subtracting this from `uma_budget_bytes` before calling `plan_apex_hybrid_budget` /
+/// `resolve_resident_limit` prevents post-plan MoE scratch (`~668 MiB` compact FP8 to `~1.54 GiB`
+/// full FP32 at `max_t = 8192`) from eating into the UMA headroom floor.
+#[must_use]
+fn fq15_post_plan_scratch_bytes(
+    format: Fq15Format,
+    max_t: usize,
+    hidden: usize,
+    inter: usize,
+    all_apex_v2_fp8_capable: bool,
+    use_tc64_fp8_scratch: bool,
+    hybrid_lru_possible: bool,
+    max_expert_bytes: usize,
+) -> u64 {
+    let z = |b: usize| -> u64 { b.max(256) as u64 };
+    let max_picks = max_t.saturating_mul(TOP_K);
+    let mut total = 0u64;
+    // `all_mask`, `logits_dev`, `image_dev`, `route_idx_dev`, `route_w_dev`.
+    total = total
+        .saturating_add(ROUTER_EXPERTS as u64)
+        .saturating_add(z(max_t.saturating_mul(ROUTER_EXPERTS).saturating_mul(4)))
+        .saturating_add(z(max_t))
+        .saturating_add(z(max_picks.saturating_mul(4)))
+        .saturating_add(z(max_picks.saturating_mul(4)));
+
+    if format.is_qtip() {
+        let max_tiles = max_picks.min(ROUTER_EXPERTS).saturating_add(max_picks / 16);
+        if use_tc64_fp8_scratch {
+            total = total
+                .saturating_add(z(max_t.saturating_mul(hidden)))
+                .saturating_add(z(max_t.saturating_mul(4)))
+                .saturating_add(z(max_picks.saturating_mul(inter)))
+                .saturating_add(z(max_picks.saturating_mul(4)));
+        }
+        let down_picks_bytes = if all_apex_v2_fp8_capable {
+            max_picks.saturating_mul(hidden).saturating_mul(2).max(
+                max_t
+                    .min(768)
+                    .saturating_mul(TOP_K)
+                    .saturating_mul(hidden)
+                    .saturating_mul(4),
+            )
+        } else {
+            max_picks.saturating_mul(hidden).saturating_mul(4)
+        };
+        let h_buf_bytes = if all_apex_v2_fp8_capable {
+            max_t
+                .min(768)
+                .saturating_mul(TOP_K)
+                .saturating_mul(inter)
+                .saturating_mul(4)
+        } else {
+            max_picks.saturating_mul(inter).saturating_mul(4)
+        };
+        total = total
+            .saturating_add(z(down_picks_bytes))
+            .saturating_add(z(h_buf_bytes))
+            .saturating_add(z(max_picks.saturating_mul(4)))
+            .saturating_add(z(
+                (1usize.saturating_add(4usize.saturating_mul(max_tiles))).saturating_mul(4)
+            ));
+    } else {
+        total = total
+            .saturating_add(z(max_t.saturating_mul(hidden).saturating_mul(4)))
+            .saturating_add(z(max_picks.saturating_mul(inter).saturating_mul(4)));
+    }
+
+    if hybrid_lru_possible {
+        let staging_stride = (max_expert_bytes.saturating_add(2 * DIRECT_IO_ALIGN))
+            .next_multiple_of(DIRECT_IO_ALIGN);
+        let pinned_staging = HYBRID_NVME_WAVE
+            .saturating_mul(staging_stride)
+            .saturating_add(DIRECT_IO_ALIGN);
+        total = total
+            .saturating_add(pinned_staging as u64)
+            .saturating_add((ROUTER_EXPERTS * 8) as u64);
+    }
+    total
+}
+
+/// Builds per-token multimodal indicator bytes (`1` for `IMAGE_SENTINEL_ID`/`IMAGE_PAD_ID`, else `0`)
+/// or returns `None` when the pass contains only text tokens (`K1`).
+fn fq15_image_flags(token_ids: &[u32]) -> Option<Vec<u8>> {
+    use super::image_splice::{IMAGE_PAD_ID, IMAGE_SENTINEL_ID};
+    let has_image = token_ids
+        .iter()
+        .any(|&id| id == IMAGE_SENTINEL_ID || id == IMAGE_PAD_ID);
+    if !has_image {
+        return None;
+    }
+    Some(
+        token_ids
+            .iter()
+            .map(|&id| u8::from(id == IMAGE_SENTINEL_ID || id == IMAGE_PAD_ID))
+            .collect(),
+    )
+}
+
+/// Updates `image_dev` for multimodal routing (`bias_vl`) while remaining zero-GPU-op on text-only
+/// and CUDA-graphed passes (`K1`).
+fn sync_image_dev_flags(
+    gpu: &dyn GpuBackend,
+    image_dev: DevicePtr,
+    image_dev_dirty: &std::sync::atomic::AtomicBool,
+    max_t: usize,
+    token_ids: &[u32],
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if let Some(flags) = fq15_image_flags(token_ids) {
+        ensure!(
+            flags.len() <= max_t,
+            "Fq15RoutedMoe::begin_pass: token_ids len {} exceeds max_t {max_t}",
+            flags.len()
+        );
+        gpu.copy_h2d(&flags, image_dev)?;
+        image_dev_dirty.store(true, Ordering::Release);
+    } else if image_dev_dirty.load(Ordering::Acquire) {
+        gpu.memset(image_dev, 0, max_t)?;
+        image_dev_dirty.store(false, Ordering::Release);
+    }
+    Ok(())
+}
+
+/// Decodes a router expert ID from 4 little-endian `i32` bytes and validates `0 <= eid < ROUTER_EXPERTS` (`K10`).
+fn parse_router_expert_id(raw: &[u8]) -> Result<usize> {
+    let val = i32::from_le_bytes([raw[0], raw[1], raw[2], raw[3]]);
+    usize::try_from(val)
+        .ok()
+        .filter(|&eid| eid < ROUTER_EXPERTS)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "Fq15RoutedMoe router produced out-of-range expert id {val} (expected 0..{ROUTER_EXPERTS})"
+            )
+        })
 }
 
 fn apex_hybrid_enabled() -> bool {
@@ -1885,11 +2050,50 @@ impl Fq15RoutedMoe {
             e811_exp_sz
         };
 
+        let pre_any_apex_v2 = apex_headers
+            .as_ref()
+            .is_some_and(|hs| hs.iter().any(|h| h.layout == QtipaLayout::PlaneU64V2));
+        let pre_use_tc64_fp8_scratch = pre_any_apex_v2
+            && max_t > 768
+            && tc64_fp8_enabled()
+            && inter <= 4096
+            && inter.is_multiple_of(256);
+        let pre_all_apex_v2_fp8_capable = format == Fq15Format::QtipApex
+            && pre_any_apex_v2
+            && max_t > 768
+            && apex_d4_max_t() <= 768
+            && tc64_fp8_enabled()
+            && hidden.is_multiple_of(1024)
+            && hidden <= 8192
+            && inter <= 4096
+            && inter.is_multiple_of(256)
+            && apex_headers.as_ref().is_some_and(|hs| {
+                !hs.is_empty()
+                    && hs.iter().all(|h| {
+                        h.layout == QtipaLayout::PlaneU64V2
+                            && (h.flags & QTIPA_FLAG_HAD_1024_256) != 0
+                    })
+            });
+        let post_plan_scratch_bytes = fq15_post_plan_scratch_bytes(
+            format,
+            max_t,
+            hidden,
+            inter,
+            pre_all_apex_v2_fp8_capable,
+            pre_use_tc64_fp8_scratch,
+            format == Fq15Format::QtipApex
+                && apex_hybrid_enabled()
+                && std::env::var("ATLAS_DSV41_E811_MAX_UMA_LAYERS").is_err(),
+            max_expert_bytes,
+        );
+
         // Determine how many layers safely fit in UMA leaving enough headroom above both the
         // server's `FLUX_MEM_FLOOR_MIB` / `ATLAS_MEM_FLOOR_MIB` watchdog floor (default 12 GiB ->
         // 13.5 GiB headroom) and the startup ledger's `MemAvailable` qualification floor
         // (`6,656 MiB` + `512 MiB` OS jitter slack = `7.0 GiB`, unless
         // `ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1` is explicitly set).
+        // Subtract `post_plan_scratch_bytes` BEFORE pinning experts so post-plan MoE scratch does
+        // not eat into the headroom margin (`K5(1)`).
         let uma_budget_bytes = {
             let avail_bytes = (mem_available_gib().max(0.0) * (1024.0 * 1024.0 * 1024.0)) as u64;
             let configured_headroom_gib = resolve_uma_headroom_gib();
@@ -1923,7 +2127,9 @@ impl Fq15RoutedMoe {
                      set ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1 to allow lower headroom)"
                 );
             }
-            avail_bytes.saturating_sub(headroom_bytes)
+            avail_bytes
+                .saturating_sub(headroom_bytes)
+                .saturating_sub(post_plan_scratch_bytes)
         };
         let total_apex_bytes: u64 = apex_headers
             .as_ref()
@@ -1952,6 +2158,13 @@ impl Fq15RoutedMoe {
                 uma_budget_bytes,
                 desired_pool,
             );
+            validate_hybrid_lru_slots(
+                cold_count,
+                num_slots,
+                slot_bytes,
+                uma_budget_bytes,
+                post_plan_scratch_bytes,
+            )?;
             let actual_pool_bytes = if cold_count == 0 {
                 0
             } else {
@@ -1974,6 +2187,8 @@ impl Fq15RoutedMoe {
                 ),
                 cold_slots = if cold_count == 0 { 0 } else { num_slots },
                 max_cold_mb = format_args!("{:.2}", slot_bytes as f64 / (1024.0 * 1024.0)),
+                post_plan_scratch_mib =
+                    format_args!("{:.1}", post_plan_scratch_bytes as f64 / (1024.0 * 1024.0)),
                 budget_gib = format_args!(
                     "{:.2}",
                     uma_budget_bytes as f64 / (1024.0 * 1024.0 * 1024.0)
@@ -2680,6 +2895,7 @@ impl Fq15RoutedMoe {
             all_mask,
             logits_dev,
             image_dev,
+            image_dev_dirty: std::sync::atomic::AtomicBool::new(false),
             route_idx_dev,
             route_w_dev,
             x_rot_dev,
@@ -3576,8 +3792,14 @@ impl Drop for Fq15RoutedMoe {
 }
 
 impl V41RoutedMoe for Fq15RoutedMoe {
-    fn begin_pass(&self, _token_ids: &[u32]) -> Result<()> {
-        Ok(())
+    fn begin_pass(&self, token_ids: &[u32]) -> Result<()> {
+        sync_image_dev_flags(
+            self.gpu.as_ref(),
+            self.image_dev,
+            &self.image_dev_dirty,
+            self.max_t,
+            token_ids,
+        )
     }
 
     fn forward(
@@ -3803,7 +4025,7 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 let mut unique_cold = Vec::new();
                 let mut uma_hits = 0u64;
                 for c in idx_raw.chunks_exact(4) {
-                    let eid = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize;
+                    let eid = parse_router_expert_id(c)?;
                     if resident_ptrs[eid].is_some() {
                         uma_hits += 1;
                     } else if !seen_cold[eid] {
@@ -3999,8 +4221,8 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 gpu.copy_d2h(self.route_idx_dev, &mut idx_raw)?;
                 let eids: Vec<usize> = idx_raw
                     .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
-                    .collect();
+                    .map(parse_router_expert_id)
+                    .collect::<Result<Vec<_>>>()?;
 
                 let mut stage = self
                     .overflow
@@ -4371,8 +4593,8 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 gpu.copy_d2h(self.route_idx_dev, &mut idx_raw)?;
                 let eids: Vec<usize> = idx_raw
                     .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
-                    .collect();
+                    .map(parse_router_expert_id)
+                    .collect::<Result<Vec<_>>>()?;
 
                 let mut stage = self
                     .overflow
@@ -4521,8 +4743,8 @@ impl V41RoutedMoe for Fq15RoutedMoe {
                 gpu.copy_d2h(self.route_idx_dev, &mut idx_raw)?;
                 let eids: Vec<usize> = idx_raw
                     .chunks_exact(4)
-                    .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as usize)
-                    .collect();
+                    .map(parse_router_expert_id)
+                    .collect::<Result<Vec<_>>>()?;
 
                 let mut stage = self
                     .overflow
@@ -5119,5 +5341,171 @@ mod tests {
         assert_eq!(parsed.meta[0].b_gu, 1);
         assert_eq!(parsed.meta[0].b_dn, 1);
         assert_eq!(parsed.max_expert_bytes, b1_bytes);
+    }
+
+    #[test]
+    fn post_plan_scratch_reserve_matches_qtip_fp8_and_full_fp32_allocations() {
+        let max_exp = apex_expert_bytes(5120, 2304, 4, 4);
+        let compact_8192 = fq15_post_plan_scratch_bytes(
+            Fq15Format::QtipApex,
+            8192,
+            5120,
+            2304,
+            true,
+            true,
+            false,
+            max_exp,
+        );
+        let full_8192 = fq15_post_plan_scratch_bytes(
+            Fq15Format::QtipApex,
+            8192,
+            5120,
+            2304,
+            false,
+            false,
+            false,
+            max_exp,
+        );
+        let compact_2048 = fq15_post_plan_scratch_bytes(
+            Fq15Format::QtipApex,
+            2048,
+            5120,
+            2304,
+            true,
+            true,
+            false,
+            max_exp,
+        );
+        // At max_t=8192:
+        // - compact tc64_fp8 scratch is ~679 MiB (logits 12 + fp8 155 + down_picks 480 + h_buf 32).
+        // - full FP32 QTIP (no tc64_fp8) is ~1,405 MiB (logits 12 + down_picks 960 + h_buf 432).
+        assert!(
+            (650 * 1024 * 1024..=750 * 1024 * 1024).contains(&compact_8192),
+            "unexpected compact_8192 scratch: {compact_8192}"
+        );
+        assert!(
+            (1_390 * 1024 * 1024..=1_430 * 1024 * 1024).contains(&full_8192),
+            "unexpected full_8192 scratch: {full_8192}"
+        );
+        assert!(
+            compact_2048 < compact_8192 / 2,
+            "chunk 2048 scratch ({compact_2048}) should be well below half of chunk 8192 ({compact_8192})"
+        );
+        // Enabling hybrid LRU adds pinned staging reserve on top.
+        let hybrid_8192 = fq15_post_plan_scratch_bytes(
+            Fq15Format::QtipApex,
+            8192,
+            5120,
+            2304,
+            true,
+            true,
+            true,
+            max_exp,
+        );
+        assert!(hybrid_8192 > compact_8192);
+    }
+
+    #[test]
+    fn hybrid_lru_validation_rejects_undersized_cold_pool() {
+        let exp_bytes = apex_expert_bytes(5120, 2304, 3, 3);
+        let mk_hdr = || {
+            let mut rel = Vec::with_capacity(ROUTER_EXPERTS + 1);
+            let mut off = 0u64;
+            for _ in 0..ROUTER_EXPERTS {
+                rel.push(off);
+                off += exp_bytes as u64;
+            }
+            rel.push(off);
+            QtipaHeader {
+                layout: QtipaLayout::PlaneU64V2,
+                flags: 0,
+                payload_offset: 0,
+                rel_offsets: rel,
+                meta: vec![
+                    ApexExpertMeta {
+                        b_gu: 3,
+                        b_dn: 3,
+                        flags: 0,
+                        w2_off: 0,
+                    };
+                    ROUTER_EXPERTS
+                ],
+                payload_bytes: off as usize,
+                max_expert_bytes: exp_bytes,
+            }
+        };
+        let hdrs = vec![mk_hdr()];
+        let routers = vec![(
+            0usize,
+            RouterF32 {
+                gate_w: DevicePtr(0),
+                gate_w_bf16: None,
+                bias: vec![0.0; ROUTER_EXPERTS],
+                bias_vl: vec![0.0; ROUTER_EXPERTS],
+            },
+        )];
+        // Budget can hold only 10 experts (< ROUTER_EXPERTS=384): must fail closed at load time
+        // instead of silently clamping to num_slots=1..10 and crashing select_victim on prefill.
+        let tiny_budget = (10 * exp_bytes) as u64;
+        let (_, slot_bytes, num_slots, _, cold_count) =
+            plan_apex_hybrid_budget(&hdrs, &routers, None, tiny_budget, 1u64 << 30);
+        assert!(cold_count > num_slots);
+        assert!(
+            validate_hybrid_lru_slots(cold_count, num_slots, slot_bytes, tiny_budget, 0).is_err(),
+            "undersized cold LRU pool (num_slots={num_slots} < min={}) must be rejected",
+            ROUTER_EXPERTS.min(cold_count)
+        );
+    }
+
+    #[test]
+    fn begin_pass_image_flags_updates_multimodal_and_stays_zero_op_on_text() {
+        use super::super::image_splice::{IMAGE_PAD_ID, IMAGE_SENTINEL_ID};
+        use spark_runtime::gpu::mock::MockGpuBackend;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let gpu = MockGpuBackend::new();
+        let max_t = 8usize;
+        let image_dev = gpu.alloc(max_t).expect("alloc image_dev");
+        gpu.memset(image_dev, 0, max_t).expect("zero image_dev");
+        let dirty = AtomicBool::new(false);
+
+        // 1. Text-only pass when clean: zero GPU ops (CUDA-graph safe).
+        sync_image_dev_flags(&gpu, image_dev, &dirty, max_t, &[10, 20, 30]).expect("text 1");
+        assert!(!dirty.load(Ordering::Acquire));
+
+        // 2. Multimodal pass uploads exact 0/1 flags for IMAGE_SENTINEL_ID & IMAGE_PAD_ID.
+        sync_image_dev_flags(
+            &gpu,
+            image_dev,
+            &dirty,
+            max_t,
+            &[10, IMAGE_SENTINEL_ID, IMAGE_PAD_ID, 42],
+        )
+        .expect("vl pass");
+        assert!(dirty.load(Ordering::Acquire));
+        let mut readback = vec![0u8; max_t];
+        gpu.copy_d2h(image_dev, &mut readback).expect("d2h vl");
+        assert_eq!(&readback[..4], &[0, 1, 1, 0]);
+
+        // 3. Oversized multimodal pass fails closed.
+        let too_many = vec![IMAGE_PAD_ID; max_t + 1];
+        assert!(sync_image_dev_flags(&gpu, image_dev, &dirty, max_t, &too_many).is_err());
+
+        // 4. Subsequent text-only pass zeroes image_dev once and resets dirty=false.
+        sync_image_dev_flags(&gpu, image_dev, &dirty, max_t, &[10, 20]).expect("text 2");
+        assert!(!dirty.load(Ordering::Acquire));
+        gpu.copy_d2h(image_dev, &mut readback).expect("d2h cleared");
+        assert!(readback.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn parse_router_expert_id_rejects_negative_and_out_of_range() {
+        assert_eq!(parse_router_expert_id(&0i32.to_le_bytes()).unwrap(), 0);
+        assert_eq!(
+            parse_router_expert_id(&((ROUTER_EXPERTS - 1) as i32).to_le_bytes()).unwrap(),
+            ROUTER_EXPERTS - 1
+        );
+        assert!(parse_router_expert_id(&(-1i32).to_le_bytes()).is_err());
+        assert!(parse_router_expert_id(&(ROUTER_EXPERTS as i32).to_le_bytes()).is_err());
     }
 }

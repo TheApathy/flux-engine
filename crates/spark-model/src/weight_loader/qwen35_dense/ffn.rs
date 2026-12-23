@@ -140,6 +140,7 @@ impl TansBf16DenseLoadState {
             bpw = format_args!("{bpw:.2}"),
             freed_mib = format_args!("{freed_mib:.1}"),
             scratch_mib = format_args!("{scratch_mib:.1}"),
+            scratch_cublaslt = crate::layers::ops::tans_scratch_cublas_default(),
             "Qwen3.5 dense: lossless tANS-BF16 dense FFN compression complete (raw BF16 buffers freed, 1 shared prefill scratch slab)"
         );
     }
@@ -238,8 +239,37 @@ impl<'a> DenseFfnLoadContext<'a> {
             self.gpu,
         )?;
         ffn_layer.set_bf16_weights(gate_bf16, up_bf16, down_bf16);
+        ffn_layer.set_tans_scratch_cublas(crate::layers::ops::tans_scratch_cublas_default());
         let saved_bytes = ffn_layer
-            .compress_bf16_weights_to_tans_releasing_raw(self.gpu, hidden, intermediate, scratch)
+            .compress_bf16_weights_to_tans_releasing_with(
+                self.gpu,
+                hidden,
+                intermediate,
+                scratch,
+                |raw_bf16| {
+                    let mut first_err: Option<anyhow::Error> = None;
+                    for (proj, ptr) in [
+                        ("down_proj", raw_bf16.down_proj.weight),
+                        ("up_proj", raw_bf16.up_proj.weight),
+                        ("gate_proj", raw_bf16.gate_proj.weight),
+                    ] {
+                        let name = format!("{layer_prefix}.mlp.{proj}.weight");
+                        if let Err(err) = self.store.release_consumed_alias(
+                            &name,
+                            ptr,
+                            WeightDtype::BF16,
+                            self.gpu,
+                        ) && first_err.is_none()
+                        {
+                            first_err = Some(err);
+                        }
+                    }
+                    match first_err {
+                        Some(err) => Err(err),
+                        None => Ok(()),
+                    }
+                },
+            )
             .with_context(|| {
                 format!(
                     "compressing Qwen3.5 dense BF16 FFN layer {layer} ({layer_prefix}) to tANS-BF16"
@@ -661,6 +691,11 @@ mod tans_bf16_tests {
             };
             assert!(dense_layer.has_tans_bf16());
             assert!(dense_layer.has_tans_bf16_prefill());
+            assert_eq!(
+                dense_layer.tans_scratch_cublas,
+                crate::layers::ops::tans_scratch_cublas_default(),
+                "loader must select the scratch GEMM route"
+            );
             // NVFP4 transpose/predequant transforms must NOT have run on null placeholder weights.
             assert!(dense_layer.weights.gate_proj.is_null());
             assert!(dense_layer.weights.up_proj.is_null());
@@ -689,6 +724,19 @@ mod tans_bf16_tests {
                 gpu.read_alloc(ptr).is_none(),
                 "raw BF16 buffer {ptr:?} must be freed immediately"
             );
+        }
+        for layer in 0..cfg.num_hidden_layers {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                let name = format!("model.layers.{layer}.mlp.{proj}.weight");
+                assert!(
+                    !store.contains(&name),
+                    "WeightStore must tombstone consumed tensor {name} (L1)"
+                );
+                assert!(
+                    store.get(&name).is_err(),
+                    "WeightStore::get must fail closed on consumed tensor {name} (L1)"
+                );
+            }
         }
         assert_eq!(gpu.invalid_free_count(), 0);
 

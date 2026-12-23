@@ -606,7 +606,7 @@ pub(super) fn new_state(
 
 // ── Scheduler hooks ──────────────────────────────────────────────────────────
 
-fn view(a: &ActiveSeq) -> SeqView {
+pub(super) fn view(a: &ActiveSeq) -> SeqView {
     SeqView {
         inside_thinking: a.inside_thinking,
         think_ended: a.think_ended,

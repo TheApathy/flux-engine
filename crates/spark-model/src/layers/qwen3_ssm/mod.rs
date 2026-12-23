@@ -552,6 +552,28 @@ pub struct Qwen3SsmLayer {
     fp8_gemm_t_m128_k: KernelHandle, // M128: halves B re-reads for out_proj at ISL > 128
     pub(crate) loop_loras: Vec<Option<std::sync::Arc<crate::loop_adapter::SsmPassLora>>>,
     pub(crate) loop_ba_per_pass: Vec<Option<DenseWeight>>,
+    /// Global transformer layer index (`0..num_hidden_layers`), populated by model loaders so
+    /// per-layer opt-in policies (e.g. `ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4`) can protect
+    /// leading/trailing edge layers and fail closed when absent.
+    layer_idx: Option<usize>,
+}
+
+impl Qwen3SsmLayer {
+    /// Record this layer's global transformer layer index (`0..num_hidden_layers`).
+    pub(crate) fn set_layer_idx(&mut self, layer_idx: usize) {
+        self.layer_idx = Some(layer_idx);
+    }
+
+    /// Parse the trailing layer index from a HuggingFace weight prefix such as
+    /// `"model.layers.8"` or `"model.language_model.layers.31"`.
+    #[must_use]
+    pub(crate) fn parse_layer_idx_from_prefix(lp: &str) -> Option<usize> {
+        let (_, tail) = lp.rsplit_once(".layers.")?;
+        if tail.is_empty() || !tail.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        tail.parse::<usize>().ok()
+    }
 }
 
 const _: () = {

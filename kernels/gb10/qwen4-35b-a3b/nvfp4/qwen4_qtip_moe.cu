@@ -2059,6 +2059,66 @@ void qwen4_qtip_reduce_slots8_blend_bf16(
     *reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(tok) * 2048 + tid * 8) = packed;
 }
 
+// 0-SMEM, 0-barrier fused 8-slot BF16 reduction + precomputed shared-expert gate blend (`W8-2`).
+// Consumes `gate_scalars[tok]` already computed by `upmix_roof` / `hc_bm64_mxfp8` (opt-in via
+// `ATLAS_QWEN4_QTIP_PREFILL_GATEPRE=1` alongside `ATLAS_QWEN4_PREFILL_MHC_GATEPRE=1`).
+// Theoretical DRAM traffic avoided: `67.1 MB/layer` (`2.68 GB` / 16K prefill across 40 layers) of
+// `normed` BF16 re-reads plus 2x `__syncthreads()` per token CTA (not a measured speedup claim).
+// Numerics contract: bit-identical to `qwen4_qtip_reduce_slots8_blend_bf16` when fed the exact same
+// `gate_scalars[tok]`; when fed `hc_bm64_mxfp8` / `upmix_roof` gate scalars, low-bit differences
+// occur because the producer uses a different dot-reduction order and `hc_fast_sigmoid_tanh`
+// (`0.5 * tanh.approx.f32 + 0.5`) rather than `1 / (1 + __expf(-v))`.
+extern "C" __global__ __launch_bounds__(256, 4)
+void qwen4_qtip_reduce_slots8_blend_gatepre_bf16(
+    const __nv_bfloat16* __restrict__ slot_out_bf16,
+    const __nv_bfloat16* __restrict__ shared_out,
+    const float* __restrict__ gate_scalars,
+    __nv_bfloat16* __restrict__ out_bf16,
+    int M
+) {
+    const int tok = blockIdx.x;
+    if (tok >= M) return;
+    const int tid = threadIdx.x;
+    const float gate_scale = (gate_scalars != nullptr) ? __ldg(gate_scalars + tok) : 1.0f;
+
+    float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+
+    const int64_t tok_base = static_cast<int64_t>(tok) * 8 * 2048 + tid * 8;
+    #pragma unroll
+    for (int slt = 0; slt < 8; ++slt) {
+        const uint4 raw = *reinterpret_cast<const uint4*>(slot_out_bf16 + tok_base + slt * 2048);
+        const __nv_bfloat162* b2 = reinterpret_cast<const __nv_bfloat162*>(&raw);
+        const float2 f0 = __bfloat1622float2(b2[0]);
+        const float2 f1 = __bfloat1622float2(b2[1]);
+        const float2 f2 = __bfloat1622float2(b2[2]);
+        const float2 f3 = __bfloat1622float2(b2[3]);
+        a0 += f0.x; a1 += f0.y;
+        a2 += f1.x; a3 += f1.y;
+        a4 += f2.x; a5 += f2.y;
+        a6 += f3.x; a7 += f3.y;
+    }
+
+    const uint4 sh_raw = *reinterpret_cast<const uint4*>(shared_out + static_cast<int64_t>(tok) * 2048 + tid * 8);
+    const __nv_bfloat162* sh_b2 = reinterpret_cast<const __nv_bfloat162*>(&sh_raw);
+    const float2 s0 = __bfloat1622float2(sh_b2[0]);
+    const float2 s1 = __bfloat1622float2(sh_b2[1]);
+    const float2 s2 = __bfloat1622float2(sh_b2[2]);
+    const float2 s3 = __bfloat1622float2(sh_b2[3]);
+    a0 = fmaf(gate_scale, s0.x, a0); a1 = fmaf(gate_scale, s0.y, a1);
+    a2 = fmaf(gate_scale, s1.x, a2); a3 = fmaf(gate_scale, s1.y, a3);
+    a4 = fmaf(gate_scale, s2.x, a4); a5 = fmaf(gate_scale, s2.y, a5);
+    a6 = fmaf(gate_scale, s3.x, a6); a7 = fmaf(gate_scale, s3.y, a7);
+
+    uint4 packed;
+    __nv_bfloat162* dst_b2 = reinterpret_cast<__nv_bfloat162*>(&packed);
+    dst_b2[0] = __floats2bfloat162_rn(a0, a1);
+    dst_b2[1] = __floats2bfloat162_rn(a2, a3);
+    dst_b2[2] = __floats2bfloat162_rn(a4, a5);
+    dst_b2[3] = __floats2bfloat162_rn(a6, a7);
+    *reinterpret_cast<uint4*>(out_bf16 + static_cast<int64_t>(tok) * 2048 + tid * 8) = packed;
+}
+
 // ============================================================================
 // 5. Instantiated `extern "C"` Entry Points for BITS_X2 in {4, 5, 6, 7, 8}
 // ============================================================================

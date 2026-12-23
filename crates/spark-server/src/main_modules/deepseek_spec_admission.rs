@@ -8,7 +8,7 @@ use anyhow::{Result, bail};
 pub(super) enum Admission {
     OtherModel,
     Plain { generic_spec_flag_ignored: bool },
-    InternalGreedy { generic_spec_flag_redundant: bool },
+    InternalDspark { generic_spec_flag_redundant: bool },
 }
 
 pub(super) fn admit(
@@ -36,7 +36,7 @@ pub(super) fn admit(
         );
     }
     if internal_dspark {
-        Ok(Admission::InternalGreedy {
+        Ok(Admission::InternalDspark {
             generic_spec_flag_redundant: generic_speculative,
         })
     } else {
@@ -57,11 +57,11 @@ pub(super) fn log(admission: Admission) {
         Admission::Plain {
             generic_spec_flag_ignored: false,
         } => tracing::info!("DeepSeek-V4.1 speculation admission: PLAIN target-only"),
-        Admission::InternalGreedy {
+        Admission::InternalDspark {
             generic_spec_flag_redundant,
         } => {
             tracing::info!(
-                "DeepSeek-V4.1 speculation admission: internal DSpark GREEDY admitted; sampled requests HOLD on ordinary decode; external DFlash OFF"
+                "DeepSeek-V4.1 internal DSpark admitted. The scheduler determines greedy and sampled eligibility per request. External DFlash OFF"
             );
             if generic_spec_flag_redundant {
                 tracing::warn!(
@@ -75,6 +75,37 @@ pub(super) fn log(admission: Admission) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn admission_leaves_sampled_dispatch_to_scheduler() {
+        #[derive(Clone, Default)]
+        struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+        impl std::io::Write for Capture {
+            fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(data);
+                Ok(data.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let buffer = Capture::default();
+        let writer = buffer.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .without_time()
+            .with_ansi(false)
+            .with_writer(move || writer.clone())
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            log(admit("deepseek_v41", false, false, Some("1")).unwrap());
+        });
+        let output = String::from_utf8(buffer.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            output.contains("greedy and sampled eligibility"),
+            "{output}"
+        );
+        assert!(!output.contains("sampled requests HOLD"), "{output}");
+    }
 
     #[test]
     fn complete_deepseek_admission_matrix_is_fail_closed() {
@@ -96,13 +127,13 @@ mod tests {
         );
         assert_eq!(
             admit("deepseek_v41", false, false, Some("1")).unwrap(),
-            Admission::InternalGreedy {
+            Admission::InternalDspark {
                 generic_spec_flag_redundant: false
             }
         );
         assert_eq!(
             admit("deepseek_v41", false, true, Some("1")).unwrap(),
-            Admission::InternalGreedy {
+            Admission::InternalDspark {
                 generic_spec_flag_redundant: true
             }
         );

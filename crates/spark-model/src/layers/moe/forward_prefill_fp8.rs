@@ -215,6 +215,19 @@ impl MoeLayer {
         // 4.5. Pre-expert norm (e.g. Gemma-4 26B): apply into scratch so `input`
         // stays intact for downstream residual additions and shared-gate blend.
         let expert_input = if let Some(ref norm_w) = self.pre_expert_norm {
+            let need_bytes = num_tokens
+                .checked_mul(h as usize)
+                .and_then(|elems| elems.checked_mul(2))
+                .ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "MoE FP8 pre_expert_norm buffer size overflow (M={num_tokens}, H={h})"
+                    )
+                })?;
+            anyhow::ensure!(
+                need_bytes <= ctx.buffers.sizes().ssm_deinterleaved,
+                "MoE FP8 pre_expert_norm needs {need_bytes} B (M={num_tokens}, H={h}) but ssm_deinterleaved is only {} B",
+                ctx.buffers.sizes().ssm_deinterleaved,
+            );
             let normed_buf = ctx.buffers.ssm_deinterleaved();
             let eps = ctx.config.rms_norm_eps as f32;
             ops::rms_norm(

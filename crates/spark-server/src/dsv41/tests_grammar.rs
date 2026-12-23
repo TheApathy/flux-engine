@@ -146,6 +146,81 @@ fn rust_xgrammar_masks_match_python_xgrammar() {
     );
 }
 
+#[test]
+fn dsml_checks_nested_fields_and_typed_enums() {
+    use crate::dsv41::grammar::build_tool_grammar_body;
+    let tools = [serde_json::json!({"name":"visit","parameters":{
+        "type":"object", "required":["params"], "properties":{
+            "params":{"type":"object", "required":["b"], "properties":{
+                "a":{"type":"string"},
+                "b":{"type":"integer", "enum":[1,2]},
+                "c":{"type":"array", "items":{"type":"boolean","enum":[true]}}
+            }}
+        }
+    }})];
+    let body = build_tool_grammar_body(&tools, 1).unwrap();
+    let mut vocab: Vec<String> = (0u8..128).map(|b| char::from(b).to_string()).collect();
+    vocab.extend(["｜".to_string(), "<eos>".to_string()]);
+    let mut engine = crate::grammar::GrammarEngine::new(&vocab, &[129]).unwrap();
+    let compiled = engine.compile_ebnf(&body, "root").unwrap();
+    let accepts = |value: &str| {
+        let mut m = xgrammar::GrammarMatcher::new(&compiled, None, true, -1).unwrap();
+        let call = format!(
+            "<｜DSML｜ invoke name=\"visit\">\n<｜DSML｜ parameter name=\"params\" string=\"false\">{value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+        );
+        m.accept_string(&call, false) && m.is_terminated()
+    };
+    for valid in [
+        r#"{"b":1}"#,
+        r#"{"a":"x", "b":2,"c":[true]}"#,
+        r#"{"b":2,"c":[]}"#,
+    ] {
+        assert!(accepts(valid), "{valid}");
+    }
+    for bad in [
+        "{}",
+        r#"{"b":3}"#,
+        r#"{"b":"1"}"#,
+        r#"{"b":1,"c":[false]}"#,
+        r#"{"b":1,"b":2}"#,
+    ] {
+        assert!(!accepts(bad), "{bad}");
+    }
+}
+
+#[test]
+fn dsml_mixed_enum_requires_the_matching_type_flag_and_member() {
+    let tools = [serde_json::json!({"name":"pick","parameters":{
+        "type":"object", "required":["mode"],
+        "properties":{"mode":{"enum":["auto",1,2]}}
+    }})];
+    let body = super::grammar::build_tool_grammar_body(&tools, 1).unwrap();
+    let mut vocab: Vec<String> = (0u8..128).map(|b| char::from(b).to_string()).collect();
+    vocab.extend(["｜".to_string(), "<eos>".to_string()]);
+    let mut engine = crate::grammar::GrammarEngine::new(&vocab, &[129]).unwrap();
+    let compiled = engine.compile_ebnf(&body, "root").unwrap();
+    for (flag, value, expected) in [
+        (true, "auto", true),
+        (false, "1", true),
+        (false, "2", true),
+        (true, "1", false),
+        (false, "auto", false),
+        (false, r#""auto""#, false),
+        (true, "other", false),
+        (false, "3", false),
+    ] {
+        let call = format!(
+            "<｜DSML｜ invoke name=\"pick\">\n<｜DSML｜ parameter name=\"mode\" string=\"{flag}\">{value}</｜DSML｜ parameter>\n</｜DSML｜ invoke>\n"
+        );
+        let mut matcher = xgrammar::GrammarMatcher::new(&compiled, None, true, -1).unwrap();
+        assert_eq!(
+            matcher.accept_string(&call, false) && matcher.is_terminated(),
+            expected,
+            "{call}"
+        );
+    }
+}
+
 /// Mask dump for the xgrammar range-fix before/after comparison (run on each
 /// build, diff with DSV41_PORT/parity/diff_range_fix_masks.py). Ignored unless
 /// MASK_DUMP names an output file. Grammars: Qwen3.5 qwen3_coder and hermes

@@ -63,6 +63,9 @@ impl WeightLoader for SafetensorsLoader {
                     })
                     .collect();
                 shards.sort();
+                for shard in &shards {
+                    ensure_regular_shard(shard)?;
+                }
                 if shards.is_empty() {
                     bail!(
                         "No safetensor files found in {}. Expected model.safetensors*, \
@@ -231,34 +234,31 @@ pub(crate) fn validate_shard_filename(
 /// Validate and resolve a safetensors shard filename inside `model_dir`.
 ///
 /// Rejects empty names, NUL/backslash characters, absolute paths, `..`/`.`
-/// traversal components, symlinks resolving outside `model_dir`, and non-regular
-/// files (devices, FIFOs, directories) before any file is opened or memory-mapped.
+/// traversal components, dangling links, and targets that are not regular files
+/// (devices, FIFOs, directories) before any file is opened or memory-mapped.
+///
+/// The shard name comes from the checkpoint and is not trusted. A symlink already in
+/// `model_dir` is followed even when it leaves the directory: every shard in a Hugging Face
+/// cache snapshot links to `../../blobs/<sha>`, and local variants link shards from a sibling
+/// model. A checkpoint unpacked from an untrusted archive can carry its author's links; those
+/// can only make the server read another regular file that parses as safetensors.
 pub(crate) fn resolve_shard_path(model_dir: &Path, shard_name: &str) -> Result<std::path::PathBuf> {
     let candidate = validate_shard_filename(model_dir, shard_name)?;
-    let canonical_dir = std::fs::canonicalize(model_dir)
-        .with_context(|| format!("Failed to canonicalize model dir {}", model_dir.display()))?;
-    let canonical_shard = std::fs::canonicalize(&candidate).with_context(|| {
-        format!(
-            "Failed to resolve safetensors shard {}",
-            candidate.display()
-        )
-    })?;
-    anyhow::ensure!(
-        canonical_shard.starts_with(&canonical_dir),
-        "safetensors shard '{shard_name}' resolves outside model directory {}",
-        model_dir.display()
-    );
-    let meta = std::fs::metadata(&canonical_shard).with_context(|| {
-        format!(
-            "Failed to stat safetensors shard {}",
-            canonical_shard.display()
-        )
-    })?;
+    ensure_regular_shard(&candidate)?;
+    Ok(candidate)
+}
+
+/// Require `path`, after following links, to be a regular file. Checked before opening,
+/// because opening a FIFO blocks until a writer appears.
+fn ensure_regular_shard(path: &Path) -> Result<()> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("Failed to resolve safetensors shard {}", path.display()))?;
     anyhow::ensure!(
         meta.is_file(),
-        "safetensors shard '{shard_name}' is not a regular file"
+        "safetensors shard {} is not a regular file",
+        path.display()
     );
-    Ok(candidate)
+    Ok(())
 }
 
 pub(crate) fn combined_admission_bytes(

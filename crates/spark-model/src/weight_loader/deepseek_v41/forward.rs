@@ -880,7 +880,10 @@ impl V41Forward {
     /// `mtp.0.main_proj`, ~539 MiB FP8 -> ~303 MiB NVFP4) whenever NVFP4 spine is active
     /// (`All`, `AttnOnly`, or `SharedOnly`), reclaiming the source FP8 tensors from `store`.
     /// Skips allocation entirely when backbone dense spine stays in FP8 (`Nvfp4SpineMode::Off`).
-    /// Call before [`Self::own_allocations`] and [`super::dspark::Dspark::new_with_apex`].
+    /// Safe to call before or after [`Self::own_allocations`]: newly allocated NVFP4 buffers
+    /// are adopted into `self.allocs` if ownership has already been transferred, or collected
+    /// from `self.dspark` when [`Self::own_allocations`] runs later. Call before
+    /// [`super::dspark::Dspark::new_with_apex`].
     ///
     /// # Errors
     /// Returns an error if GPU quantization or store reclamation fails.
@@ -935,7 +938,6 @@ impl V41Forward {
             }
         }
         ops.gpu.synchronize(ops.stream)?;
-        guard.ptrs.clear();
 
         let reclaim_fp8 = std::env::var("ATLAS_DSV41_NVFP4_RECLAIM_FP8").as_deref() != Ok("0");
         let mut freed_bytes = 0usize;
@@ -972,6 +974,16 @@ impl V41Forward {
                     release_linear(&format!("mtp.{k}.{suffix}"), w)?;
                 }
             }
+        }
+        // Only disarm `guard` AFTER all fallible `release_consumed_alias` calls succeed (`K7`).
+        // If `self.allocs` already owns allocations (called after `own_allocations`), adopt the
+        // new NVFP4 pointers immediately so they are freed on drop.
+        if self.allocs.is_owned() {
+            for p in guard.ptrs.drain(..) {
+                self.allocs.adopt(p);
+            }
+        } else {
+            guard.ptrs.clear();
         }
         tracing::info!(
             "dsv41: quantized {} DSpark MTP dense blocks + main_proj to block-16 NVFP4 \
@@ -1855,28 +1867,21 @@ impl V41Forward {
         logits: DevicePtr,
     ) -> Result<()> {
         let c = seqs.len();
-        let total_t = c * block_len;
-        let mut seq_ids = Vec::with_capacity(c);
-        let mut starts = Vec::with_capacity(c);
-        let mut hashes = Vec::with_capacity(total_t * 2 * 24);
-        let mut dead = Vec::with_capacity(total_t * N_HEAD_COLS);
-        for (b, seq) in seqs.iter_mut().enumerate() {
-            let start = seq.len;
-            ensure!(
-                start + block_len <= self.max_seq,
-                "batch_step: seq {} position {} exceeds max_seq {}",
-                seq.id,
-                start + block_len,
-                self.max_seq
-            );
-            let ids_b = &block_ids[b * block_len..(b + 1) * block_len];
-            seq_ids.push(seq.id);
-            starts.push(start);
-            let h = seq.hash.forward(ids_b, start, None)?;
-            hashes.extend_from_slice(&h);
-            // Compute dead heads strictly per sequence so sequence b-1 never leaks into sequence b.
-            dead.extend(engram_dead_heads(ids_b).into_iter().map(u8::from));
-        }
+        let total_t = c
+            .checked_mul(block_len)
+            .context("batch_step: c * block_len overflow")?;
+        ensure!(
+            block_ids.len() == total_t,
+            "batch_step: block_ids len {} != c*block_len ({total_t})",
+            block_ids.len()
+        );
+        ensure!(
+            total_t <= self.attn_scratch.max_t,
+            "batch_step: total_t {total_t} exceeds max_chunk {}",
+            self.attn_scratch.max_t
+        );
+        let (seq_ids, starts, hashes, dead) =
+            prepare_batch_step_hashes(seqs, block_ids, block_len, self.max_seq)?;
 
         let s = &self.scratch;
         let prefetch_engram = !self.engram.is_empty()
@@ -2478,5 +2483,124 @@ impl V41AttentionBlock for BatchAttnAdapter<'_> {
             self.core,
             self.tap,
         )
+    }
+}
+
+/// Validates every sequence's bounds before mutating any `seq.hash`, and rolls back already-hashed
+/// sequences if a later `seq.hash.forward` call returns `Err` (`K6`).
+fn prepare_batch_step_hashes(
+    seqs: &mut [&mut V41Seq],
+    block_ids: &[u32],
+    block_len: usize,
+    max_seq: usize,
+) -> Result<(Vec<u64>, Vec<usize>, Vec<i64>, Vec<u8>)> {
+    let c = seqs.len();
+    let total_t = c
+        .checked_mul(block_len)
+        .context("batch_step: c * block_len overflow")?;
+    ensure!(
+        block_ids.len() == total_t,
+        "batch_step: block_ids len {} != c*block_len ({total_t})",
+        block_ids.len()
+    );
+    let mut seq_ids = Vec::with_capacity(c);
+    let mut starts = Vec::with_capacity(c);
+    for seq in seqs.iter() {
+        let start = seq.len;
+        let end = start
+            .checked_add(block_len)
+            .context("batch_step: start + block_len overflow")?;
+        ensure!(
+            end <= max_seq,
+            "batch_step: seq {} position {end} exceeds max_seq {max_seq}",
+            seq.id
+        );
+        seq_ids.push(seq.id);
+        starts.push(start);
+    }
+
+    let mut hashes = Vec::with_capacity(total_t * 2 * 24);
+    let mut dead = Vec::with_capacity(total_t * N_HEAD_COLS);
+    for (b, seq) in seqs.iter_mut().enumerate() {
+        let start = starts[b];
+        let ids_b = &block_ids[b * block_len..(b + 1) * block_len];
+        match seq.hash.forward(ids_b, start, None) {
+            Ok(h) => {
+                hashes.extend_from_slice(&h);
+                // Compute dead heads strictly per sequence so sequence b-1 never leaks into sequence b.
+                dead.extend(engram_dead_heads(ids_b).into_iter().map(u8::from));
+            }
+            Err(err) => {
+                for (prev, prev_start) in seqs.iter_mut().take(b).zip(starts.iter().take(b)) {
+                    let _ = prev.hash.rollback(*prev_start);
+                }
+                return Err(err);
+            }
+        }
+    }
+    Ok((seq_ids, starts, hashes, dead))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layers::deepseek_v41_engram::hash::EngramLayout;
+    use spark_runtime::gpu::mock::MockGpuBackend;
+
+    fn test_hash_state() -> EngramHashState {
+        let layout = EngramLayout::new(&[1, 14], 4, 8, 16, 1000).expect("test layout");
+        let multipliers = vec![vec![3, 5, 7, 9], vec![11, 13, 15, 17]];
+        let token_map = vec![0i32, 1, 2, 3, 4, 5, 6, 7];
+        EngramHashState::new(layout, token_map, multipliers, 0, 8).expect("test hash state")
+    }
+
+    fn test_dims() -> V41Dims {
+        V41Dims {
+            hidden: 5120,
+            hc: 4,
+            moe_inter: 2304,
+            norm_eps: 1e-6,
+            hc_eps: 1e-6,
+            sinkhorn_iters: 20,
+            swiglu_limit: 10.0,
+        }
+    }
+
+    fn test_seq(gpu: &dyn GpuBackend, id: u64, len: usize) -> V41Seq {
+        let mut seq = V41Seq::new_for_prefill(gpu, &test_dims(), test_hash_state(), 64, true)
+            .expect("test V41Seq");
+        seq.id = id;
+        if len > 0 {
+            let init_ids = vec![1u32; len];
+            let _ = seq.hash.forward(&init_ids, 0, None).expect("seed hash");
+            seq.len = len;
+        }
+        seq
+    }
+
+    #[test]
+    fn batch_step_hash_prep_is_atomic_on_second_seq_max_seq_or_oob_token_failure() {
+        let gpu = MockGpuBackend::new();
+        let mut s0 = test_seq(&gpu, 1, 2);
+        let mut s1 = test_seq(&gpu, 2, 7);
+
+        // Case 1: s1 exceeds max_seq=8 with block_len=2 -> s0.hash must stay at len=2.
+        let err = prepare_batch_step_hashes(&mut [&mut s0, &mut s1], &[1, 2, 3, 4], 2, 8);
+        assert!(err.is_err(), "s1 exceeding max_seq must fail");
+        assert!(
+            s0.hash.forward(&[1], 2, None).is_ok(),
+            "s0.hash must remain unmutated at position 2 after s1 validation error"
+        );
+        s0.hash.rollback(2).expect("restore s0");
+
+        // Case 2: s1 has an out-of-vocab token ID (999 >= token_map.len()=8) causing hash.forward
+        // to fail AFTER s0.hash.forward succeeded -> s0.hash must be rolled back to position 2!
+        let mut s2 = test_seq(&gpu, 3, 2);
+        let err_tok = prepare_batch_step_hashes(&mut [&mut s0, &mut s2], &[1, 2, 999, 1], 2, 16);
+        assert!(err_tok.is_err(), "out-of-vocab token on s2 must fail");
+        assert!(
+            s0.hash.forward(&[1], 2, None).is_ok(),
+            "s0.hash must roll back to position 2 when s2.hash.forward fails"
+        );
     }
 }

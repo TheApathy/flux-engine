@@ -179,6 +179,50 @@ impl CycleTailWindow {
     }
 }
 
+/// Only DSpark uses this emission path. The ordinary greedy bonus already
+/// advances fence parity in process_decode_logits.
+fn emit_internal_token(a: &mut ActiveSeq, token: u32, fence: Option<u32>) {
+    if a.inside_thinking {
+        a.in_code_fence = super::confidence::toggle_code_fence(a.in_code_fence, token, fence);
+    }
+    emit_token(a, token, None);
+}
+
+/// Run the optional detector on a private snapshot. Neither rejection nor
+/// failed commit may advance the real per-request detector.
+struct NudgePreview {
+    state: Option<Box<super::think_nudge::ThinkNudgeState>>,
+    view: super::think_nudge::SeqView,
+    fence: Option<u32>,
+}
+
+impl NudgePreview {
+    fn new(a: &ActiveSeq, fence: Option<u32>) -> Self {
+        Self {
+            state: if a.inside_thinking {
+                a.think_nudge.clone()
+            } else {
+                None
+            },
+            view: super::think_nudge::view(a),
+            fence,
+        }
+    }
+
+    fn would_force_next(&mut self, token: u32) -> bool {
+        let Some(state) = self.state.as_mut() else {
+            return false;
+        };
+        let view = &mut self.view;
+        view.in_code_fence =
+            super::confidence::toggle_code_fence(view.in_code_fence, token, self.fence);
+        view.thinking_tokens = view.thinking_tokens.saturating_add(1);
+        view.output_len = view.output_len.saturating_add(1);
+        state.on_thinking_token(view, token);
+        state.forced_token(view).is_some()
+    }
+}
+
 /// Count greedy accepted drafts while honoring structural tokens, mid-frame
 /// DeepSeek-V4.1 `cycle_break` completions, and active content XGrammar constraints.
 ///
@@ -191,6 +235,7 @@ fn greedy_accept_count(
     target_argmax: &[u32],
     think_end_token: Option<u32>,
     think_start_token: Option<u32>,
+    code_fence_token: Option<u32>,
     tool_call_start_token: Option<u32>,
     tool_call_end_token: Option<u32>,
 ) -> usize {
@@ -210,6 +255,7 @@ fn greedy_accept_count(
     };
     let forced_fastpath = crate::scheduler::helpers::forced_token_fastpath_enabled();
 
+    let mut nudge = NudgePreview::new(a, code_fence_token);
     let mut accepted = 0usize;
     for (&draft, &target) in drafts.iter().zip(target_argmax).take(max_drafts) {
         if is_structural_token(
@@ -268,6 +314,10 @@ fn greedy_accept_count(
             }
         }
 
+        // Leave the triggering token for ordinary greedy bonus processing.
+        if nudge.would_force_next(draft) {
+            break;
+        }
         if let Some(ref mut w) = tail {
             w.push(draft);
         }
@@ -464,6 +514,7 @@ pub(super) fn step_internal_spec(
         &target_argmax,
         think_end_token,
         think_start_token,
+        code_fence_token,
         tool_call_start_token,
         tool_call_end_token,
     );
@@ -472,7 +523,7 @@ pub(super) fn step_internal_spec(
         return fail_step(model, active, cache_on_finish, "commit", error);
     }
     for &token in &drafts[..accepted] {
-        emit_token(a, token, None);
+        emit_internal_token(a, token, code_fence_token);
         if a.finished {
             // Cancellation/backpressure can arrive after the atomic model
             // commit.  Teardown is safe, but this over-planned frame must not
@@ -587,6 +638,7 @@ pub(super) fn step_internal_spec_batch(
             target_argmax,
             think_end_token,
             think_start_token,
+            code_fence_token,
             tool_call_start_token,
             tool_call_end_token,
         );
@@ -604,7 +656,7 @@ pub(super) fn step_internal_spec_batch(
 
     for (i, a) in active.iter_mut().enumerate() {
         for &token in &frames[i].0[..accepted[i]] {
-            emit_token(a, token, None);
+            emit_internal_token(a, token, code_fence_token);
             if a.finished {
                 cache_on_finish[i] = false;
                 break;
@@ -653,6 +705,7 @@ fn verify_sampled_seq(
     dense_q: Option<&[u8]>,
     think_end_token: Option<u32>,
     think_start_token: Option<u32>,
+    code_fence_token: Option<u32>,
     tool_call_start_token: Option<u32>,
     tool_call_end_token: Option<u32>,
     row_f32: &mut Vec<f32>,
@@ -676,6 +729,7 @@ fn verify_sampled_seq(
         grammar_active,
         think_end_token,
         think_start_token,
+        code_fence_token,
         tool_call_start_token,
         tool_call_end_token,
         row_f32,
@@ -701,6 +755,7 @@ fn verify_sampled_seq_inner(
     grammar_active: bool,
     think_end_token: Option<u32>,
     think_start_token: Option<u32>,
+    code_fence_token: Option<u32>,
     tool_call_start_token: Option<u32>,
     tool_call_end_token: Option<u32>,
     row_f32: &mut Vec<f32>,
@@ -716,6 +771,7 @@ fn verify_sampled_seq_inner(
     let forced_fastpath = crate::scheduler::helpers::forced_token_fastpath_enabled();
     let mut history = a.output_tokens.clone();
 
+    let mut nudge = NudgePreview::new(a, code_fence_token);
     let mut accepted = check_n;
     let mut next_token: Option<u32> = None;
 
@@ -818,7 +874,9 @@ fn verify_sampled_seq_inner(
                 break;
             }
             PositionVerdict::Accept => {
-                if draft_is_structural {
+                // The accepted draw is already distributed as required. Emit
+                // it once as the final token and leave the forced row for next step.
+                if draft_is_structural || nudge.would_force_next(draft) {
                     accepted = i;
                     next_token = Some(draft);
                     break;
@@ -1004,6 +1062,7 @@ pub(super) fn step_internal_spec_sampled(
         Some(&q_bytes),
         think_end_token,
         think_start_token,
+        code_fence_token,
         tool_call_start_token,
         tool_call_end_token,
         &mut row_f32,
@@ -1018,14 +1077,14 @@ pub(super) fn step_internal_spec_sampled(
         return fail_step(model, active, cache_on_finish, "sampled commit", error);
     }
     for &token in &drafts[..accepted] {
-        emit_token(a, token, None);
+        emit_internal_token(a, token, code_fence_token);
         if a.finished {
             cache_on_finish[0] = false;
             return;
         }
         a.last_token = token;
     }
-    emit_token(a, next_token, None);
+    emit_internal_token(a, next_token, code_fence_token);
     if !a.finished {
         a.last_token = next_token;
     }
@@ -1162,6 +1221,7 @@ pub(super) fn step_internal_spec_batch_sampled(
             None,
             think_end_token,
             think_start_token,
+            code_fence_token,
             tool_call_start_token,
             tool_call_end_token,
             &mut row_f32,
@@ -1187,7 +1247,7 @@ pub(super) fn step_internal_spec_batch_sampled(
 
     for (i, a) in active.iter_mut().enumerate() {
         for &token in &frames[i].0[..accepted[i]] {
-            emit_token(a, token, None);
+            emit_internal_token(a, token, code_fence_token);
             if a.finished {
                 cache_on_finish[i] = false;
                 break;
@@ -1195,7 +1255,7 @@ pub(super) fn step_internal_spec_batch_sampled(
             a.last_token = token;
         }
         if !a.finished {
-            emit_token(a, next_tokens[i], None);
+            emit_internal_token(a, next_tokens[i], code_fence_token);
             if !a.finished {
                 a.last_token = next_tokens[i];
             }

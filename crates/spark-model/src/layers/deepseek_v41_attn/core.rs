@@ -2318,6 +2318,12 @@ impl Dsv41SparseCore {
             }
             let n_pad = score_width(n_c);
             ensure!(
+                n_pad <= self.static_ld,
+                "index_batch: n_pad {n_pad} exceeds static_ld {} (n_c={n_c}, max_seq={})",
+                self.static_ld,
+                self.max_seq
+            );
+            ensure!(
                 block_len * n_pad * 4 <= s.score_bytes,
                 "index_batch: score [{block_len}, {n_pad}] exceeds scratch"
             );
@@ -2626,9 +2632,12 @@ impl PassHook for Dsv41SparseCore {
             c >= 2
                 && (1..=T_VERIFY).contains(&block_len)
                 && total_t <= BATCH_DECODE_MAX_T
+                && total_t <= self.max_chunk
                 && starts.len() == c,
-            "begin_batch_verify: bad batch c={c} block_len={block_len} starts={} max_total={BATCH_DECODE_MAX_T}",
-            starts.len()
+            "begin_batch_verify: bad batch c={c} block_len={block_len} starts={} \
+             max_total={BATCH_DECODE_MAX_T} max_chunk={}",
+            starts.len(),
+            self.max_chunk
         );
         let mut st = self.st.lock().expect("core state poisoned");
         let mut seen = std::collections::HashSet::with_capacity(c);
@@ -2636,6 +2645,14 @@ impl PassHook for Dsv41SparseCore {
             ensure!(
                 seen.insert(sid),
                 "begin_batch_verify: duplicate seq_id {sid} in batch"
+            );
+            ensure!(
+                start
+                    .checked_add(block_len)
+                    .is_some_and(|end| end <= self.max_seq),
+                "begin_batch_verify: seq {sid} end {} exceeds max_seq {}",
+                start.saturating_add(block_len),
+                self.max_seq
             );
             let slot = st
                 .slots
@@ -3239,6 +3256,41 @@ mod tests {
             core.begin_batch_verify(&over_sids, &over_starts, 5)
                 .is_err(),
             "C * block_len > BATCH_DECODE_MAX_T must fail"
+        );
+    }
+
+    #[test]
+    fn batch_verify_rejects_total_t_exceeding_max_chunk_and_end_exceeding_max_seq() {
+        let mock = Arc::new(MockGpuBackend::new());
+        let shared: SharedGpu = mock.clone();
+        let store = fake_store(None, 40);
+        // max_seq = 1024, max_chunk = 64 (< BATCH_DECODE_MAX_T = 80).
+        let core =
+            Dsv41SparseCore::load_multi_slot(&shared, &store, &v41_config(), 1024, 64, rope())
+                .expect("load_multi_slot");
+        let sids: Vec<u64> = (1..=14).collect();
+        for &sid in &sids {
+            core.alloc_slot(sid).expect("alloc");
+        }
+        let zeros = vec![0usize; 14];
+        // K3: c=14, block_len=5 -> total_t = 70 <= BATCH_DECODE_MAX_T (80), but > max_chunk (64).
+        assert!(
+            core.begin_batch_verify(&sids, &zeros, 5).is_err(),
+            "total_t > max_chunk must be rejected before writing core scratch"
+        );
+
+        // K4: advance seq 1 and seq 2 right up to max_seq=1024, then verify end=1025 fails cleanly
+        // without mutating either slot's length.
+        for &sid in &[1u64, 2u64] {
+            core.select_slot(sid).expect("select");
+            for chunk_idx in 0..16 {
+                core.begin_pass(PassKind::EncoderChunk, chunk_idx * 64, 64)
+                    .expect("advance to 1024");
+            }
+        }
+        assert!(
+            core.begin_batch_verify(&[1, 2], &[1024, 1024], 1).is_err(),
+            "start + block_len > max_seq must fail closed (K4)"
         );
     }
 }

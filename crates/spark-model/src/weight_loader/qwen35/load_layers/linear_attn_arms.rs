@@ -340,6 +340,9 @@ pub(super) fn build_linear_attention_nvfp4(
         config,
         gpu,
     )?;
+    if let Some(layer_idx) = Qwen3SsmLayer::parse_layer_idx_from_prefix(lp) {
+        layer.set_layer_idx(layer_idx);
+    }
     if gdn_bf16_engaged {
         // `ATLAS_QWEN4_GDN_BF16=1`: decode-only BF16 QKVZ. `qkvz_nvfp4`
         // above is untouched, so every prefill/verify consumer that

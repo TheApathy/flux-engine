@@ -174,16 +174,22 @@ fn help_is_reversible_with_the_same_key() {
 
 #[test]
 fn ctrl_c_quits_even_while_a_text_field_owns_the_keyboard() {
-    // Raw mode swallows SIGINT, so this key IS the interrupt. It must outrank
-    // every buffer — including the ones that would otherwise type a `c`.
-    // (`shutdown::request` latches a process global; that is the point of it.)
-    let mut a = app();
-    press(&mut a, '6');
-    press(&mut a, 'i');
-    assert_eq!(focus_of(&a), 2, "the ops input has focus");
-    chord(&mut a, 'c', KeyModifiers::CONTROL);
-    assert!(a.should_quit);
-    assert_eq!(a.ops.input, "", "the interrupt was not typed into the line");
+    crate::tui::shutdown::test_in_child(
+        module_path!(),
+        "ctrl_c_quits_even_while_a_text_field_owns_the_keyboard",
+        || {
+            // Raw mode swallows SIGINT, so this key IS the interrupt. It must outrank
+            // every buffer — including the ones that would otherwise type a `c`.
+            // (`shutdown::request` latches a process global; that is the point of it.)
+            let mut a = app();
+            press(&mut a, '6');
+            press(&mut a, 'i');
+            assert_eq!(focus_of(&a), 2, "the ops input has focus");
+            chord(&mut a, 'c', KeyModifiers::CONTROL);
+            assert!(a.should_quit);
+            assert_eq!(a.ops.input, "", "the interrupt was not typed into the line");
+        },
+    );
 }
 
 #[test]
@@ -488,9 +494,15 @@ fn any_other_key_cancels_and_does_nothing_else() {
 /// would be a prompt they cannot see.
 #[test]
 fn ctrl_c_still_shuts_down_without_asking() {
-    let mut a = app();
-    a.chat.streaming = true;
-    chord(&mut a, 'c', KeyModifiers::CONTROL);
-    assert!(a.should_quit);
-    assert!(!a.confirm_quit);
+    crate::tui::shutdown::test_in_child(
+        module_path!(),
+        "ctrl_c_still_shuts_down_without_asking",
+        || {
+            let mut a = app();
+            a.chat.streaming = true;
+            chord(&mut a, 'c', KeyModifiers::CONTROL);
+            assert!(a.should_quit);
+            assert!(!a.confirm_quit);
+        },
+    );
 }

@@ -27,8 +27,7 @@ use spark_model::weight_map::{
     VariantDeltaPackReader, VariantDeltaPackWriter, compute_checkpoint_merkle_root,
 };
 use spark_runtime::weights::progressive_store::{
-    ProgressiveBacking, ProgressivePackWriter, ProgressiveTensorSpec, ProgressiveWeightStore,
-    bf16_bits_to_f32,
+    ProgressivePackManifest, ProgressivePackWriter, ProgressiveTensorSpec, bf16_bits_to_f32,
 };
 use spark_runtime::weights::weight_cert::{
     DEFAULT_DEFLATE_RANK, EymExtractOptions, EymSidecarReport, VerifyWeightsOptions,
@@ -904,11 +903,12 @@ fn validate_single_component_shard(model_dir: &Path, shard_name: &str) -> Result
         _ => bail!("invalid shard filename {shard_name:?}: must be a single path component"),
     }
     let path = model_dir.join(shard_name);
-    let meta = fs::symlink_metadata(&path)
+    // Follows links: Hugging Face cache snapshots link every shard to ../../blobs/<sha>.
+    let meta = fs::metadata(&path)
         .with_context(|| format!("failed to inspect shard {}", path.display()))?;
     ensure!(
-        meta.file_type().is_file(),
-        "shard {} must be a regular file (symlinks rejected)",
+        meta.is_file(),
+        "shard {} must be a regular file",
         path.display()
     );
     Ok(path)
@@ -2810,7 +2810,7 @@ pub(crate) fn decode_progressive_planes(
 
 /// Pack verified 2D `BF16` weight tensors (`K % 16 == 0`) into a SHA-256-authenticated `FLXP01`
 /// Progressive-BF16 archive, parsing `(layer_idx, expert_id)` from HF tensor names and verifying
-/// `0` differing bits plus full `ProgressiveWeightStore` manifest/SHA-256 read-back.
+/// `0` differing bits plus a full manifest/SHA-256 read-back with bounded memory.
 pub(crate) fn pack_checkpoint_progressive(
     model_dir: &Path,
     shard_names: &[&str],
@@ -2930,12 +2930,16 @@ pub(crate) fn pack_checkpoint_progressive(
         let manifest = writer.finish()?;
 
         // Authenticate the finalized FLXP01 archive from disk: preamble + manifest SHA-256 +
-        // every Plane-0 and Plane-1 payload SHA-256.
-        let store = ProgressiveWeightStore::open(out_path, ProgressiveBacking::InRam)?;
+        // every Plane-0 and Plane-1 payload SHA-256. Payloads are streamed, never kept in memory.
+        let verified = ProgressivePackManifest::verify_archive(out_path)?;
         ensure!(
-            store.len() == tensors_packed,
+            verified.len() == tensors_packed,
             "FLXP01 archive tensor count mismatch: expected {tensors_packed}, got {}",
-            store.len()
+            verified.len()
+        );
+        ensure!(
+            verified.manifest_sha256() == manifest.manifest_sha256(),
+            "FLXP01 archive on disk is not the one just written"
         );
 
         let plane0_bytes = manifest.total_plane0_bytes()?;
@@ -3391,6 +3395,7 @@ mod tests {
     use clap::Parser;
     use serde_json::{Map, Value, json};
     use spark_model::weight_map::VariantTensorMode;
+    use spark_runtime::weights::progressive_store::{ProgressiveBacking, ProgressiveWeightStore};
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
 

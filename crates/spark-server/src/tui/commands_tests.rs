@@ -159,12 +159,14 @@ fn detach_leaves_the_tui_without_shutting_the_server_down() {
 
 #[test]
 fn quit_asks_for_a_clean_shutdown() {
-    // `shutdown::request` latches a process global on purpose — the drain is a
-    // property of the process, not of this dashboard.
-    let mut a = app();
-    execute("/quit", &mut a);
-    assert!(a.should_quit);
-    assert!(!a.detach);
+    crate::tui::shutdown::test_in_child(module_path!(), "quit_asks_for_a_clean_shutdown", || {
+        // `shutdown::request` latches a process global on purpose — the drain is a
+        // property of the process, not of this dashboard.
+        let mut a = app();
+        execute("/quit", &mut a);
+        assert!(a.should_quit);
+        assert!(!a.detach);
+    });
 }
 
 fn focused_ops(a: &mut App) {

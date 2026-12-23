@@ -61,10 +61,10 @@ pub(super) fn load_sharded(
             "Refusing to mmap non-regular shard file {}",
             shard_path.display()
         );
-        // SAFETY: `resolve_shard_path` restricted `shard_path` to a single normal
-        // filename resolving inside `model_dir` and `file.metadata()?.is_file()`
-        // confirmed the open descriptor is a regular file. Model shards are read-only
-        // artifacts opened `O_RDONLY` and never mutated by the serving process.
+        // SAFETY: `file.metadata()?.is_file()` confirmed the open descriptor is a regular
+        // file, opened `O_RDONLY` and never mutated by the serving process. A shard may be a
+        // link to a blob shared with other checkpoints, so this also assumes that whoever
+        // manages that blob replaces it instead of rewriting or truncating it in place.
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
         let tensors = safetensors::SafeTensors::deserialize(&mmap)?;
 
@@ -149,8 +149,9 @@ pub(super) fn load_single(
         "Refusing to mmap non-regular safetensors file {}",
         path.display()
     );
-    // SAFETY: `file.metadata()?.is_file()` confirmed a regular file opened `O_RDONLY`;
-    // model checkpoints are immutable read-only artifacts never written by this process.
+    // SAFETY: `file.metadata()?.is_file()` confirmed a regular file opened `O_RDONLY` and
+    // never written by this process. Assumes whoever manages the file, or the blob it links
+    // to, replaces it instead of rewriting or truncating it in place.
     let mmap = unsafe { memmap2::MmapOptions::new().map(&file)? };
     let tensors = safetensors::SafeTensors::deserialize(&mmap)?;
 

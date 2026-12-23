@@ -128,6 +128,34 @@ pub fn requested() -> bool {
     PHASE.requested.load(Ordering::SeqCst)
 }
 
+/// Run the body of a test that calls [`request`] in a child process.
+///
+/// The latch is process-wide and never resets. Set inside the shared test binary, it makes
+/// every later model-switch test there answer 409 "shutdown is in progress".
+/// `module` is the caller's `module_path!()` and `name` its `#[test]` function.
+#[cfg(test)]
+pub(crate) fn test_in_child(module: &str, name: &str, body: impl FnOnce()) {
+    const CHILD: &str = "SHUTDOWN_TEST_CHILD";
+    if std::env::var_os(CHILD).is_some() {
+        body();
+        assert!(requested(), "{name} was expected to request a shutdown");
+        return;
+    }
+    let (_, module) = module.split_once("::").expect("crate::module path");
+    let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        .args(["--exact", &format!("{module}::{name}")])
+        .env(CHILD, "1")
+        .output()
+        .expect("start the child test");
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    // A filter that matches nothing also exits 0, hence "1 passed".
+    assert!(
+        child.status.success() && stdout.contains("1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
+}
+
 /// Resolve when shutdown is requested (immediately if it already was).
 pub async fn wait() {
     if requested() {

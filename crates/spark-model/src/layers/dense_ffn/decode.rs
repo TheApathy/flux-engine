@@ -52,41 +52,15 @@ impl DenseFfnLayer {
         let up_out = ctx.buffers.expert_up_out();
 
         // Lossless tANS-BF16 decode dispatch (opt-in; zero overhead when None).
-        if let Some(ref tans_w) = self.tans_bf16_weights
-            && self.tans_bf16_gemv_k.0 != 0
-        {
-            let h_usize = ctx.config.hidden_size;
-            let inter_usize = ctx.config.intermediate_size;
-            ensure!(
-                tans_w.gate_proj.n == inter_usize
-                    && tans_w.gate_proj.k == h_usize
-                    && tans_w.up_proj.n == inter_usize
-                    && tans_w.up_proj.k == h_usize
-                    && tans_w.down_proj.n == h_usize
-                    && tans_w.down_proj.k == inter_usize,
-                "DenseFfnLayer tANS-BF16 weight shape mismatch for hidden={h_usize}, inter={inter_usize}"
-            );
-            tans_w
-                .gate_proj
-                .gemv_bf16(ctx.gpu, self.tans_bf16_gemv_k, input, gate_out, stream)?;
-            tans_w
-                .up_proj
-                .gemv_bf16(ctx.gpu, self.tans_bf16_gemv_k, input, up_out, stream)?;
-            ops::silu_mul(
-                ctx.gpu,
-                self.act_mul,
-                gate_out,
-                up_out,
-                gate_out,
-                inter,
-                stream,
-            )?;
-            let output = ctx.buffers.moe_output();
-            tans_w
-                .down_proj
-                .gemv_bf16(ctx.gpu, self.tans_bf16_gemv_k, gate_out, output, stream)?;
-            self.apply_down_proj_eym(ctx.gpu, gate_out, output, 1, stream)?;
-            return Ok(output);
+        if let Some(ref tans_w) = self.tans_bf16_weights {
+            if self.tans_bf16_gemv_k.0 != 0 {
+                return self.forward_tans_bf16_rows(input, 1, tans_w, ctx, stream);
+            }
+            if self.bf16_weights.is_none() {
+                bail!(
+                    "DenseFfnLayer has tANS-BF16 weights without raw BF16 fallback, but tans_bf16_gemv_bf16 kernel is not loaded"
+                );
+            }
         }
 
         // BF16 dispatch: per-projection GEMV via `dense_gemv_bf16`. We
@@ -480,18 +454,28 @@ impl DenseFfnLayer {
         }
     }
 
-    /// Lossless `tANS-BF16` small-batch (`rows` in `{2, 3}`) dispatch matching `forward()`.
-    fn forward_tans_bf16_small_batch(
+    /// Unified lossless `tANS-BF16` dispatch for `rows >= 1` (`forward`, `forward_k2`,
+    /// `forward_k3`, `forward_kgamma`, and deterministic/small-M `forward_prefill`).
+    ///
+    /// Uses fused `tans_bf16_gemv_dual_bf16` (gate + up, `M_TILE=4`) and fused
+    /// `tans_bf16_gemv_silu_input_bf16` (SiLU + down, `M_TILE=4`, when `SiLU` and no EYM sidecar)
+    /// whenever the kernel symbols are present, falling back seamlessly to
+    /// `tans_bf16_gemv_bf16_mtile4` (`rows > 1`) or `tans_bf16_gemv_bf16`.
+    pub(super) fn forward_tans_bf16_rows(
         &self,
         input: DevicePtr,
-        rows: u32,
+        rows: usize,
         tans_w: &DenseFfnWeightsTansBf16,
         ctx: &ForwardContext,
         stream: u64,
-    ) -> Result<()> {
+    ) -> Result<DevicePtr> {
+        ensure!(rows > 0, "DenseFfnLayer tANS-BF16 rows must be > 0");
+        let rows_u32 = u32::try_from(rows)
+            .map_err(|_| anyhow::anyhow!("dense_ffn tANS-BF16 rows ({rows}) exceeds u32"))?;
         let h_usize = ctx.config.hidden_size;
         let inter_usize = ctx.config.intermediate_size;
-        let inter = ctx.config.intermediate_size as u32;
+        let inter = u32::try_from(inter_usize)
+            .map_err(|_| anyhow::anyhow!("dense_ffn intermediate_size exceeds u32"))?;
         ensure!(
             tans_w.gate_proj.n == inter_usize
                 && tans_w.gate_proj.k == h_usize
@@ -501,29 +485,77 @@ impl DenseFfnLayer {
                 && tans_w.down_proj.k == inter_usize,
             "DenseFfnLayer tANS-BF16 weight shape mismatch for hidden={h_usize}, inter={inter_usize}"
         );
-        let act_elems = rows
-            .checked_mul(inter)
-            .ok_or_else(|| anyhow::anyhow!("dense_ffn tANS-BF16 small-batch element overflow"))?;
         let gate_out = ctx.buffers.expert_gate_out();
         let up_out = ctx.buffers.expert_up_out();
         let output = ctx.buffers.moe_output();
 
-        tans_w.gate_proj.gemv_bf16_batched(
-            ctx.gpu,
-            self.tans_bf16_gemv_k,
-            input,
-            gate_out,
-            rows as usize,
-            stream,
-        )?;
-        tans_w.up_proj.gemv_bf16_batched(
-            ctx.gpu,
-            self.tans_bf16_gemv_k,
-            input,
-            up_out,
-            rows as usize,
-            stream,
-        )?;
+        // 1. gate_proj + up_proj: prefer fused dual M_TILE=4 -> mtile4 (rows > 1) -> base batched.
+        if self.tans_bf16_gemv_dual_k.0 != 0 {
+            tans_w.gemv_dual_gate_up_bf16(
+                ctx.gpu,
+                self.tans_bf16_gemv_dual_k,
+                input,
+                gate_out,
+                up_out,
+                rows,
+                stream,
+            )?;
+        } else if rows > 1 && self.tans_bf16_gemv_mtile4_k.0 != 0 {
+            tans_w.gate_proj.gemv_bf16_mtile4(
+                ctx.gpu,
+                self.tans_bf16_gemv_mtile4_k,
+                input,
+                gate_out,
+                rows,
+                stream,
+            )?;
+            tans_w.up_proj.gemv_bf16_mtile4(
+                ctx.gpu,
+                self.tans_bf16_gemv_mtile4_k,
+                input,
+                up_out,
+                rows,
+                stream,
+            )?;
+        } else {
+            tans_w.gate_proj.gemv_bf16_batched(
+                ctx.gpu,
+                self.tans_bf16_gemv_k,
+                input,
+                gate_out,
+                rows,
+                stream,
+            )?;
+            tans_w.up_proj.gemv_bf16_batched(
+                ctx.gpu,
+                self.tans_bf16_gemv_k,
+                input,
+                up_out,
+                rows,
+                stream,
+            )?;
+        }
+
+        // 2. activation + down_proj: fuse SiLU into down GEMV when SiLU & no EYM sidecar.
+        if self.activation == FfnActivation::SiLU
+            && self.down_proj_eym.is_none()
+            && self.tans_bf16_gemv_silu_input_k.0 != 0
+        {
+            tans_w.down_proj.gemv_silu_input_bf16(
+                ctx.gpu,
+                self.tans_bf16_gemv_silu_input_k,
+                gate_out,
+                up_out,
+                output,
+                rows,
+                stream,
+            )?;
+            return Ok(output);
+        }
+
+        let act_elems = rows_u32
+            .checked_mul(inter)
+            .ok_or_else(|| anyhow::anyhow!("dense_ffn tANS-BF16 activation element overflow"))?;
         ops::silu_mul(
             ctx.gpu,
             self.act_mul,
@@ -533,25 +565,42 @@ impl DenseFfnLayer {
             act_elems,
             stream,
         )?;
-        tans_w.down_proj.gemv_bf16_batched(
-            ctx.gpu,
-            self.tans_bf16_gemv_k,
-            gate_out,
-            output,
-            rows as usize,
-            stream,
-        )?;
-        self.apply_down_proj_eym(ctx.gpu, gate_out, output, rows as usize, stream)?;
-        Ok(())
+        if rows > 1 && self.tans_bf16_gemv_mtile4_k.0 != 0 {
+            tans_w.down_proj.gemv_bf16_mtile4(
+                ctx.gpu,
+                self.tans_bf16_gemv_mtile4_k,
+                gate_out,
+                output,
+                rows,
+                stream,
+            )?;
+        } else {
+            tans_w.down_proj.gemv_bf16_batched(
+                ctx.gpu,
+                self.tans_bf16_gemv_k,
+                gate_out,
+                output,
+                rows,
+                stream,
+            )?;
+        }
+        self.apply_down_proj_eym(ctx.gpu, gate_out, output, rows, stream)?;
+        Ok(output)
     }
 
     /// K=2 speculative: batched GEMV for 2 tokens.
     /// 3 launches: dual batch2 (gate+up) + silu_mul + batch2 (down).
     pub fn forward_k2(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
-        if let Some(ref tans_w) = self.tans_bf16_weights
-            && self.tans_bf16_gemv_k.0 != 0
-        {
-            return self.forward_tans_bf16_small_batch(input, 2, tans_w, ctx, stream);
+        if let Some(ref tans_w) = self.tans_bf16_weights {
+            if self.tans_bf16_gemv_k.0 != 0 {
+                let _ = self.forward_tans_bf16_rows(input, 2, tans_w, ctx, stream)?;
+                return Ok(());
+            }
+            if self.bf16_weights.is_none() {
+                bail!(
+                    "DenseFfnLayer has tANS-BF16 weights without raw BF16 fallback, but tans_bf16_gemv_bf16 kernel is not loaded (rows=2)"
+                );
+            }
         }
         if let Some(ref bf16w) = self.bf16_weights {
             return self.forward_bf16_small_batch(input, 2, bf16w, ctx, stream);
@@ -609,10 +658,16 @@ impl DenseFfnLayer {
     /// K=3 speculative: batched GEMV for 3 tokens.
     /// 3 launches: dual batch3 (gate+up) + silu_mul + batch3 (down).
     pub fn forward_k3(&self, input: DevicePtr, ctx: &ForwardContext, stream: u64) -> Result<()> {
-        if let Some(ref tans_w) = self.tans_bf16_weights
-            && self.tans_bf16_gemv_k.0 != 0
-        {
-            return self.forward_tans_bf16_small_batch(input, 3, tans_w, ctx, stream);
+        if let Some(ref tans_w) = self.tans_bf16_weights {
+            if self.tans_bf16_gemv_k.0 != 0 {
+                let _ = self.forward_tans_bf16_rows(input, 3, tans_w, ctx, stream)?;
+                return Ok(());
+            }
+            if self.bf16_weights.is_none() {
+                bail!(
+                    "DenseFfnLayer has tANS-BF16 weights without raw BF16 fallback, but tans_bf16_gemv_bf16 kernel is not loaded (rows=3)"
+                );
+            }
         }
         if let Some(ref bf16w) = self.bf16_weights {
             return self.forward_bf16_small_batch(input, 3, bf16w, ctx, stream);

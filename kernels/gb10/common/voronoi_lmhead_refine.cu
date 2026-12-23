@@ -40,6 +40,8 @@ static constexpr uint32_t WITNESS_FAIL_CLOSED_BIT = 0x80000000u;
 static constexpr uint32_t VORONOI_ZERO_UNARY_ESC = 8u;
 static constexpr uint16_t BF16_MAX_FINITE_MAG = 0x7F7Fu;
 static constexpr uint32_t FP32_QNAN_BITS = 0x7FC00000u;
+static constexpr uint32_t FP32_POS_INF_BITS = 0x7F800000u;
+static constexpr uint32_t MAX_CAUCHY_SEGMENTS = 16u;
 
 // Exact UE4M3 (`F8_E4M3FN`, sign bit masked, `0x7F` NaN -> `0.0f`) to `f32`,
 // bit-identical to `atlas-quant::dfloat4::ue4m3_to_f32` for all 256 byte values.
@@ -1045,5 +1047,544 @@ extern "C" __global__ void voronoi_bf16_decode_rows_gemv_fp32(
         out_exact_logits[idx] = (reader.corrupt != 0u)
             ? __uint_as_float(voronoi_lmhead_detail::FP32_QNAN_BITS)
             : acc;
+    }
+}
+
+// ============================================================================
+// Kernel 4: Directed-Rounding Upward Segmented Hidden-Vector L2 Norms (BF16)
+// ============================================================================
+// Computes `out_seg_l2_upper[s] >= ||h_s||_2` for `s in 0..num_segments` using
+// IEEE-754 round-toward-+Inf FP64 arithmetic (`__dmul_ru`, `__dadd_ru`,
+// `__dsqrt_ru`, `__double2float_ru`). Zero SMEM, zero host sync, 100% CUDA-graph
+// capturable.
+// Launch: Grid=(1, 1, 1), Block=(num_segments * 32, 1, 1), 0 B SMEM.
+extern "C" __global__ void lmhead_compute_hidden_seg_l2_upper_bf16(
+    const __nv_bfloat16* __restrict__ hidden_bf16,  // [K]
+    float* __restrict__ out_seg_l2_upper,           // [num_segments]
+    uint32_t K,
+    uint32_t num_segments
+) {
+    if (out_seg_l2_upper == nullptr) {
+        return;
+    }
+    const uint32_t seg = threadIdx.x >> 5;
+    const uint32_t lane = threadIdx.x & 31u;
+    if (num_segments == 0u || num_segments > voronoi_lmhead_detail::MAX_CAUCHY_SEGMENTS) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            out_seg_l2_upper[0] = __uint_as_float(voronoi_lmhead_detail::FP32_POS_INF_BITS);
+        }
+        return;
+    }
+    if (seg >= num_segments) {
+        return;
+    }
+    const bool valid =
+        (hidden_bf16 != nullptr) &&
+        (K > 0u) &&
+        ((K % num_segments) == 0u);
+    if (!valid) {
+        if (lane == 0u) {
+            out_seg_l2_upper[seg] = __uint_as_float(voronoi_lmhead_detail::FP32_POS_INF_BITS);
+        }
+        return;
+    }
+
+    const uint32_t seg_len = K / num_segments;
+    const uint64_t seg_base = static_cast<uint64_t>(seg) * static_cast<uint64_t>(seg_len);
+    const uint16_t* h_u16 = reinterpret_cast<const uint16_t*>(hidden_bf16) + seg_base;
+
+    double sum_sq_up = 0.0;
+    bool bad = false;
+    for (uint32_t i = lane; i < seg_len; i += 32u) {
+        const float v = voronoi_lmhead_detail::bf16_u16_to_f32(__ldg(h_u16 + i));
+        if (!isfinite(v)) {
+            bad = true;
+        } else {
+            const double vd = static_cast<double>(v);
+            sum_sq_up = __dadd_ru(sum_sq_up, __dmul_ru(vd, vd));
+        }
+    }
+
+    // Exact upward-rounded 64-bit warp reduction across all 32 lanes.
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1) {
+        const unsigned long long bits =
+            static_cast<unsigned long long>(__double_as_longlong(sum_sq_up));
+        const uint32_t lo = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits), offset);
+        const uint32_t hi = __shfl_xor_sync(0xffffffffu, static_cast<uint32_t>(bits >> 32), offset);
+        const double other = __longlong_as_double(
+            static_cast<long long>((static_cast<unsigned long long>(hi) << 32) | lo)
+        );
+        sum_sq_up = __dadd_ru(sum_sq_up, other);
+    }
+    const bool any_bad = (__any_sync(0xffffffffu, bad) != 0);
+
+    if (lane == 0u) {
+        if (any_bad || !isfinite(sum_sq_up) || sum_sq_up < 0.0) {
+            out_seg_l2_upper[seg] = __uint_as_float(voronoi_lmhead_detail::FP32_POS_INF_BITS);
+        } else {
+            const double root_up = __dsqrt_ru(sum_sq_up);
+            out_seg_l2_upper[seg] = isfinite(root_up)
+                ? __double2float_ru(root_up)
+                : __uint_as_float(voronoi_lmhead_detail::FP32_POS_INF_BITS);
+        }
+    }
+}
+
+namespace voronoi_lmhead_detail {
+
+template <bool USE_DRIFT>
+__device__ __forceinline__ void eval_segmented_witness_token(
+    uint64_t v64,
+    uint64_t top64,
+    float z_v,
+    float wt32,
+    bool seg_err_bad,
+    float norm_raw,
+    const __half* __restrict__ seg_err_l2_upper_soa,
+    uint64_t v_stride64,
+    uint32_t num_segments,
+    const double* __restrict__ s_hs_d,
+    float h_drift_f,
+    float extra_ulp_f,
+    float l_top_f32_lo,
+    double h_drift_d,
+    double extra_ulp_d,
+    double l_top_d,
+    bool& out_witness,
+    bool& out_anomaly
+) {
+    out_witness = false;
+    out_anomaly = false;
+
+    if (v64 == top64) {
+        return;
+    }
+    // Grammar-masked `-Inf` logits cannot win argmax; skip cleanly without failing closed.
+    if (z_v == -INFINITY) {
+        return;
+    }
+    if (!isfinite(z_v) || seg_err_bad || !isfinite(wt32) || wt32 < 0.0f) {
+        out_witness = true;
+        out_anomaly = true;
+        return;
+    }
+    if (USE_DRIFT && (!isfinite(norm_raw) || norm_raw < 0.0f)) {
+        out_witness = true;
+        out_anomaly = true;
+        return;
+    }
+
+    const float norm_f = USE_DRIFT ? ((norm_raw == 0.0f) ? 0.0f : norm_raw) : 0.0f;
+    const float bv32 = USE_DRIFT
+        ? __fadd_ru(__fadd_ru(wt32, __fmul_ru(norm_f, h_drift_f)), extra_ulp_f)
+        : __fadd_ru(wt32, extra_ulp_f);
+    const float uv32 = __fadd_ru(z_v, bv32);
+
+    if (!(uv32 < l_top_f32_lo)) {
+        // Stage 2: Exact directed-rounding FP64 verification for surviving candidates only.
+        double wt64 = 0.0;
+        for (uint32_t s = 0u; s < num_segments; ++s) {
+            const float es = __half2float(
+                __ldg(seg_err_l2_upper_soa + static_cast<uint64_t>(s) * v_stride64 + v64)
+            );
+            if (!isfinite(es) || es < 0.0f) {
+                out_witness = true;
+                out_anomaly = true;
+                return;
+            }
+            const double es_d = (es == 0.0f) ? 0.0 : static_cast<double>(es);
+            wt64 = __dadd_ru(wt64, __dmul_ru(es_d, s_hs_d[s]));
+        }
+        const double bv64 = USE_DRIFT
+            ? __dadd_ru(__dadd_ru(wt64, __dmul_ru(static_cast<double>(norm_f), h_drift_d)), extra_ulp_d)
+            : __dadd_ru(wt64, extra_ulp_d);
+        const double uv64 = __dadd_ru(static_cast<double>(z_v), bv64);
+
+        if (!isfinite(bv64) || !isfinite(uv64)) {
+            out_witness = true;
+            out_anomaly = true;
+        } else if (!(uv64 < l_top_d)) {
+            out_witness = true;
+        }
+    }
+}
+
+template <bool USE_DRIFT>
+__device__ __forceinline__ void scan_segmented_witness_vec4_loop(
+    const float4* __restrict__ logits_v4,
+    const __half* __restrict__ seg_err_l2_upper_soa,
+    const uint2* __restrict__ seg_err_v4,
+    const uint2* __restrict__ norm_v4,
+    uint64_t V_vec4,
+    uint64_t v_stride64,
+    uint64_t v_stride_vec4,
+    uint32_t num_segments,
+    const float* __restrict__ s_hs_f,
+    const double* __restrict__ s_hs_d,
+    uint64_t top64,
+    uint64_t bdim64,
+    uint64_t gstride64,
+    unsigned int warp_mask,
+    uint32_t lane,
+    float h_drift_f,
+    float extra_ulp_f,
+    float l_top_f32_lo,
+    double h_drift_d,
+    double extra_ulp_d,
+    double l_top_d,
+    uint32_t max_witnesses,
+    uint32_t* __restrict__ out_witness_ids,
+    uint32_t* __restrict__ out_witness_count
+) {
+    for (uint64_t base_v = static_cast<uint64_t>(blockIdx.x) * bdim64;
+         base_v < V_vec4;
+         base_v += gstride64) {
+        const uint64_t vi = base_v + static_cast<uint64_t>(threadIdx.x);
+        const uint64_t v0 = vi << 2;
+
+        bool w0 = false, w1 = false, w2 = false, w3 = false;
+        bool a_any = false;
+
+        if (vi < V_vec4) {
+            const float4 z4 = __ldcs(logits_v4 + vi);
+
+            float wt0 = 0.0f, wt1 = 0.0f, wt2 = 0.0f, wt3 = 0.0f;
+            bool b0 = false, b1 = false, b2 = false, b3 = false;
+            for (uint32_t s = 0u; s < num_segments; ++s) {
+                const float hs = s_hs_f[s];
+                const uint2 e_u2 = __ldcs(seg_err_v4 + static_cast<uint64_t>(s) * v_stride_vec4 + vi);
+                const float2 ef01 = __half22float2(*reinterpret_cast<const __half2*>(&e_u2.x));
+                const float2 ef23 = __half22float2(*reinterpret_cast<const __half2*>(&e_u2.y));
+
+                b0 = b0 || (!isfinite(ef01.x) || ef01.x < 0.0f);
+                b1 = b1 || (!isfinite(ef01.y) || ef01.y < 0.0f);
+                b2 = b2 || (!isfinite(ef23.x) || ef23.x < 0.0f);
+                b3 = b3 || (!isfinite(ef23.y) || ef23.y < 0.0f);
+
+                const float e0 = (ef01.x == 0.0f) ? 0.0f : ef01.x;
+                const float e1 = (ef01.y == 0.0f) ? 0.0f : ef01.y;
+                const float e2 = (ef23.x == 0.0f) ? 0.0f : ef23.x;
+                const float e3 = (ef23.y == 0.0f) ? 0.0f : ef23.y;
+
+                wt0 = __fadd_ru(wt0, __fmul_ru(e0, hs));
+                wt1 = __fadd_ru(wt1, __fmul_ru(e1, hs));
+                wt2 = __fadd_ru(wt2, __fmul_ru(e2, hs));
+                wt3 = __fadd_ru(wt3, __fmul_ru(e3, hs));
+            }
+
+            float2 nf01 = make_float2(0.0f, 0.0f);
+            float2 nf23 = make_float2(0.0f, 0.0f);
+            if (USE_DRIFT) {
+                const uint2 n_u2 = __ldcs(norm_v4 + vi);
+                nf01 = __half22float2(*reinterpret_cast<const __half2*>(&n_u2.x));
+                nf23 = __half22float2(*reinterpret_cast<const __half2*>(&n_u2.y));
+            }
+
+            bool a0 = false, a1 = false, a2 = false, a3 = false;
+            eval_segmented_witness_token<USE_DRIFT>(
+                v0 + 0ull, top64, z4.x, wt0, b0, nf01.x,
+                seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                h_drift_f, extra_ulp_f, l_top_f32_lo,
+                h_drift_d, extra_ulp_d, l_top_d, w0, a0
+            );
+            eval_segmented_witness_token<USE_DRIFT>(
+                v0 + 1ull, top64, z4.y, wt1, b1, nf01.y,
+                seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                h_drift_f, extra_ulp_f, l_top_f32_lo,
+                h_drift_d, extra_ulp_d, l_top_d, w1, a1
+            );
+            eval_segmented_witness_token<USE_DRIFT>(
+                v0 + 2ull, top64, z4.z, wt2, b2, nf23.x,
+                seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                h_drift_f, extra_ulp_f, l_top_f32_lo,
+                h_drift_d, extra_ulp_d, l_top_d, w2, a2
+            );
+            eval_segmented_witness_token<USE_DRIFT>(
+                v0 + 3ull, top64, z4.w, wt3, b3, nf23.y,
+                seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                h_drift_f, extra_ulp_f, l_top_f32_lo,
+                h_drift_d, extra_ulp_d, l_top_d, w3, a3
+            );
+            a_any = a0 || a1 || a2 || a3;
+        }
+
+        const bool any_w_lane = w0 || w1 || w2 || w3;
+        if (__any_sync(warp_mask, any_w_lane)) {
+            emit_warp_witness_slot(
+                warp_mask, lane, w0, v0 + 0ull, max_witnesses, out_witness_ids, out_witness_count
+            );
+            emit_warp_witness_slot(
+                warp_mask, lane, w1, v0 + 1ull, max_witnesses, out_witness_ids, out_witness_count
+            );
+            emit_warp_witness_slot(
+                warp_mask, lane, w2, v0 + 2ull, max_witnesses, out_witness_ids, out_witness_count
+            );
+            emit_warp_witness_slot(
+                warp_mask, lane, w3, v0 + 3ull, max_witnesses, out_witness_ids, out_witness_count
+            );
+        }
+
+        const uint32_t a_mask = __ballot_sync(warp_mask, a_any);
+        if (a_mask != 0u) {
+            const uint32_t first_anom = static_cast<uint32_t>(__ffs(static_cast<int>(a_mask)) - 1);
+            if (lane == first_anom) {
+                atomicOr(out_witness_count, WITNESS_FAIL_CLOSED_BIT);
+            }
+        }
+    }
+}
+
+}  // namespace voronoi_lmhead_detail
+
+// ============================================================================
+// Kernel 5: Segmented L2 SoA Cauchy-Schwarz Greedy-Argmax Witness Collector (`S<=16`)
+// ============================================================================
+// Computes outward-rounded segmented Cauchy-Schwarz bounds (greedy argmax only; callers MUST
+// supply `extra_logit_ulp_upper >= sound_fp32_dot_ulp_upper(...)` whenever Plane-0 and exact
+// GEMV use different FP32 summation orders; note `--use_fast_math` FTZ near |h| ~ 1e-37):
+//   |z_v^exact - z_v^approx| <= sum_{s=0}^{S-1} ||e_{v,s}||_2 * ||h_s||_2 <= ||e_v||_2 * ||h||_2
+// Reads `seg_err_l2_upper_soa[s, v]` in Structure-of-Arrays layout (`[S, V_stride]` `__half`)
+// with 64-bit coalesced `uint2` loads per segment, static 196 B SMEM for `h_seg_norms` (zero spills).
+// Launch: Grid=(ceil(V / 1024), 1, 1), Block=(256, 1, 1), 0 B dynamic SMEM.
+extern "C" __global__ void lmhead_collect_witness_set_segmented_soa_fp32(
+    const float* __restrict__ approx_logits,         // [V] Plane-0 logits
+    const __half* __restrict__ seg_err_l2_upper_soa, // [num_segments, V_stride] SoA outward ||e_{v,s}||_2
+    const __half* __restrict__ row_norm_l2_upper,    // [V] optional ||w_v^BF16||_2 (nullptr if drift==0)
+    const float* __restrict__ hidden_seg_l2_upper,   // [num_segments] outward ||h_s||_2 on device
+    uint32_t V,
+    uint32_t V_stride,
+    uint32_t num_segments,
+    uint32_t top_token,
+    float hidden_drift_l2_upper,
+    float extra_logit_ulp_upper,
+    uint32_t max_witnesses,
+    uint32_t* __restrict__ out_witness_ids,          // [max_witnesses]
+    uint32_t* __restrict__ out_witness_count         // [1]
+) {
+    if (out_witness_count == nullptr) {
+        return;
+    }
+
+    const bool scalar_valid =
+        (V > 0u) &&
+        (V_stride >= V) &&
+        (num_segments >= 1u) &&
+        (num_segments <= voronoi_lmhead_detail::MAX_CAUCHY_SEGMENTS) &&
+        (top_token < V) &&
+        (approx_logits != nullptr) &&
+        (seg_err_l2_upper_soa != nullptr) &&
+        (hidden_seg_l2_upper != nullptr) &&
+        isfinite(hidden_drift_l2_upper) && (hidden_drift_l2_upper >= 0.0f) &&
+        isfinite(extra_logit_ulp_upper) && (extra_logit_ulp_upper >= 0.0f);
+
+    const float h_drift_f = (hidden_drift_l2_upper == 0.0f) ? 0.0f : hidden_drift_l2_upper;
+    const float extra_ulp_f = (extra_logit_ulp_upper == 0.0f) ? 0.0f : extra_logit_ulp_upper;
+    const bool use_drift = (h_drift_f > 0.0f);
+
+    if (!scalar_valid || (use_drift && row_norm_l2_upper == nullptr)) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            atomicOr(out_witness_count, voronoi_lmhead_detail::WITNESS_FAIL_CLOSED_BIT);
+        }
+        return;
+    }
+
+    // Load `hidden_seg_l2_upper[0..num_segments]` once per CTA into static SMEM (192 B, 0 spills).
+    __shared__ float s_hs_f[voronoi_lmhead_detail::MAX_CAUCHY_SEGMENTS];
+    __shared__ double s_hs_d[voronoi_lmhead_detail::MAX_CAUCHY_SEGMENTS];
+    __shared__ uint32_t s_hs_bad;
+    if (threadIdx.x == 0u) {
+        s_hs_bad = 0u;
+    }
+    __syncthreads();
+    if (threadIdx.x < num_segments) {
+        const float raw = __ldg(hidden_seg_l2_upper + threadIdx.x);
+        if (!isfinite(raw) || raw < 0.0f) {
+            atomicOr(&s_hs_bad, 1u);
+            s_hs_f[threadIdx.x] = 0.0f;
+            s_hs_d[threadIdx.x] = 0.0;
+        } else {
+            const float clean = (raw == 0.0f) ? 0.0f : raw;
+            s_hs_f[threadIdx.x] = clean;
+            s_hs_d[threadIdx.x] = static_cast<double>(clean);
+        }
+    }
+    __syncthreads();
+
+    if (s_hs_bad != 0u) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            atomicOr(out_witness_count, voronoi_lmhead_detail::WITNESS_FAIL_CLOSED_BIT);
+        }
+        return;
+    }
+
+    const unsigned int warp_mask = __activemask();
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint64_t V64 = static_cast<uint64_t>(V);
+    const uint64_t v_stride64 = static_cast<uint64_t>(V_stride);
+    const uint64_t top64 = static_cast<uint64_t>(top_token);
+
+    const double h_drift_d = static_cast<double>(h_drift_f);
+    const double extra_ulp_d = static_cast<double>(extra_ulp_f);
+
+    // Compute `l_top_d` ONCE in the lowest active lane of each warp and broadcast via shuffle.
+    const int leader_lane = __ffs(static_cast<int>(warp_mask)) - 1;
+    uint32_t l_top_lo_bits = 0u;
+    uint32_t l_top_hi_bits = 0u;
+    float l_top_f32_lo = 0.0f;
+    int top_bounds_ok_i = 0;
+
+    if (static_cast<int>(lane) == leader_lane) {
+        const float top_logit_f = __ldg(approx_logits + top64);
+        const float top_norm_f = use_drift ? __half2float(__ldg(row_norm_l2_upper + top64)) : 0.0f;
+        bool top_valid =
+            isfinite(top_logit_f) &&
+            (!use_drift || (isfinite(top_norm_f) && top_norm_f >= 0.0f));
+        double top_w = 0.0;
+        if (top_valid) {
+            for (uint32_t s = 0u; s < num_segments; ++s) {
+                const float es = __half2float(
+                    __ldg(seg_err_l2_upper_soa + static_cast<uint64_t>(s) * v_stride64 + top64)
+                );
+                if (!isfinite(es) || es < 0.0f) {
+                    top_valid = false;
+                    break;
+                }
+                const double es_d = (es == 0.0f) ? 0.0 : static_cast<double>(es);
+                top_w = __dadd_ru(top_w, __dmul_ru(es_d, s_hs_d[s]));
+            }
+        }
+        if (top_valid) {
+            double top_d = 0.0;
+            if (use_drift) {
+                const double top_norm_d =
+                    (top_norm_f == 0.0f) ? 0.0 : static_cast<double>(top_norm_f);
+                top_d = __dmul_ru(top_norm_d, h_drift_d);
+            }
+            const double b_top_d = __dadd_ru(__dadd_ru(top_w, top_d), extra_ulp_d);
+            const double l_top_d_local = __dsub_rd(static_cast<double>(top_logit_f), b_top_d);
+            if (isfinite(b_top_d) && (b_top_d >= 0.0) && isfinite(l_top_d_local)) {
+                const unsigned long long d_bits =
+                    static_cast<unsigned long long>(__double_as_longlong(l_top_d_local));
+                l_top_lo_bits = static_cast<uint32_t>(d_bits & 0xFFFFFFFFull);
+                l_top_hi_bits = static_cast<uint32_t>(d_bits >> 32);
+                l_top_f32_lo = __double2float_rd(l_top_d_local);
+                top_bounds_ok_i = 1;
+            }
+        }
+    }
+
+    top_bounds_ok_i = __shfl_sync(warp_mask, top_bounds_ok_i, leader_lane);
+    if (top_bounds_ok_i == 0) {
+        if (blockIdx.x == 0u && threadIdx.x == 0u) {
+            atomicOr(out_witness_count, voronoi_lmhead_detail::WITNESS_FAIL_CLOSED_BIT);
+        }
+        return;
+    }
+
+    l_top_lo_bits = __shfl_sync(warp_mask, l_top_lo_bits, leader_lane);
+    l_top_hi_bits = __shfl_sync(warp_mask, l_top_hi_bits, leader_lane);
+    l_top_f32_lo = __shfl_sync(warp_mask, l_top_f32_lo, leader_lane);
+    const double l_top_d = __longlong_as_double(
+        static_cast<long long>(
+            (static_cast<unsigned long long>(l_top_hi_bits) << 32) |
+            static_cast<unsigned long long>(l_top_lo_bits)
+        )
+    );
+
+    const uint64_t bdim64 = static_cast<uint64_t>(blockDim.x);
+    const uint64_t gstride64 = static_cast<uint64_t>(gridDim.x) * bdim64;
+
+    const bool vec4_aligned =
+        ((V_stride & 3u) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(approx_logits) & static_cast<uintptr_t>(15u)) == 0u) &&
+        ((reinterpret_cast<uintptr_t>(seg_err_l2_upper_soa) & static_cast<uintptr_t>(7u)) == 0u) &&
+        (!use_drift ||
+         ((reinterpret_cast<uintptr_t>(row_norm_l2_upper) & static_cast<uintptr_t>(7u)) == 0u));
+
+    const uint64_t V_vec4 = vec4_aligned ? (V64 >> 2) : 0ull;
+    const uint64_t v_stride_vec4 = v_stride64 >> 2;
+    const float4* __restrict__ logits_v4 = reinterpret_cast<const float4*>(approx_logits);
+    const uint2* __restrict__ seg_err_v4 = reinterpret_cast<const uint2*>(seg_err_l2_upper_soa);
+    const uint2* __restrict__ norm_v4 = reinterpret_cast<const uint2*>(row_norm_l2_upper);
+
+    if (!use_drift) {
+        voronoi_lmhead_detail::scan_segmented_witness_vec4_loop<false>(
+            logits_v4, seg_err_l2_upper_soa, seg_err_v4, norm_v4,
+            V_vec4, v_stride64, v_stride_vec4, num_segments, s_hs_f, s_hs_d,
+            top64, bdim64, gstride64, warp_mask, lane,
+            h_drift_f, extra_ulp_f, l_top_f32_lo,
+            h_drift_d, extra_ulp_d, l_top_d,
+            max_witnesses, out_witness_ids, out_witness_count
+        );
+    } else {
+        voronoi_lmhead_detail::scan_segmented_witness_vec4_loop<true>(
+            logits_v4, seg_err_l2_upper_soa, seg_err_v4, norm_v4,
+            V_vec4, v_stride64, v_stride_vec4, num_segments, s_hs_f, s_hs_d,
+            top64, bdim64, gstride64, warp_mask, lane,
+            h_drift_f, extra_ulp_f, l_top_f32_lo,
+            h_drift_d, extra_ulp_d, l_top_d,
+            max_witnesses, out_witness_ids, out_witness_count
+        );
+    }
+
+    // Scalar tail for `V % 4 != 0` or unaligned pointers.
+    const uint64_t tail_start = V_vec4 << 2;
+    for (uint64_t base = tail_start + static_cast<uint64_t>(blockIdx.x) * bdim64;
+         base < V64;
+         base += gstride64) {
+        const uint64_t v64 = base + static_cast<uint64_t>(threadIdx.x);
+        bool is_witness = false;
+        bool is_anomaly = false;
+
+        if (v64 < V64) {
+            const float z_v = __ldcs(approx_logits + v64);
+            float wt32 = 0.0f;
+            bool seg_bad = false;
+            if (z_v != -INFINITY && isfinite(z_v)) {
+                for (uint32_t s = 0u; s < num_segments; ++s) {
+                    const float es = __half2float(
+                        __ldcs(seg_err_l2_upper_soa + static_cast<uint64_t>(s) * v_stride64 + v64)
+                    );
+                    if (!isfinite(es) || es < 0.0f) {
+                        seg_bad = true;
+                        break;
+                    }
+                    const float e_clean = (es == 0.0f) ? 0.0f : es;
+                    wt32 = __fadd_ru(wt32, __fmul_ru(e_clean, s_hs_f[s]));
+                }
+            }
+            const float norm_raw =
+                (use_drift && z_v != -INFINITY && isfinite(z_v))
+                    ? __half2float(__ldcs(row_norm_l2_upper + v64))
+                    : 0.0f;
+            if (!use_drift) {
+                voronoi_lmhead_detail::eval_segmented_witness_token<false>(
+                    v64, top64, z_v, wt32, seg_bad, 0.0f,
+                    seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                    h_drift_f, extra_ulp_f, l_top_f32_lo,
+                    h_drift_d, extra_ulp_d, l_top_d, is_witness, is_anomaly
+                );
+            } else {
+                voronoi_lmhead_detail::eval_segmented_witness_token<true>(
+                    v64, top64, z_v, wt32, seg_bad, norm_raw,
+                    seg_err_l2_upper_soa, v_stride64, num_segments, s_hs_d,
+                    h_drift_f, extra_ulp_f, l_top_f32_lo,
+                    h_drift_d, extra_ulp_d, l_top_d, is_witness, is_anomaly
+                );
+            }
+        }
+
+        voronoi_lmhead_detail::emit_warp_witness_slot(
+            warp_mask, lane, is_witness, v64, max_witnesses, out_witness_ids, out_witness_count
+        );
+
+        const uint32_t a_mask = __ballot_sync(warp_mask, is_anomaly);
+        if (a_mask != 0u) {
+            const uint32_t first_anom = static_cast<uint32_t>(__ffs(static_cast<int>(a_mask)) - 1);
+            if (lane == first_anom) {
+                atomicOr(out_witness_count, voronoi_lmhead_detail::WITNESS_FAIL_CLOSED_BIT);
+            }
+        }
     }
 }

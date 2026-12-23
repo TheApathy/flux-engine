@@ -193,6 +193,7 @@ impl TansBf16DenseLoadState {
             bpw = format_args!("{bpw:.2}"),
             freed_mib = format_args!("{freed_mib:.1}"),
             scratch_mib = format_args!("{scratch_mib:.1}"),
+            scratch_cublaslt = crate::layers::ops::tans_scratch_cublas_default(),
             "Muse Glimmer 1.5: lossless tANS-BF16 dense FFN compression complete (raw BF16 buffers freed, 1 shared prefill scratch slab)"
         );
     }
@@ -246,8 +247,27 @@ fn try_build_tans_bf16_dense_ffn(
         gpu,
     )?;
     ffn_layer.set_bf16_weights(gate_bf16, up_bf16, down_bf16);
+    ffn_layer.set_tans_scratch_cublas(crate::layers::ops::tans_scratch_cublas_default());
     let saved_bytes = ffn_layer
-        .compress_bf16_weights_to_tans_releasing_raw(gpu, h, inter, scratch)
+        .compress_bf16_weights_to_tans_releasing_with(gpu, h, inter, scratch, |raw_bf16| {
+            let mut first_err: Option<anyhow::Error> = None;
+            for (proj, ptr) in [
+                ("down_proj", raw_bf16.down_proj.weight),
+                ("up_proj", raw_bf16.up_proj.weight),
+                ("gate_proj", raw_bf16.gate_proj.weight),
+            ] {
+                let name = format!("{layer_prefix}.mlp.{proj}.weight");
+                if let Err(err) = store.release_consumed_alias(&name, ptr, WeightDtype::BF16, gpu)
+                    && first_err.is_none()
+                {
+                    first_err = Some(err);
+                }
+            }
+            match first_err {
+                Some(err) => Err(err),
+                None => Ok(()),
+            }
+        })
         .with_context(|| {
             format!(
                 "compressing Muse Glimmer BF16 FFN layer {layer_idx} ({layer_prefix}) to tANS-BF16"
@@ -315,15 +335,21 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         let tans_bf16_dense = tans_bf16_dense_enabled();
         let mut tans_state = TansBf16DenseLoadState::default();
 
-        let eym_sidecar = crate::weight_map::eym_sidecar::EymSpikeSidecar::load_from_env(gpu)?;
+        let mut eym_sidecar = crate::weight_map::eym_sidecar::EymSpikeSidecar::load_from_env(gpu)?;
         let eym_scratch = match eym_sidecar.as_ref() {
-            Some(sidecar) => Some(Arc::new(
-                crate::weight_map::eym_sidecar::EymSpikeScratch::new(
-                    gpu,
-                    crate::weight_map::eym_sidecar::EYM_SPIKE_DEFAULT_MAX_M,
-                    sidecar.max_rank(),
-                )?,
-            )),
+            Some(sidecar) => match crate::weight_map::eym_sidecar::EymSpikeScratch::new(
+                gpu,
+                crate::weight_map::eym_sidecar::EYM_SPIKE_DEFAULT_MAX_M,
+                sidecar.max_rank(),
+            ) {
+                Ok(scratch) => Some(Arc::new(scratch)),
+                Err(err) => {
+                    if let Some(sc) = eym_sidecar.take() {
+                        sc.free_unclaimed(gpu);
+                    }
+                    return Err(err);
+                }
+            },
             None => None,
         };
         let mut attached_o_eym = 0usize;
@@ -332,244 +358,254 @@ impl ModelWeightLoader for MuseGlimmerWeightLoader {
         let mut layers: Vec<Box<dyn TransformerLayer>> =
             Vec::with_capacity(config.num_hidden_layers);
 
-        for i in 0..config.num_hidden_layers {
-            let lp = config.layer_prefix(i);
-            let p = format!("{lp}.self_attn");
+        let load_layers_res: Result<()> = (|| {
+            for i in 0..config.num_hidden_layers {
+                let lp = config.layer_prefix(i);
+                let p = format!("{lp}.self_attn");
 
-            let input_norm = dense(store, &format!("{lp}.input_layernorm.weight"))?;
-            let pre_ffn_norm = dense(store, &format!("{lp}.pre_feedforward_layernorm.weight"))?;
-            let post_attn_out_norm =
-                dense(store, &format!("{lp}.post_attention_layernorm.weight"))?;
-            let post_ffn_out_norm =
-                dense(store, &format!("{lp}.post_feedforward_layernorm.weight"))?;
+                let input_norm = dense(store, &format!("{lp}.input_layernorm.weight"))?;
+                let pre_ffn_norm = dense(store, &format!("{lp}.pre_feedforward_layernorm.weight"))?;
+                let post_attn_out_norm =
+                    dense(store, &format!("{lp}.post_attention_layernorm.weight"))?;
+                let post_ffn_out_norm =
+                    dense(store, &format!("{lp}.post_feedforward_layernorm.weight"))?;
 
-            let q_nvfp4 =
-                quantized_any(store, &format!("{p}.q_proj"), q_dim, h, gpu, variant, qctx)?;
-            let k_nvfp4 =
-                quantized_any(store, &format!("{p}.k_proj"), kv_dim, h, gpu, variant, qctx)?;
-            let v_nvfp4 =
-                quantized_any(store, &format!("{p}.v_proj"), kv_dim, h, gpu, variant, qctx)?;
-            let o_nvfp4 =
-                quantized_any(store, &format!("{p}.o_proj"), h, q_dim, gpu, variant, qctx)?;
-            let attn_gate_nvfp4 = quantized_any(
-                store,
-                &format!("{p}.gate_proj"),
-                q_dim,
-                h,
-                gpu,
-                variant,
-                qctx,
-            )?;
-            let (k_scale, v_scale) = load_kv_scales(store, &p, gpu);
-
-            let attn = AttentionWeights {
-                q_proj: DenseWeight {
-                    weight: DevicePtr::NULL,
-                },
-                k_proj: DenseWeight {
-                    weight: DevicePtr::NULL,
-                },
-                v_proj: DenseWeight {
-                    weight: DevicePtr::NULL,
-                },
-                o_proj: o_nvfp4,
-                q_norm: unit_qk_norm,
-                k_norm: unit_qk_norm,
-                q_norm_full: None,
-                k_norm_full: None,
-                k_scale,
-                v_scale,
-            };
-
-            let mut ffn_layer = if let Some(tans_ffn) = try_build_tans_bf16_dense_ffn(
-                store,
-                &lp,
-                i,
-                h,
-                inter,
-                gpu,
-                tans_bf16_dense,
-                variant,
-                &mut tans_state,
-            )? {
-                tans_ffn
-            } else {
-                let gate_proj = quantized_any(
+                let q_nvfp4 =
+                    quantized_any(store, &format!("{p}.q_proj"), q_dim, h, gpu, variant, qctx)?;
+                let k_nvfp4 =
+                    quantized_any(store, &format!("{p}.k_proj"), kv_dim, h, gpu, variant, qctx)?;
+                let v_nvfp4 =
+                    quantized_any(store, &format!("{p}.v_proj"), kv_dim, h, gpu, variant, qctx)?;
+                let o_nvfp4 =
+                    quantized_any(store, &format!("{p}.o_proj"), h, q_dim, gpu, variant, qctx)?;
+                let attn_gate_nvfp4 = quantized_any(
                     store,
-                    &format!("{lp}.mlp.gate_proj"),
-                    inter,
+                    &format!("{p}.gate_proj"),
+                    q_dim,
                     h,
                     gpu,
                     variant,
                     qctx,
                 )?;
-                let up_proj = quantized_any(
-                    store,
-                    &format!("{lp}.mlp.up_proj"),
-                    inter,
-                    h,
-                    gpu,
-                    variant,
-                    qctx,
-                )?;
-                let down_proj = quantized_any(
-                    store,
-                    &format!("{lp}.mlp.down_proj"),
-                    h,
-                    inter,
-                    gpu,
-                    variant,
-                    qctx,
-                )?;
-                let mut ffn_layer = DenseFfnLayer::new_with_activation(
-                    DenseFfnWeights {
-                        gate_proj,
-                        up_proj,
-                        down_proj,
+                let (k_scale, v_scale) = load_kv_scales(store, &p, gpu);
+
+                let attn = AttentionWeights {
+                    q_proj: DenseWeight {
+                        weight: DevicePtr::NULL,
                     },
-                    FfnActivation::SiLU,
-                    gpu,
-                )?;
-                #[cfg(all(feature = "cuda", target_os = "linux"))]
-                if flashinfer_ffn {
-                    ffn_layer.prepare_flashinfer_prefill(gpu, i, h, inter)?;
-                }
-                if transpose_ffn {
-                    let gate_t = ffn_layer.weights.gate_proj.transpose_for_gemm_cached(
-                        gpu,
-                        inter,
-                        h,
-                        &format!("L{i}.mlp.gate_proj.t"),
-                    )?;
-                    let up_t = ffn_layer.weights.up_proj.transpose_for_gemm_cached(
-                        gpu,
-                        inter,
-                        h,
-                        &format!("L{i}.mlp.up_proj.t"),
-                    )?;
-                    let down_t = ffn_layer.weights.down_proj.transpose_for_gemm_cached(
-                        gpu,
-                        h,
-                        inter,
-                        &format!("L{i}.mlp.down_proj.t"),
-                    )?;
-                    ffn_layer.set_transposed_weights(gate_t, up_t, down_t);
-                    ffn_layer.alloc_splitk_workspace(
-                        gpu,
-                        h.max(inter) as u32,
-                        Some(&shared_splitk),
-                    )?;
-                }
-                ffn_layer
-            };
-            if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_ref(), eym_scratch.as_ref())
-                && let Some(spike) =
-                    sidecar.take_for_module(&format!("{lp}.mlp.down_proj"), h, inter)?
-            {
-                ffn_layer.set_down_proj_eym(spike, Arc::clone(scratch));
-                attached_down_eym += 1;
-            }
+                    k_proj: DenseWeight {
+                        weight: DevicePtr::NULL,
+                    },
+                    v_proj: DenseWeight {
+                        weight: DevicePtr::NULL,
+                    },
+                    o_proj: o_nvfp4,
+                    q_norm: unit_qk_norm,
+                    k_norm: unit_qk_norm,
+                    q_norm_full: None,
+                    k_norm_full: None,
+                    k_scale,
+                    v_scale,
+                };
 
-            let layer_kv_dtype = layer_kv_dtypes
-                .get(i)
-                .copied()
-                .unwrap_or(KvCacheDtype::Bf16);
-            let mut layer = Qwen3AttentionLayer::new_ungated(
-                input_norm,
-                attn,
-                pre_ffn_norm,
-                FfnComponent::Dense(ffn_layer),
-                i,
-                Some(q_nvfp4),
-                Some(k_nvfp4),
-                Some(v_nvfp4),
-                gpu,
-                layer_kv_dtype,
-                config.fp8_kv_calibration_tokens,
-                config,
-            )?;
-            layer.set_attn_scale_override(attn_scale);
-            layer.set_post_sublayer_norms(post_attn_out_norm, post_ffn_out_norm);
-            layer.set_post_norm_eps(mg.post_norm_eps);
-            if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_ref(), eym_scratch.as_ref())
-                && let Some(spike) =
-                    sidecar.take_for_module(&format!("{lp}.self_attn.o_proj"), h, q_dim)?
-            {
-                layer.set_o_proj_eym(spike, Arc::clone(scratch));
-                attached_o_eym += 1;
-            }
-            if transpose_ffn {
-                let qt = q_nvfp4.transpose_for_gemm_cached(
-                    gpu,
-                    q_dim,
+                let mut ffn_layer = if let Some(tans_ffn) = try_build_tans_bf16_dense_ffn(
+                    store,
+                    &lp,
+                    i,
                     h,
-                    &format!("L{i}.self_attn.q_proj.t"),
-                )?;
-                let kt = k_nvfp4.transpose_for_gemm_cached(
+                    inter,
                     gpu,
-                    kv_dim,
-                    h,
-                    &format!("L{i}.self_attn.k_proj.t"),
-                )?;
-                let vt = v_nvfp4.transpose_for_gemm_cached(
-                    gpu,
-                    kv_dim,
-                    h,
-                    &format!("L{i}.self_attn.v_proj.t"),
-                )?;
-                let ot = layer.attn.o_proj.transpose_for_gemm_cached(
-                    gpu,
-                    h,
-                    q_dim,
-                    &format!("L{i}.self_attn.o_proj.t"),
-                )?;
-                let gate_t = attn_gate_nvfp4.transpose_for_gemm_cached(
-                    gpu,
-                    q_dim,
-                    h,
-                    &format!("L{i}.self_attn.gate_proj.t"),
-                )?;
-                layer.set_prefill_weights(Some(qt), Some(kt), Some(vt), Some(ot));
-                layer.alloc_qkv_splitk_workspace(
-                    gpu,
-                    q_dim.max(kv_dim).max(h) as u32,
-                    Some(&shared_splitk),
-                )?;
-                layer.set_attn_gate_proj(QuantWeight::Nvfp4(attn_gate_nvfp4), Some(gate_t));
-            } else {
-                layer.set_attn_gate_proj(QuantWeight::Nvfp4(attn_gate_nvfp4), None);
-            }
+                    tans_bf16_dense,
+                    variant,
+                    &mut tans_state,
+                )? {
+                    tans_ffn
+                } else {
+                    let gate_proj = quantized_any(
+                        store,
+                        &format!("{lp}.mlp.gate_proj"),
+                        inter,
+                        h,
+                        gpu,
+                        variant,
+                        qctx,
+                    )?;
+                    let up_proj = quantized_any(
+                        store,
+                        &format!("{lp}.mlp.up_proj"),
+                        inter,
+                        h,
+                        gpu,
+                        variant,
+                        qctx,
+                    )?;
+                    let down_proj = quantized_any(
+                        store,
+                        &format!("{lp}.mlp.down_proj"),
+                        h,
+                        inter,
+                        gpu,
+                        variant,
+                        qctx,
+                    )?;
+                    let mut ffn_layer = DenseFfnLayer::new_with_activation(
+                        DenseFfnWeights {
+                            gate_proj,
+                            up_proj,
+                            down_proj,
+                        },
+                        FfnActivation::SiLU,
+                        gpu,
+                    )?;
+                    #[cfg(all(feature = "cuda", target_os = "linux"))]
+                    if flashinfer_ffn {
+                        ffn_layer.prepare_flashinfer_prefill(gpu, i, h, inter)?;
+                    }
+                    if transpose_ffn {
+                        let gate_t = ffn_layer.weights.gate_proj.transpose_for_gemm_cached(
+                            gpu,
+                            inter,
+                            h,
+                            &format!("L{i}.mlp.gate_proj.t"),
+                        )?;
+                        let up_t = ffn_layer.weights.up_proj.transpose_for_gemm_cached(
+                            gpu,
+                            inter,
+                            h,
+                            &format!("L{i}.mlp.up_proj.t"),
+                        )?;
+                        let down_t = ffn_layer.weights.down_proj.transpose_for_gemm_cached(
+                            gpu,
+                            h,
+                            inter,
+                            &format!("L{i}.mlp.down_proj.t"),
+                        )?;
+                        ffn_layer.set_transposed_weights(gate_t, up_t, down_t);
+                        ffn_layer.alloc_splitk_workspace(
+                            gpu,
+                            h.max(inter) as u32,
+                            Some(&shared_splitk),
+                        )?;
+                    }
+                    ffn_layer
+                };
+                if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_mut(), eym_scratch.as_ref())
+                    && let Some(spike) =
+                        sidecar.claim_for_module(&format!("{lp}.mlp.down_proj"), h, inter)?
+                {
+                    ffn_layer.set_down_proj_eym(spike, Arc::clone(scratch));
+                    attached_down_eym += 1;
+                }
 
-            if mg.is_no_rope(i) {
-                layer.set_rope_overrides(0.0, hd as u32);
-            } else {
-                let theta = mg
-                    .layer_rope_theta
+                let layer_kv_dtype = layer_kv_dtypes
                     .get(i)
                     .copied()
-                    .unwrap_or(config.rope_theta) as f32;
-                layer.set_rope_overrides(theta, hd as u32);
-            }
-            if mg.attn_kind(i) == MuseGlimmerAttnKind::Sliding && config.sliding_window > 0 {
-                layer.set_sliding_window(Some(config.sliding_window));
-            } else {
-                layer.set_sliding_window(None);
-            }
+                    .unwrap_or(KvCacheDtype::Bf16);
+                let mut layer = Qwen3AttentionLayer::new_ungated(
+                    input_norm,
+                    attn,
+                    pre_ffn_norm,
+                    FfnComponent::Dense(ffn_layer),
+                    i,
+                    Some(q_nvfp4),
+                    Some(k_nvfp4),
+                    Some(v_nvfp4),
+                    gpu,
+                    layer_kv_dtype,
+                    config.fp8_kv_calibration_tokens,
+                    config,
+                )?;
+                layer.set_attn_scale_override(attn_scale);
+                layer.set_post_sublayer_norms(post_attn_out_norm, post_ffn_out_norm);
+                layer.set_post_norm_eps(mg.post_norm_eps);
+                if let (Some(sidecar), Some(scratch)) = (eym_sidecar.as_mut(), eym_scratch.as_ref())
+                    && let Some(spike) =
+                        sidecar.claim_for_module(&format!("{lp}.self_attn.o_proj"), h, q_dim)?
+                {
+                    layer.set_o_proj_eym(spike, Arc::clone(scratch));
+                    attached_o_eym += 1;
+                }
+                if transpose_ffn {
+                    let qt = q_nvfp4.transpose_for_gemm_cached(
+                        gpu,
+                        q_dim,
+                        h,
+                        &format!("L{i}.self_attn.q_proj.t"),
+                    )?;
+                    let kt = k_nvfp4.transpose_for_gemm_cached(
+                        gpu,
+                        kv_dim,
+                        h,
+                        &format!("L{i}.self_attn.k_proj.t"),
+                    )?;
+                    let vt = v_nvfp4.transpose_for_gemm_cached(
+                        gpu,
+                        kv_dim,
+                        h,
+                        &format!("L{i}.self_attn.v_proj.t"),
+                    )?;
+                    let ot = layer.attn.o_proj.transpose_for_gemm_cached(
+                        gpu,
+                        h,
+                        q_dim,
+                        &format!("L{i}.self_attn.o_proj.t"),
+                    )?;
+                    let gate_t = attn_gate_nvfp4.transpose_for_gemm_cached(
+                        gpu,
+                        q_dim,
+                        h,
+                        &format!("L{i}.self_attn.gate_proj.t"),
+                    )?;
+                    layer.set_prefill_weights(Some(qt), Some(kt), Some(vt), Some(ot));
+                    layer.alloc_qkv_splitk_workspace(
+                        gpu,
+                        q_dim.max(kv_dim).max(h) as u32,
+                        Some(&shared_splitk),
+                    )?;
+                    layer.set_attn_gate_proj(QuantWeight::Nvfp4(attn_gate_nvfp4), Some(gate_t));
+                } else {
+                    layer.set_attn_gate_proj(QuantWeight::Nvfp4(attn_gate_nvfp4), None);
+                }
 
-            layers.push(Box::new(layer));
-            if (i + 1) % 13 == 0 || i + 1 == config.num_hidden_layers {
-                tracing::info!(
-                    "Muse Glimmer 1.5: loaded {}/{} layers",
-                    i + 1,
-                    config.num_hidden_layers
-                );
+                if mg.is_no_rope(i) {
+                    layer.set_rope_overrides(0.0, hd as u32);
+                } else {
+                    let theta = mg
+                        .layer_rope_theta
+                        .get(i)
+                        .copied()
+                        .unwrap_or(config.rope_theta) as f32;
+                    layer.set_rope_overrides(theta, hd as u32);
+                }
+                if mg.attn_kind(i) == MuseGlimmerAttnKind::Sliding && config.sliding_window > 0 {
+                    layer.set_sliding_window(Some(config.sliding_window));
+                } else {
+                    layer.set_sliding_window(None);
+                }
+
+                layers.push(Box::new(layer));
+                if (i + 1) % 13 == 0 || i + 1 == config.num_hidden_layers {
+                    tracing::info!(
+                        "Muse Glimmer 1.5: loaded {}/{} layers",
+                        i + 1,
+                        config.num_hidden_layers
+                    );
+                }
             }
+            Ok(())
+        })();
+        if let Err(err) = load_layers_res {
+            if let Some(sidecar) = eym_sidecar.take() {
+                let _ = sidecar.free_unclaimed(gpu);
+            }
+            return Err(err);
         }
         tans_state.log_summary();
-        if let Some(ref sidecar) = eym_sidecar {
+        if let Some(sidecar) = eym_sidecar.take() {
+            let max_rank = sidecar.max_rank();
+            let freed_unclaimed = sidecar.free_unclaimed(gpu);
             tracing::info!(
-                "Muse Glimmer 1.5: attached EYM spike sidecar to {attached_o_eym} o_proj + {attached_down_eym} down_proj layers (max_rank={})",
-                sidecar.max_rank(),
+                "Muse Glimmer 1.5: attached EYM spike sidecar to {attached_o_eym} o_proj + {attached_down_eym} down_proj layers (max_rank={max_rank}, freed_unclaimed={freed_unclaimed})",
             );
         }
         gpu.synchronize(stream)?;
@@ -989,6 +1025,11 @@ mod tests {
             .expect("expected Some(DenseFfnLayer)");
             assert!(built.has_tans_bf16());
             assert!(built.has_tans_bf16_prefill());
+            assert_eq!(
+                built.tans_scratch_cublas,
+                crate::layers::ops::tans_scratch_cublas_default(),
+                "loader must select the scratch GEMM route"
+            );
             let cur = on_state.scratch.as_ref().expect("shared scratch allocated");
             match first_scratch.as_ref() {
                 None => first_scratch = Some(Arc::clone(cur)),
@@ -1004,6 +1045,19 @@ mod tests {
                 gpu.read_alloc(ptr).is_none(),
                 "raw BF16 weight buffer {ptr:?} should have been freed"
             );
+        }
+        for layer in 0..3usize {
+            for proj in ["gate_proj", "up_proj", "down_proj"] {
+                let name = format!("model.layers.{layer}.mlp.{proj}.weight");
+                assert!(
+                    !store.contains(&name),
+                    "WeightStore must tombstone consumed tensor {name} (L1)"
+                );
+                assert!(
+                    store.get(&name).is_err(),
+                    "WeightStore::get must fail closed on consumed tensor {name} (L1)"
+                );
+            }
         }
         assert_eq!(gpu.invalid_free_count(), 0);
 

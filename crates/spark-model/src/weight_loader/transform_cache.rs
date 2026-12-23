@@ -62,6 +62,28 @@ const PART_ALIGN: u64 = 64;
 const BLOB_FILE: &str = "blob.bin";
 const INDEX_FILE: &str = "index.json";
 const INDEX_TMP_FILE: &str = "index.json.tmp";
+/// Quiescence grace period (seconds) before pruning superseded `blob.*.bin` files
+/// inside an active fingerprint directory, mirroring `evict::INDEXED_GRACE_SECS`.
+const STALE_BLOB_GRACE_SECS: u64 = 10 * 60;
+
+fn default_blob_file() -> String {
+    BLOB_FILE.to_string()
+}
+
+fn validate_blob_filename(name: &str) -> bool {
+    !name.is_empty()
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.contains("..")
+        && name.starts_with("blob")
+        && name.ends_with(".bin")
+}
+
+fn unique_blob_filename() -> String {
+    let seq = TMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("blob.{}.{seq}.bin", std::process::id())
+}
 
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -447,6 +469,8 @@ pub struct IndexEntry {
 pub struct CacheIndex {
     pub format_version: u32,
     pub fingerprint: String,
+    #[serde(default = "default_blob_file")]
+    pub blob_file: String,
     pub blob_len: u64,
     pub entries: Vec<IndexEntry>,
 }
@@ -716,6 +740,7 @@ impl TransformCache {
     fn touch_and_evict(&self) {
         let now = evict::unix_now();
         evict::touch_last_used(&self.dir, now);
+        prune_stale_blobs_in_dir(&self.dir, now, STALE_BLOB_GRACE_SECS);
         if let Err(e) = evict::run(
             &self.root,
             &self.fingerprint,
@@ -772,10 +797,13 @@ impl TransformCache {
             cleanup_unpublished(&self.dir);
             return;
         }
-        // The temp blob handle must be closed before atomically publishing
-        // `blob.bin` or unlinking a failed build.
+        // Publish the finished blob under its own unique filename referenced by
+        // `index.json` rather than overwriting a shared `blob.bin` name: any
+        // concurrent reader inspecting the previous `index.json` keeps seeing
+        // its exact matching blob file until `index.json` atomically flips.
         drop(file);
-        let blob_path = self.dir.join(BLOB_FILE);
+        let blob_file = unique_blob_filename();
+        let blob_path = self.dir.join(&blob_file);
         if let Err(e) = fs::rename(&tmp_blob_path, &blob_path) {
             tracing::warn!(
                 "weight cache: blob publish {} -> {} failed ({e}); cache not published",
@@ -783,18 +811,18 @@ impl TransformCache {
                 blob_path.display(),
             );
             remove_tmp_file(&tmp_blob_path);
-            cleanup_unpublished(&self.dir);
             return;
         }
         let index = CacheIndex {
             format_version: CACHE_FORMAT_VERSION,
             fingerprint: self.fingerprint.clone(),
+            blob_file,
             blob_len,
             entries,
         };
         if let Err(e) = write_index(&self.dir, &index) {
             tracing::warn!("weight cache: index write failed ({e:#}); cache not published");
-            cleanup_unpublished(&self.dir);
+            remove_tmp_file(&blob_path);
             return;
         }
         tracing::info!(
@@ -820,6 +848,58 @@ fn abort_writer(slot: &mut Option<Writer>, dir: &Path) {
         remove_tmp_file(&tmp_blob_path);
     }
     cleanup_unpublished(dir);
+}
+
+/// Prune unreferenced superseded `blob*.bin` files inside an active committed
+/// fingerprint directory once their mtime is at least `grace_secs` older than `now`.
+///
+/// Never deletes the blob currently named by `index.json` or any recent blob that a
+/// concurrent startup reader could still be opening.
+fn prune_stale_blobs_in_dir(dir: &Path, now_secs: u64, grace_secs: u64) -> usize {
+    let index_path = dir.join(INDEX_FILE);
+    let Ok(bytes) = fs::read(&index_path) else {
+        return 0;
+    };
+    let Ok(index) = serde_json::from_slice::<CacheIndex>(&bytes) else {
+        return 0;
+    };
+    if !validate_blob_filename(&index.blob_file) {
+        return 0;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str == index.blob_file || !validate_blob_filename(name_str) {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(now_secs);
+        if now_secs.saturating_sub(mtime) >= grace_secs && fs::remove_file(entry.path()).is_ok() {
+            tracing::info!(
+                "weight cache: pruned superseded blob {} (age={}s)",
+                entry.path().display(),
+                now_secs.saturating_sub(mtime),
+            );
+            removed += 1;
+        }
+    }
+    removed
 }
 
 /// Remove only this fingerprint's unpublished artifacts after a writer
@@ -877,9 +957,15 @@ fn write_index(dir: &Path, index: &CacheIndex) -> Result<()> {
     let tmp = unique_tmp_path(dir, INDEX_FILE);
     let final_path = dir.join(INDEX_FILE);
     let bytes = serde_json::to_vec(index).context("serialize cache index")?;
-    if let Err(error) = fs::write(&tmp, &bytes) {
+    let write_res: std::io::Result<()> = (|| {
+        let mut f = OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        f.write_all(&bytes)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(error) = write_res {
         remove_tmp_file(&tmp);
-        return Err(error).with_context(|| format!("write {}", tmp.display()));
+        return Err(error).with_context(|| format!("write+sync {}", tmp.display()));
     }
     if let Err(error) = fs::rename(&tmp, &final_path) {
         remove_tmp_file(&tmp);
@@ -971,22 +1057,19 @@ pub fn init(
 fn open(root: PathBuf, fingerprint: String, verify: bool) -> Result<TransformCache> {
     let dir = root.join(&fingerprint);
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let blob_path = dir.join(BLOB_FILE);
     let index_path = dir.join(INDEX_FILE);
 
     // Read path: an index is only present when a previous run completed.
     if let Ok(bytes) = fs::read(&index_path)
         && let Ok(index) = serde_json::from_slice::<CacheIndex>(&bytes)
         && index.matches(&fingerprint)
+        && validate_blob_filename(&index.blob_file)
+        && let blob_path = dir.join(&index.blob_file)
         && let Ok(file) = File::open(&blob_path)
     {
-        // SAFETY: `blob.bin` is only ever published by atomic `fs::rename`
-        // from a unique temp file after flushing and syncing, and writers
-        // never open or truncate an existing `blob.bin` inode in place.
-        // Replacing `blob.bin` via rename unlinks only the directory entry
-        // while keeping any already-mapped inode intact and immutable for the
-        // lifetime of this `Mmap`, provided no external process modifies or
-        // truncates `blob.bin` in place.
+        // SAFETY: each committed blob file is written to a unique temp path,
+        // synced, and published to a unique filename referenced by `index.json`
+        // without ever opening or truncating an existing blob inode in place.
         let mmap = unsafe { memmap2::Mmap::map(&file) }
             .with_context(|| format!("mmap {}", blob_path.display()))?;
         if mmap.len() as u64 >= index.blob_len {
@@ -1014,11 +1097,10 @@ fn open(root: PathBuf, fingerprint: String, verify: bool) -> Result<TransformCac
         tracing::warn!("weight cache: blob shorter than index claims; rebuilding");
     }
 
-    // Write path: drop any stale/corrupt index and write to a brand-new unique
-    // temp blob file so an existing `blob.bin` inode is never truncated in
-    // place while another reader may hold an mmap on it. `finish()` atomically
-    // renames the temp blob to `blob.bin` before publishing `index.json`.
-    let _ = fs::remove_file(&index_path);
+    // Write path: do NOT unlink `index.json` here — a concurrent process may
+    // publish a valid index right before we would delete it. Instead, write to
+    // a unique temp blob file and atomically rename both the unique published
+    // blob and `index.json` inside `finish()`.
     let tmp_blob_path = unique_tmp_path(&dir, BLOB_FILE);
     let file = OpenOptions::new()
         .write(true)
@@ -1256,6 +1338,7 @@ mod tests {
         let index = CacheIndex {
             format_version: CACHE_FORMAT_VERSION,
             fingerprint: fp.to_string(),
+            blob_file: default_blob_file(),
             blob_len: 64,
             entries: vec![IndexEntry {
                 slot: "corrupt.slot".to_string(),
@@ -1278,6 +1361,7 @@ mod tests {
         CacheIndex {
             format_version: CACHE_FORMAT_VERSION,
             fingerprint: "deadbeefdeadbeefdeadbeefdeadbeef".to_string(),
+            blob_file: default_blob_file(),
             blob_len: 320,
             entries: vec![
                 IndexEntry {
@@ -1515,6 +1599,7 @@ mod tests {
         let index = CacheIndex {
             format_version: CACHE_FORMAT_VERSION,
             fingerprint: fp.to_string(),
+            blob_file: default_blob_file(),
             blob_len: 128,
             entries: vec![IndexEntry {
                 slot: "two.parts".to_string(),
@@ -1581,6 +1666,87 @@ mod tests {
         assert!(active.join(BLOB_FILE).exists());
         assert!(active.join(INDEX_TMP_FILE).exists());
         assert!(active.join(INDEX_FILE).exists());
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn unique_blob_publish_never_clobbers_previous_blob_and_miss_keeps_existing_index() {
+        let root = tempdir("unique-blob-publish");
+        let fp = "deadbeef00000000deadbeef000000a5";
+        let dir = root.join(fp);
+        let gpu = MockGpuBackend::new();
+
+        // Writer 1 publishes a valid cache into a unique blob file referenced by index.json.
+        let w1 = open(root.clone(), fp.to_string(), false).unwrap();
+        let p1 = gpu.alloc(64).unwrap();
+        gpu.copy_h2d(&[0x11u8; 64], p1).unwrap();
+        w1.store_parts("slot.a", &gpu, &[(p1, 64)]);
+        w1.finish();
+
+        let idx1: CacheIndex =
+            serde_json::from_slice(&fs::read(dir.join(INDEX_FILE)).unwrap()).unwrap();
+        assert_ne!(idx1.blob_file, BLOB_FILE);
+        assert!(validate_blob_filename(&idx1.blob_file));
+        let blob1_path = dir.join(&idx1.blob_file);
+        assert!(blob1_path.exists());
+
+        // Simulate a concurrent miss (e.g. stale version in index) — opening for write must
+        // NOT unlink index.json prematurely, and publishing a second blob must leave blob1 intact.
+        let mut stale = idx1.clone();
+        stale.format_version = CACHE_FORMAT_VERSION + 99;
+        write_index(&dir, &stale).unwrap();
+
+        let w2 = open(root.clone(), fp.to_string(), false).unwrap();
+        assert!(
+            dir.join(INDEX_FILE).exists(),
+            "miss open must not race-delete index.json before finish()"
+        );
+        let p2 = gpu.alloc(64).unwrap();
+        gpu.copy_h2d(&[0x22u8; 64], p2).unwrap();
+        w2.store_parts("slot.a", &gpu, &[(p2, 64)]);
+        w2.finish();
+
+        let idx2: CacheIndex =
+            serde_json::from_slice(&fs::read(dir.join(INDEX_FILE)).unwrap()).unwrap();
+        assert_ne!(idx2.blob_file, idx1.blob_file);
+        assert!(
+            blob1_path.exists(),
+            "prior published blob must remain intact"
+        );
+        assert!(dir.join(&idx2.blob_file).exists());
+
+        let reader = open(root.clone(), fp.to_string(), false).unwrap();
+        let loaded = reader
+            .load_parts("slot.a", &gpu, &[64])
+            .expect("hit new blob");
+        let mut out = vec![0u8; 64];
+        gpu.copy_d2h(loaded[0], &mut out).unwrap();
+        assert_eq!(out, vec![0x22u8; 64]);
+
+        // Path traversal blob filenames in crafted index must be rejected.
+        assert!(!validate_blob_filename("../blob.bin"));
+        assert!(!validate_blob_filename("sub/blob.bin"));
+
+        // Superseded blob1 is kept while within grace period, and pruned once past grace.
+        let now = evict::unix_now();
+        assert_eq!(
+            prune_stale_blobs_in_dir(&dir, now, STALE_BLOB_GRACE_SECS),
+            0
+        );
+        assert!(blob1_path.exists());
+        assert_eq!(
+            prune_stale_blobs_in_dir(&dir, now + STALE_BLOB_GRACE_SECS + 1, STALE_BLOB_GRACE_SECS),
+            1
+        );
+        assert!(
+            !blob1_path.exists(),
+            "superseded blob past grace must be pruned"
+        );
+        assert!(
+            dir.join(&idx2.blob_file).exists(),
+            "active blob referenced by index.json must never be pruned"
+        );
 
         fs::remove_dir_all(root).unwrap();
     }

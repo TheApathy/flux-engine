@@ -791,11 +791,11 @@ pub fn compute_merkle_root(leaves: &[[u8; 32]]) -> [u8; 32] {
 /// Supports indexed checkpoints (`model.safetensors.index.json`,
 /// `consolidated.safetensors.index.json`), single `model.safetensors`, unindexed shards
 /// (`model.safetensors-*`, `consolidated-*`), and optional `extra_weights.safetensors`.
-/// Every shard path is validated through `resolve_shard_path` to prevent path traversal
-/// and symlink escapes.
+/// Every shard path is validated through `resolve_shard_path` to prevent path traversal.
+/// Linked shards are followed, and the certificate covers the bytes they point to.
 ///
 /// # Errors
-/// Fails closed on missing/unreadable shards, path-traversal or symlink escapes, malformed
+/// Fails closed on missing/unreadable shards, path traversal, malformed
 /// safetensors headers or overlapping/truncated data spans, duplicate tensor names, missing
 /// indexed tensors, ANY non-finite/NaN element across supported dtypes, FTZ-danger BF16
 /// values when `options.fail_on_ftz_risk` is `true`, or Tier W2 comparison errors.
@@ -4210,7 +4210,7 @@ mod tests {
     }
 
     #[test]
-    fn supports_unindexed_shards_and_rejects_truncation_and_symlink_escape() {
+    fn supports_unindexed_and_linked_shards_and_rejects_truncation() {
         // 1. Unindexed consolidated shards.
         let unidx = TempCheckpointDir::new("unindexed");
         write_safetensors_file(
@@ -4233,24 +4233,26 @@ mod tests {
         std::fs::write(&shard1, raw).unwrap();
         assert!(verify_checkpoint_weights(unidx.path(), &VerifyWeightsOptions::new()).is_err());
 
-        // 3. Symlink escaping model_dir fails closed on Unix.
+        // 3. A linked shard is certified by the content it points to.
         #[cfg(unix)]
         {
             let outside = TempCheckpointDir::new("outside");
-            let outside_shard = outside.path().join("secret.safetensors");
+            let outside_shard = outside.path().join("shared.safetensors");
             write_safetensors_file(
                 &outside_shard,
                 &[("s", "BF16", &[2], &bf16_bytes(&[0x3f80, 0x3f80]))],
             );
-            let linked = TempCheckpointDir::new("symlink-escape");
+            let linked = TempCheckpointDir::new("linked");
             std::os::unix::fs::symlink(&outside_shard, linked.path().join("model.safetensors"))
                 .unwrap();
-            let err =
-                verify_checkpoint_weights(linked.path(), &VerifyWeightsOptions::new()).unwrap_err();
-            assert!(
-                err.to_string().contains("resolves outside model directory"),
-                "{err:#}"
+            let cert =
+                verify_checkpoint_weights(linked.path(), &VerifyWeightsOptions::new()).unwrap();
+            verify_weight_certificate(linked.path(), &cert).unwrap();
+            write_safetensors_file(
+                &outside_shard,
+                &[("s", "BF16", &[2], &bf16_bytes(&[0x3f80, 0x4000]))],
             );
+            assert!(verify_weight_certificate(linked.path(), &cert).is_err());
         }
     }
 

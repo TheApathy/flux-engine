@@ -8,6 +8,7 @@ use anyhow::{Result, ensure};
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
 use spark_runtime::kernel_args::{KernelLaunch, div_ceil};
 
+use crate::layers::deterministic_batch::{DeterministicBatchPolicy, deterministic_batch_policy};
 use crate::layers::moe;
 use crate::weight_map::{DenseWeight, Fp8DenseWeight, Fp8Weight, QuantizedWeight};
 
@@ -96,6 +97,47 @@ pub fn cublas_gemm_enabled() -> bool {
     *EN.get_or_init(|| std::env::var("ATLAS_CUBLAS_GEMM").ok().as_deref() == Some("1"))
 }
 
+/// Loader default for the lossless `tANS-BF16` scratch GEMM: cuBLASLt Tensor Cores unless
+/// `ATLAS_CUBLAS_GEMM` is explicitly disabled (`0|false|off|no`, any case) or
+/// `ATLAS_DETERMINISTIC_BATCH` is anything but off: cuBLASLt picks its algorithm per shape, so
+/// it cannot promise the same bits for every batch size. That holds even with
+/// `ATLAS_CUBLAS_GEMM=1`, which recipes and auto-profiles set.
+///
+/// Covers every dense-FFN batch of 4+ rows, so speculative verify of 4+ tokens as well as
+/// prefill; 1-3 rows stay on the fused `tANS` GEMV.
+///
+/// Deliberately separate from [`cublas_gemm_enabled`], which stays opt-in: that gate also
+/// reroutes the DFlash drafter projections, so it must not flip because a target model uses
+/// `tANS-BF16`. The staged weights are bit-exact on either route, but GEMM outputs are not
+/// bit-identical between them (cuBLASLt accumulates in a different order).
+#[must_use]
+pub fn tans_scratch_cublas_default() -> bool {
+    use std::sync::OnceLock;
+    static EN: OnceLock<bool> = OnceLock::new();
+    *EN.get_or_init(|| {
+        tans_scratch_cublas_policy(
+            std::env::var("ATLAS_CUBLAS_GEMM").ok().as_deref(),
+            cfg!(feature = "cuda"),
+            // A malformed value counts as "wanted": take the fixed-order route.
+            !matches!(
+                deterministic_batch_policy(),
+                Ok(DeterministicBatchPolicy::Disabled)
+            ),
+        )
+    })
+}
+
+/// Pure policy behind [`tans_scratch_cublas_default`]; never on without CUDA, where the
+/// cuBLASLt entry points are unreachable stubs.
+fn tans_scratch_cublas_policy(raw: Option<&str>, cuda: bool, deterministic: bool) -> bool {
+    let disabled = raw.map(str::trim).is_some_and(|value| {
+        ["0", "false", "off", "no"]
+            .iter()
+            .any(|off| value.eq_ignore_ascii_case(off))
+    });
+    cuda && !deterministic && !disabled
+}
+
 /// Route a projection `out[M,N] = act[M,K] @ weightᵀ` through cuBLASLt BF16
 /// for a weight that is native BF16 `[N,K]` row-major (the drafter's layout).
 ///
@@ -144,7 +186,35 @@ pub fn dense_gemm_routed(
     k: u32,
     stream: u64,
 ) -> Result<()> {
-    if cublas_gemm_enabled() {
+    dense_gemm_select(
+        cublas_gemm_enabled(),
+        gpu,
+        kernel,
+        input,
+        weight,
+        output,
+        m,
+        n,
+        k,
+        stream,
+    )
+}
+
+/// [`dense_gemm_routed`] with the route chosen by the caller instead of the global gate.
+#[allow(clippy::too_many_arguments)]
+pub fn dense_gemm_select(
+    use_cublas: bool,
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    input: DevicePtr,
+    weight: &DenseWeight,
+    output: DevicePtr,
+    m: u32,
+    n: u32,
+    k: u32,
+    stream: u64,
+) -> Result<()> {
+    if use_cublas {
         return cublas_bf16_proj_dense(input, weight, output, m, n, k, stream);
     }
     dense_gemm(gpu, kernel, input, weight, output, m, n, k, stream)
@@ -1575,6 +1645,40 @@ pub fn nvfp4_nvfp4_gemm_splitk(
         .arg_u32(n)
         .arg_u32(k_splits)
         .launch(stream)
+}
+
+#[cfg(test)]
+mod tans_scratch_route_tests {
+    use super::tans_scratch_cublas_policy;
+
+    #[test]
+    fn tans_scratch_defaults_to_cublas_and_honors_explicit_disable() {
+        for on in [None, Some("1"), Some("true"), Some(""), Some(" 1 ")] {
+            assert!(tans_scratch_cublas_policy(on, true, false), "{on:?}");
+        }
+        for off in [
+            "0", " 0 ", "false", "FALSE", "False", "off", "OFF", "Off", "no", "No",
+        ] {
+            assert!(
+                !tans_scratch_cublas_policy(Some(off), true, false),
+                "{off:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn tans_scratch_default_yields_to_deterministic_batch() {
+        for raw in [None, Some("1"), Some("0")] {
+            assert!(!tans_scratch_cublas_policy(raw, true, true), "{raw:?}");
+        }
+    }
+
+    #[test]
+    fn tans_scratch_never_selects_cublas_without_cuda() {
+        for raw in [None, Some("1"), Some("0")] {
+            assert!(!tans_scratch_cublas_policy(raw, false, false), "{raw:?}");
+        }
+    }
 }
 
 #[cfg(test)]

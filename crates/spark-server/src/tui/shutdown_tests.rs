@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 
-//! `PHASE` is process-global and the request flag has **no reset**, so nothing
-//! here may assume it runs first: other tests in this binary trip the latch
-//! (Ctrl+C in `app`, `/quit` in `commands`) and cargo runs them as threads in
-//! ONE process. Every case below asserts from whatever state it finds.
+//! `PHASE` is process-global and the request flag has **no reset**, while cargo
+//! runs tests as threads in ONE process. So every test that calls [`request`],
+//! here or elsewhere, runs its body through [`test_in_child`].
 
 use super::*;
 
@@ -22,38 +21,42 @@ fn runtime() -> tokio::runtime::Runtime {
 /// refusals into a hang.
 #[test]
 fn a_shutdown_request_is_a_one_way_latch_with_no_reset() {
-    let rt = runtime();
+    test_in_child(
+        module_path!(),
+        "a_shutdown_request_is_a_one_way_latch_with_no_reset",
+        || {
+            let rt = runtime();
 
-    // The transition is only observable from an untripped process, so it is
-    // asserted only when this test gets there first. Whichever branch runs, the
-    // idempotency below is asserted either way.
-    if !requested() {
-        rt.block_on(async {
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(50), wait())
+            // The transition is only observable from an untripped process, which the
+            // child is.
+            assert!(!requested(), "a fresh process has no shutdown requested");
+            rt.block_on(async {
+                assert!(
+                    tokio::time::timeout(std::time::Duration::from_millis(50), wait())
+                        .await
+                        .is_err(),
+                    "wait() must not resolve before anything has been requested"
+                );
+            });
+            request("SIGINT");
+            assert!(requested(), "a request trips the latch");
+
+            // Idempotent: further requests neither panic on the spent escape sender nor
+            // clear anything.
+            for _ in 0..3 {
+                request("Ctrl+C");
+                assert!(requested(), "the latch has no reset");
+            }
+
+            // And a waiter registered after the fact resolves at once rather than
+            // parking on a notification that has already been sent.
+            rt.block_on(async {
+                tokio::time::timeout(std::time::Duration::from_millis(500), wait())
                     .await
-                    .is_err(),
-                "wait() must not resolve before anything has been requested"
-            );
-        });
-        request("SIGINT");
-        assert!(requested(), "a request trips the latch");
-    }
-
-    // Idempotent: further requests neither panic on the spent escape sender nor
-    // clear anything.
-    for _ in 0..3 {
-        request("Ctrl+C");
-        assert!(requested(), "the latch has no reset");
-    }
-
-    // And a waiter registered after the fact resolves at once rather than
-    // parking on a notification that has already been sent.
-    rt.block_on(async {
-        tokio::time::timeout(std::time::Duration::from_millis(500), wait())
-            .await
-            .expect("wait() resolves immediately once requested");
-    });
+                    .expect("wait() resolves immediately once requested");
+            });
+        },
+    );
 }
 
 /// The startup escape: taken while `serve()` is still loading, parked for good
@@ -65,40 +68,46 @@ fn a_shutdown_request_is_a_one_way_latch_with_no_reset() {
 /// does its own disarming, in order.
 #[test]
 fn the_startup_escape_is_taken_while_loading_and_parked_once_disarmed() {
-    let (tx, mut rx) = oneshot::channel();
-    arm_startup_escape(tx);
-    request("escape-armed");
-    // Receipt, not the wording: a trigger from a concurrent test can be the one
-    // that takes the sender, and whose reason arrives is not the invariant.
-    let reason = rx
-        .try_recv()
-        .expect("a request while in startup hands its reason to main's one-shot");
-    assert!(!reason.is_empty());
+    test_in_child(
+        module_path!(),
+        "the_startup_escape_is_taken_while_loading_and_parked_once_disarmed",
+        || {
+            let (tx, mut rx) = oneshot::channel();
+            arm_startup_escape(tx);
+            request("escape-armed");
+            // Receipt, not the wording: a trigger from a concurrent test can be the one
+            // that takes the sender, and whose reason arrives is not the invariant.
+            let reason = rx
+                .try_recv()
+                .expect("a request while in startup hands its reason to main's one-shot");
+            assert!(!reason.is_empty());
 
-    disarm_startup_escape();
+            disarm_startup_escape();
 
-    // From here the escape is neither taken NOR dropped: dropping the sender
-    // resolves main's receiver with `RecvError`, which is indistinguishable
-    // from a shutdown and would exit a healthy server the instant it came up.
-    //
-    // Retried because a request that read `in_startup` before the disarm can
-    // still take the sender it finds armed afterwards — the assertion needs one
-    // quiet window, not a quiet process.
-    let mut parked = false;
-    for _ in 0..10 {
-        let (tx, mut rx) = oneshot::channel();
-        arm_startup_escape(tx);
-        request("post-disarm");
-        if matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
-            parked = true;
-            break;
-        }
-    }
-    assert!(
-        parked,
-        "the parked sender must stay parked and its channel must stay open"
+            // From here the escape is neither taken NOR dropped: dropping the sender
+            // resolves main's receiver with `RecvError`, which is indistinguishable
+            // from a shutdown and would exit a healthy server the instant it came up.
+            //
+            // Retried because a request that read `in_startup` before the disarm can
+            // still take the sender it finds armed afterwards — the assertion needs one
+            // quiet window, not a quiet process.
+            let mut parked = false;
+            for _ in 0..10 {
+                let (tx, mut rx) = oneshot::channel();
+                arm_startup_escape(tx);
+                request("post-disarm");
+                if matches!(rx.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+                    parked = true;
+                    break;
+                }
+            }
+            assert!(
+                parked,
+                "the parked sender must stay parked and its channel must stay open"
+            );
+            assert!(requested(), "and shutdown is still requested");
+        },
     );
-    assert!(requested(), "and shutdown is still requested");
 }
 
 /// STATIC, DELIBERATELY: `REQUESTS_ACTIVE` is a process-global gauge. The

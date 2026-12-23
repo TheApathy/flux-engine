@@ -217,6 +217,9 @@ __device__ __forceinline__ const uint8_t* stage_tile_to_smem_or_global(
         if (copy_words_ull <= static_cast<uint64_t>(STAGE0_STAGE_WORDS)) {
             const unsigned int copy_words = static_cast<unsigned int>(copy_words_ull);
             const uint32_t* g32 = reinterpret_cast<const uint32_t*>(g_start);
+            // WAR barrier: under sm_121a Independent Thread Scheduling, ensure all warp lanes
+            // finished reading the previous K-tile from `my_s32` before overwriting it.
+            __syncwarp();
             for (unsigned int w = lane; w < copy_words; w += 32u) {
                 my_s32[w] = __ldcs(g32 + w);
             }

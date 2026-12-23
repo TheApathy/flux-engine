@@ -92,6 +92,19 @@ fn prove_validate_elf64_cubin_panic_free() {
         assert_eq!(hdr[6], 1);
         assert_eq!(u16::from_le_bytes([hdr[52], hdr[53]]), 64);
     }
+
+    // 3. Anti-vacuity witness: a minimal valid 64-byte little-endian ELF64 v1 header
+    // with `e_ehsize = 64` and zero segments/sections MUST be accepted.
+    let mut minimal_valid = [0u8; 64];
+    minimal_valid[0..4].copy_from_slice(&[0x7f, b'E', b'L', b'F']);
+    minimal_valid[4] = 2; // ELFCLASS64
+    minimal_valid[5] = 1; // ELFDATA2LSB
+    minimal_valid[6] = 1; // EV_CURRENT
+    minimal_valid[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    assert!(
+        validate_elf64_cubin(&minimal_valid).is_ok(),
+        "minimal valid 64-byte ELF64 header must be accepted (anti-vacuity)"
+    );
 }
 
 /// Proves that `crate::target::validate_elf64_cubin` enforces exact checked segment

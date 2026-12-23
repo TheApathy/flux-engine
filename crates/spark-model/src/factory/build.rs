@@ -673,10 +673,7 @@ pub fn build_model(
             "DeepSeek-V4.1 supports max_batch_size in 1..={dsv41_max_batch} (got {max_batch_size})"
         );
         let model_dir = crate::weight_loader::deepseek_v41::resolve_model_dir()?;
-        let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(512);
+        let max_chunk = super::dsv41_chunk()?;
         let model = crate::model::dsv41::Dsv41Model::new_with_batch_size(
             &config,
             store,

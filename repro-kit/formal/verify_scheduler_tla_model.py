@@ -670,6 +670,16 @@ def is_terminal(st: SystemState) -> bool:
 
 TLA_SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
+        "crates/spark-server/src/scheduler/internal_spec_step.rs",
+        (
+            r"a\.in_code_fence\s*=\s*super::confidence::toggle_code_fence",
+            r"if nudge\.would_force_next\(draft\) \{\s*break;",
+            r"if draft_is_structural \|\| nudge\.would_force_next\(draft\)",
+            r"emit_internal_token\(a, next_tokens\[i\], code_fence_token\)",
+            r"emit_internal_token\(a, next_token, code_fence_token\)",
+        ),
+    ),
+    (
         "crates/spark-server/src/scheduler/mod.rs",
         (
             r"fn\s+select_gate_arm\(",
@@ -1132,6 +1142,50 @@ def run_m5_verify_quant_self_non_livelock(mutated: bool = False) -> dict[str, ob
     }
 
 
+def run_m6_thinking_frame(fault: str | None = None) -> dict[str, object]:
+    """Compare a speculative prefix and its final token with serial reasoning.
+
+    Abstract detector readiness nondeterministically. An intervention armed
+    on this token must own the next position, including the bonus row.
+    """
+    initial = [(0, fence, fence, False, False) for fence in (False, True)]
+
+    def step(state):
+        depth, serial, speculative, pending, _ = state
+        for toggle in (False, True):
+            expected = serial ^ toggle
+            actual = speculative ^ (toggle and fault != "fence")
+            for due in (False, True):
+                armed = due and not expected
+                # A rejected draft or a bonus ends the frame. An accepted
+                # trigger is also the final output, with no free bonus after it.
+                for last in (False, True):
+                    stop = last or depth == 5 or (armed and fault != "nudge")
+                    yield (f"toggle={toggle},due={due},last={last}",
+                           (depth + 1, expected, actual, armed or pending, stop))
+
+    def inv(state):
+        _, serial, speculative, pending, stop = state
+        if serial != speculative:
+            return False, "DSpark lost fence parity"
+        if pending and not stop:
+            return False, "DSpark reserved a position owned by a forced nudge"
+        return True, ""
+
+    states, transitions, terminal, deadlocks, cex = _bfs_submodel(
+        initial, step, inv, lambda state: state[4]
+    )
+    return {
+        "model": "M6_DSparkThinkingFrame",
+        "reachable_states": states,
+        "transitions_checked": transitions,
+        "terminal_states": terminal,
+        "deadlocks": deadlocks,
+        "violations": int(cex is not None),
+        "counterexample": cex,
+    }
+
+
 def verify_swarm10_submodels() -> tuple[list[dict[str, object]], dict[str, bool]]:
     """Run all 5 Swarm 10 scheduler BFS models (live clean proofs + mutation counterexample checks)."""
     specs = (
@@ -1219,6 +1273,15 @@ def verify_tla_state_space() -> dict[str, object]:
     assert terminal_states > 0, "Expected reachable terminal RETIRED states"
 
     submodels, mutations_caught = verify_swarm10_submodels()
+    frame = run_m6_thinking_frame()
+    if frame["violations"] or frame["deadlocks"] or not frame["terminal_states"]:
+        raise AssertionError(f"DSpark reasoning frame failed: {frame}")
+    for fault in ("fence", "nudge"):
+        mutant = run_m6_thinking_frame(fault)
+        if mutant["counterexample"] is None:
+            raise AssertionError(f"DSpark reasoning mutant escaped: {fault}")
+        mutations_caught[f"M6_{fault}"] = True
+    submodels.append({**frame, "mutation_caught": True})
     total_states = len(visited) + sum(int(m["reachable_states"]) for m in submodels)
     total_transitions = transitions + sum(int(m["transitions_checked"]) for m in submodels)
     total_terminals = terminal_states + sum(int(m["terminal_states"]) for m in submodels)
@@ -1250,6 +1313,7 @@ def verify_tla_state_space() -> dict[str, object]:
             "Inv_M3_KvHeadroomBeforeMixedForwardAndNotDidMixed",
             "Inv_M4_NvmeAbortedImportNoUafOrKvLeak",
             "Inv_M5_QuantSelfVerifyStride16NonLivelock",
+            "Inv_M6_DSparkFenceParityAndNudgeBoundary",
         ],
     }
 

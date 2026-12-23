@@ -105,6 +105,57 @@ pub fn loader_for_config(config: &ModelConfig) -> Result<Box<dyn ModelWeightLoad
     }
 }
 
+/// Resolve the chunk for both preflight and allocation. The attention
+/// ring leaves 8192 usable rows, below the six-expert grid limit.
+///
+/// # Errors
+/// Fails for an explicit malformed, zero or oversized chunk.
+pub fn parse_dsv41_chunk(value: Option<&str>) -> Result<usize> {
+    use crate::weight_loader::deepseek_v41::attn_block::{RING, WINDOW};
+    const MAX: usize = RING - WINDOW;
+    let Some(raw) = value else { return Ok(512) };
+    if let Ok(chunk) = raw.trim().parse::<usize>()
+        && (1..=MAX).contains(&chunk)
+    {
+        return Ok(chunk);
+    }
+    bail!("ATLAS_DSV41_CHUNK must be an integer in 1..={MAX}, got {raw:?}")
+}
+
+/// Read the operator override without treating non-Unicode values as absent.
+///
+/// # Errors
+/// Returns an error for invalid Unicode or an invalid chunk size.
+pub fn dsv41_chunk() -> Result<usize> {
+    let raw = std::env::var("ATLAS_DSV41_CHUNK");
+    match raw {
+        Ok(value) => parse_dsv41_chunk(Some(&value)),
+        Err(std::env::VarError::NotPresent) => parse_dsv41_chunk(None),
+        Err(std::env::VarError::NotUnicode(_)) => bail!("ATLAS_DSV41_CHUNK must be UTF-8"),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn dsv41_chunk_uses_one_bounded_contract() {
+    assert_eq!(parse_dsv41_chunk(None).unwrap(), 512);
+    for (value, expected) in [("1", 1), (" 128 ", 128), ("8192", 8192)] {
+        assert_eq!(parse_dsv41_chunk(Some(value)).unwrap(), expected);
+    }
+    for value in [
+        "",
+        "0",
+        "8193",
+        "10922",
+        "10923",
+        "-1",
+        "nan",
+        "18446744073709551616",
+    ] {
+        assert!(parse_dsv41_chunk(Some(value)).is_err(), "{value}");
+    }
+}
+
 mod build;
 pub(crate) use build::{LmHeadPeelHook, plan_lm_head_peel_chunks};
 pub use build::{

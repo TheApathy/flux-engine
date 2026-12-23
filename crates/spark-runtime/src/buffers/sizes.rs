@@ -634,6 +634,13 @@ impl BufferSizes {
                 .max(mul!(em, config.shared_expert_intermediate_size, bf16)) // MoE shared gate/act
                 .max(mul!(mm, widths.mamba_xbc, bf16))
                 .max(mul!(mm, q_heads, hd, bf16))
+                // MoE `pre_expert_norm` writes `[M, hidden_size]` BF16 here even when TP>=4
+                // shrinks local attention/SSM head width below `hidden_size` (e.g. Gemma-4 MoE).
+                .max(if config.num_experts > 0 {
+                    mul!(m, h, bf16)
+                } else {
+                    0
+                })
                 // MLA absorbed: Q_absorbed buffer is [M, nq, mla_cache_dim=kv_lora+rope]
                 .max(if config.kv_lora_rank > 0 {
                     mul!(
@@ -950,6 +957,42 @@ mod worklist_tests {
         assert_eq!(
             nvfp4_worklist_capacity_items(usize::MAX - 1, 0, 1, 1).unwrap(),
             usize::MAX
+        );
+    }
+
+    #[test]
+    fn ssm_deinterleaved_fits_pre_expert_norm_hidden_width_under_tp4_moe() {
+        // Under TP=4 on a non-SSM MoE (e.g. Gemma-4 26B), local `q_heads * head_dim` can shrink
+        // below `hidden_size`. `pre_expert_norm` writes `[M, hidden_size]` BF16 into
+        // `ssm_deinterleaved`, so the arena must be floored at `m * hidden_size * 2`.
+        let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+        cfg.hidden_size = 2560;
+        cfg.num_experts = 128;
+        cfg.num_experts_per_tok = 8;
+        cfg.moe_intermediate_size = 768;
+        cfg.shared_expert_intermediate_size = 0;
+        cfg.linear_num_key_heads = 0;
+        cfg.linear_key_head_dim = 0;
+        cfg.linear_num_value_heads = 0;
+        cfg.linear_value_head_dim = 0;
+        cfg.mamba_num_heads = 0;
+        cfg.mamba_head_dim = 0;
+        cfg.kv_lora_rank = 0;
+        // Local TP=4 attention width = 6 * 256 = 1536 < hidden_size (2560).
+        cfg.num_attention_heads = 6;
+        cfg.num_key_value_heads = 2;
+        cfg.head_dim = 256;
+
+        let max_batch_tokens = 128;
+        let sizes = BufferSizes::from_config(&cfg, max_batch_tokens, 4096, 16, 4)
+            .expect("TP=4 MoE BufferSizes");
+        assert!(
+            sizes.ssm_deinterleaved >= max_batch_tokens * cfg.hidden_size * 2,
+            "ssm_deinterleaved ({}) must cover pre_expert_norm [M={}, H={}] BF16 ({})",
+            sizes.ssm_deinterleaved,
+            max_batch_tokens,
+            cfg.hidden_size,
+            max_batch_tokens * cfg.hidden_size * 2,
         );
     }
 }

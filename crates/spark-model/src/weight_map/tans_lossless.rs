@@ -18,11 +18,14 @@ use std::mem::size_of;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
-use atlas_quant::tans::{TANS_TABLE_SIZE, TANS_TAIL_PAD_BYTES, TANS_WARP_LANES, TansCodebook};
+use atlas_quant::tans::{
+    TANS_TABLE_SIZE, TANS_TAIL_PAD_BYTES, TANS_TILE_HEADER_BYTES, TANS_WARP_LANES, TansCodebook,
+};
 use atlas_quant::tans_bf16::{TANS_BF16_TILE_K, TANS_BF16_TILE_ROWS, TansBf16Matrix};
 use atlas_quant::tans_fp8::{
-    TANS_FP8_DEFAULT_SCALE_BLOCK, TANS_FP8_TAIL_PAD, TANS_FP8_TILE_K, TANS_FP8_TILE_ROWS,
-    TansFp8Matrix,
+    TANS_FP8_DEFAULT_SCALE_BLOCK, TANS_FP8_PAIR_VEC, TANS_FP8_RAW_TILE_FLAG,
+    TANS_FP8_RAW_TILE_HEADER_BYTES, TANS_FP8_TAIL_PAD, TANS_FP8_TILE_K, TANS_FP8_TILE_ROWS,
+    TANS_FP8_WARP_PAIRS, TansFp8Matrix,
 };
 use ring::digest::SHA256;
 use spark_runtime::gpu::{DevicePtr, GpuBackend, KernelHandle};
@@ -32,6 +35,12 @@ use spark_runtime::kernel_args::KernelLaunch;
 pub const TANS_BF16_KERNEL_MODULE: &str = "tans_bf16_gemv";
 /// Fused `tANS-BF16` GEMV kernel with BF16 output and FP32 accumulation.
 pub const TANS_BF16_GEMV_BF16_KERNEL: &str = "tans_bf16_gemv_bf16";
+/// Weight-reusing `M_TILE=4` batched `tANS-BF16` GEMV kernel (BF16 output, exact `M=1` FP32 order).
+pub const TANS_BF16_GEMV_BF16_MTILE4_KERNEL: &str = "tans_bf16_gemv_bf16_mtile4";
+/// Fused dual `gate_proj + up_proj` `tANS-BF16` GEMV kernel (`blockIdx.z = 0/1`, `M_TILE=4` reuse).
+pub const TANS_BF16_GEMV_DUAL_BF16_KERNEL: &str = "tans_bf16_gemv_dual_bf16";
+/// Fused `silu(gate_out) * up_out` + `down_proj` `tANS-BF16` GEMV kernel (`M_TILE=4` reuse).
+pub const TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL: &str = "tans_bf16_gemv_silu_input_bf16";
 /// Fused `tANS-BF16` GEMV kernel with FP32 output and FP32 accumulation.
 pub const TANS_BF16_GEMV_FP32OUT_KERNEL: &str = "tans_bf16_gemv_fp32out";
 /// Bit-exact `tANS-BF16` -> row-major BF16 dequantization kernel.
@@ -69,6 +78,8 @@ const TANS_FP8_TILE_K_U32: u32 = TANS_FP8_TILE_K as u32;
 const TANS_FP8_SCALE_BLOCK_U32: u32 = TANS_FP8_DEFAULT_SCALE_BLOCK as u32;
 const GEMV_WARPS_PER_BLOCK: u32 = 2;
 const GEMV_BLOCK_THREADS: u32 = 64;
+/// Number of activation rows decoded per CTA in `tans_bf16_gemv_*_mtile4` / fused kernels.
+const TANS_BF16_MTILE_ROWS: usize = 4;
 const DEQUANT_WARPS_PER_BLOCK: u32 = 8;
 const DEQUANT_BLOCK_THREADS: u32 = 256;
 const CUDA_MAX_GRID_Y: usize = 65_535;
@@ -158,14 +169,170 @@ fn validate_tans_bf16_dims(n: usize, k: usize) -> Result<(u32, u32, usize, usize
     Ok((n_u32, k_u32, elems, raw_bf16_bytes))
 }
 
-fn validate_tans_table(table: &[u32; TANS_TABLE_SIZE]) -> Result<()> {
+fn validate_tans_table(table: &[u32; TANS_TABLE_SIZE]) -> Result<usize> {
     atlas_quant::tans_bf16::validate_tans_table(table)
-        .map_err(|err| anyhow::anyhow!("corrupt tANS decode table: {err}"))
+        .map_err(|err| anyhow::anyhow!("corrupt tANS decode table: {err}"))?;
+    Ok(tans_table_max_nb(table))
+}
+
+/// Maximum `nb` bit-width across all 2048 entries of a validated `tANS` decode table.
+#[inline]
+pub(crate) fn tans_table_max_nb(tans_table: &[u32; TANS_TABLE_SIZE]) -> usize {
+    tans_table
+        .iter()
+        .map(|&e| usize::try_from((e >> 8) & 0xFF).unwrap_or(0))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Read little-endian `u32` word `word_idx` from `tile_bytes` starting at byte offset `0`,
+/// zero-padded past `tile_bytes.len()`. Used exclusively by the boundary-lane dry run, which
+/// enforces that every consumed tANS bit stays strictly inside `[lane_offsets[lane], lane_end)`
+/// (so zero-padding past `tile_bytes.len()` can never influence decoded states).
+#[inline]
+fn read_tile_word(tile_bytes: &[u8], word_idx: usize) -> u32 {
+    let mut word = 0u32;
+    let byte_base = word_idx * 4;
+    for b in 0..4 {
+        let pos = byte_base + b;
+        if pos < tile_bytes.len() {
+            word |= u32::from(tile_bytes[pos]) << (b * 8);
+        }
+    }
+    word
+}
+
+/// Validate a 32-lane `tANS` warp tile header (`init_states[32]`, `lane_offsets[32]`) and prove
+/// that decoding `lane_len` symbols per lane cannot read past either the tile's global window
+/// (`tile_len + tail_pad_bytes`) or any staged SMEM copy (`copy_words = ((align + tile_len) >> 2) + 2`).
+///
+/// Uses an `O(1)` fast path per lane when worst-case `max_nb` bits fit unconditionally inside
+/// the safe tile+pad read window for every `align_shift in 0..=3` (guarantees memory safety even
+/// if a crafted non-encoder tile's early lane reads into a later lane's bytes within the same
+/// tile; valid encoder output keeps every lane inside its own slice). For boundary lanes near
+/// the end of the tile, runs a zero-allocation dry run enforcing that every consumed tANS bit
+/// stays strictly inside `[lane_offsets[lane], lane_end)` (`<= payload_len`), which prevents
+/// nonzero tail-pad or next-tile bytes from ever altering decoded states/refills on the GPU.
+pub(crate) fn validate_tans_warp_tile_header_and_bounds(
+    tile_bytes: &[u8],
+    tans_table: &[u32; TANS_TABLE_SIZE],
+    max_nb: usize,
+    lane_len: usize,
+    tail_pad_bytes: usize,
+    label: &str,
+    tile_idx: usize,
+) -> Result<()> {
+    ensure!(
+        tile_bytes.len() >= TANS_TILE_HEADER_BYTES,
+        "{label} tile[{tile_idx}] length {} < mandatory {TANS_TILE_HEADER_BYTES}-byte warp header",
+        tile_bytes.len()
+    );
+    let payload_len = tile_bytes.len() - TANS_TILE_HEADER_BYTES;
+
+    let mut init_states = [0u16; TANS_WARP_LANES];
+    let mut lane_offsets = [0u16; TANS_WARP_LANES];
+    for lane in 0..TANS_WARP_LANES {
+        let init_st = u16::from_le_bytes([tile_bytes[lane * 2], tile_bytes[lane * 2 + 1]]);
+        ensure!(
+            usize::from(init_st) < TANS_TABLE_SIZE,
+            "{label} tile[{tile_idx}] lane {lane} init_state={init_st} >= {TANS_TABLE_SIZE}"
+        );
+        init_states[lane] = init_st;
+
+        let off_i = 64 + lane * 2;
+        lane_offsets[lane] = u16::from_le_bytes([tile_bytes[off_i], tile_bytes[off_i + 1]]);
+    }
+
+    ensure!(
+        lane_offsets[0] == 0,
+        "{label} tile[{tile_idx}] lane_offsets[0]={} must be 0",
+        lane_offsets[0]
+    );
+    let mut prev_off = 0usize;
+    for (lane, &off_u16) in lane_offsets.iter().enumerate() {
+        let off = usize::from(off_u16);
+        ensure!(
+            off >= prev_off && off <= payload_len,
+            "{label} tile[{tile_idx}] lane_offsets[{lane}]={off} invalid (prev={prev_off}, payload_len={payload_len})"
+        );
+        prev_off = off;
+    }
+
+    // All CUDA tANS kernels stage `copy_words = ((align + tile_len) >> 2) + 2` words when staging
+    // into SMEM (and require `tail_pad_bytes >= 8` in global `exp_blob`). Subtracting 3 bytes
+    // guarantees the worst-case word bound holds uniformly for every `align_shift in 0..=3`.
+    let safe_pad = tail_pad_bytes.min(8);
+    let worst_lane_bytes = lane_len
+        .saturating_mul(max_nb)
+        .div_ceil(8)
+        .saturating_add(8);
+    let fast_limit_bytes = tile_bytes.len().saturating_add(safe_pad).saturating_sub(3);
+    let dry_limit_words = (tile_bytes.len().saturating_add(safe_pad)) / 4;
+
+    for lane in 0..TANS_WARP_LANES {
+        let lane_off = usize::from(lane_offsets[lane]);
+        let lane_start = TANS_TILE_HEADER_BYTES + lane_off;
+        if lane_start.saturating_add(worst_lane_bytes) <= fast_limit_bytes {
+            continue;
+        }
+        // Boundary lane: simulate exact tANS bit consumption and enforce that every consumed bit
+        // stays strictly within `[lane_off, lane_end)` (never touching tail pad or next tile).
+        let lane_end = if lane + 1 < TANS_WARP_LANES {
+            usize::from(lane_offsets[lane + 1])
+        } else {
+            payload_len
+        };
+        let lane_budget_bits = (lane_end - lane_off) * 8;
+        let widx = lane_start >> 2;
+        ensure!(
+            widx + 1 < dry_limit_words,
+            "{label} tile[{tile_idx}] lane {lane} initial word load [{widx}..={}] exceeds dry_limit_words={dry_limit_words}",
+            widx + 1
+        );
+        let mut cur_w = read_tile_word(tile_bytes, widx);
+        let mut next_w = read_tile_word(tile_bytes, widx + 1);
+        let mut word_idx = widx + 2;
+        let mut bit_off = (lane_start & 3) << 3;
+        let mut state = usize::from(init_states[lane]);
+        let mut consumed_bits = 0usize;
+
+        for step in 0..lane_len {
+            let e = tans_table[state];
+            let nb = ((e >> 8) & 0xFF) as usize;
+            consumed_bits += nb;
+            ensure!(
+                consumed_bits <= lane_budget_bits,
+                "{label} tile[{tile_idx}] lane {lane} step {step} consumed {consumed_bits} bits > lane slice budget {lane_budget_bits} bits"
+            );
+            let next_base = (e >> 16) as usize;
+            let mask = (1u32 << nb) - 1u32;
+            let combined = (u64::from(next_w) << 32) | u64::from(cur_w);
+            let bits = ((combined >> bit_off) as u32) & mask;
+            state = next_base + (bits as usize);
+            ensure!(
+                state < TANS_TABLE_SIZE,
+                "{label} tile[{tile_idx}] lane {lane} step {step} transitioned to invalid state {state}"
+            );
+            bit_off += nb;
+            if bit_off >= 32 {
+                bit_off -= 32;
+                cur_w = next_w;
+                ensure!(
+                    word_idx < dry_limit_words,
+                    "{label} tile[{tile_idx}] lane {lane} step {step} bitstream overread word_idx={word_idx} >= dry_limit_words={dry_limit_words}"
+                );
+                next_w = read_tile_word(tile_bytes, word_idx);
+                word_idx += 1;
+            }
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_tans_matrix(matrix: &TansBf16Matrix) -> Result<(u32, u32, usize, usize)> {
     let (n_u32, k_u32, elems, raw_bf16_bytes) = validate_tans_bf16_dims(matrix.rows, matrix.cols)?;
-    validate_tans_table(&matrix.tans_table)?;
+    let max_nb = validate_tans_table(&matrix.tans_table)?;
     ensure!(
         matrix.sm_bytes.len() == elems,
         "tANS-BF16 sm_bytes length mismatch: expected {elems}, got {}",
@@ -202,6 +369,28 @@ fn validate_tans_matrix(matrix: &TansBf16Matrix) -> Result<(u32, u32, usize, usi
             "tANS-BF16 tile_offsets[{idx}]={off} invalid (prev={prev}, payload_limit={payload_limit})"
         );
         prev = off;
+    }
+
+    for rt in 0..num_row_tiles {
+        let r_len = (matrix.rows - rt * TANS_BF16_TILE_ROWS).min(TANS_BF16_TILE_ROWS);
+        for kt in 0..num_k_tiles {
+            let tile_idx = rt * num_k_tiles + kt;
+            let start = usize::try_from(matrix.tile_offsets[tile_idx])
+                .context("tANS-BF16 tile start offset exceeds usize")?;
+            let end = usize::try_from(matrix.tile_offsets[tile_idx + 1])
+                .context("tANS-BF16 tile end offset exceeds usize")?;
+            let k_len = (matrix.cols - kt * TANS_BF16_TILE_K).min(TANS_BF16_TILE_K);
+            let lane_len = r_len * (k_len / TANS_WARP_LANES);
+            validate_tans_warp_tile_header_and_bounds(
+                &matrix.exp_blob[start..end],
+                &matrix.tans_table,
+                max_nb,
+                lane_len,
+                TANS_TAIL_PAD_BYTES,
+                "tANS-BF16",
+                tile_idx,
+            )?;
+        }
     }
 
     Ok((n_u32, k_u32, elems, raw_bf16_bytes))
@@ -253,7 +442,7 @@ fn validate_tans_fp8_block_scales(
 fn validate_tans_fp8_matrix(matrix: &TansFp8Matrix) -> Result<(u32, u32, usize)> {
     let (n_u32, k_u32, raw_fp8_bytes, expected_sm_bytes) =
         validate_tans_fp8_dims(matrix.rows, matrix.cols)?;
-    validate_tans_table(matrix.tans_table())?;
+    let max_nb = validate_tans_table(matrix.tans_table())?;
     ensure!(
         matrix.sm_bytes.len() == expected_sm_bytes,
         "tANS-FP8 sm_bytes length mismatch: expected {expected_sm_bytes}, got {}",
@@ -290,6 +479,47 @@ fn validate_tans_fp8_matrix(matrix: &TansFp8Matrix) -> Result<(u32, u32, usize)>
             "tANS-FP8 tile_offsets[{idx}]={off} invalid (prev={prev}, payload_limit={payload_limit})"
         );
         prev = off;
+    }
+
+    let tans_table = matrix.tans_table();
+    for rt in 0..num_row_tiles {
+        let r_len = (matrix.rows - rt * TANS_FP8_TILE_ROWS).min(TANS_FP8_TILE_ROWS);
+        for kt in 0..num_k_tiles {
+            let tile_idx = rt * num_k_tiles + kt;
+            let start = usize::try_from(matrix.tile_offsets[tile_idx])
+                .context("tANS-FP8 tile start offset exceeds usize")?;
+            let end = usize::try_from(matrix.tile_offsets[tile_idx + 1])
+                .context("tANS-FP8 tile end offset exceeds usize")?;
+            let tile_bytes = &matrix.exp_blob[start..end];
+            let k_len = (matrix.cols - kt * TANS_FP8_TILE_K).min(TANS_FP8_TILE_K);
+            let pairs_in_tile = k_len.div_ceil(2);
+            let full_iters = pairs_in_tile / TANS_FP8_WARP_PAIRS;
+            let tail_steps = (pairs_in_tile % TANS_FP8_WARP_PAIRS).div_ceil(TANS_WARP_LANES);
+
+            let is_raw = tile_bytes.len() >= TANS_FP8_RAW_TILE_HEADER_BYTES
+                && (u16::from_le_bytes([tile_bytes[0], tile_bytes[1]]) & TANS_FP8_RAW_TILE_FLAG)
+                    != 0;
+            if is_raw {
+                let expected_raw = TANS_FP8_RAW_TILE_HEADER_BYTES
+                    + r_len * (full_iters * TANS_FP8_WARP_PAIRS + tail_steps * TANS_WARP_LANES);
+                ensure!(
+                    tile_bytes.len() == expected_raw,
+                    "tANS-FP8 raw fallback tile[{tile_idx}] length {} != expected {expected_raw}",
+                    tile_bytes.len()
+                );
+            } else {
+                let lane_len = r_len * (full_iters * TANS_FP8_PAIR_VEC + tail_steps);
+                validate_tans_warp_tile_header_and_bounds(
+                    tile_bytes,
+                    tans_table,
+                    max_nb,
+                    lane_len,
+                    TANS_FP8_TAIL_PAD,
+                    "tANS-FP8",
+                    tile_idx,
+                )?;
+            }
+        }
     }
 
     match matrix.block_scales.as_deref() {
@@ -523,6 +753,176 @@ impl TansBf16GpuWeight {
         self.launch_gemv_impl(gpu, kernel, input, output, m, BF16_BYTES, stream)
     }
 
+    /// Launch `tans_bf16_gemv_bf16_mtile4` for `m` activation rows (`[m, k]` BF16 -> `[m, n]` BF16),
+    /// reusing each decoded weight across up to 4 tokens per CTA with bit-exact `M=1` FP32 order.
+    ///
+    /// # Errors
+    /// Fails closed if `m == 0`, `kernel` is handle `0`, any pointer is NULL, dimensions are
+    /// invalid, or any kernel launch fails.
+    pub fn gemv_bf16_mtile4(
+        &self,
+        gpu: &dyn GpuBackend,
+        kernel: KernelHandle,
+        input: DevicePtr,
+        output: DevicePtr,
+        m: usize,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            kernel.0 != 0,
+            "tans_bf16_gemv_bf16_mtile4 called with null KernelHandle(0)"
+        );
+        ensure!(m > 0, "tans_bf16_gemv_bf16_mtile4 batch size M must be > 0");
+        ensure!(
+            !input.is_null() && input.0.is_multiple_of(16),
+            "tans_bf16_gemv_bf16_mtile4 input pointer must be non-null and 16-byte aligned"
+        );
+        ensure!(
+            !output.is_null() && output.0.is_multiple_of(BF16_BYTES as u64),
+            "tans_bf16_gemv_bf16_mtile4 output pointer must be non-null and 2-byte aligned"
+        );
+        let (n_u32, k_u32) = self.validate_device_state()?;
+
+        let num_row_tiles = n_u32.div_ceil(TANS_BF16_TILE_ROWS_U32);
+        let grid_x = num_row_tiles.div_ceil(GEMV_WARPS_PER_BLOCK);
+        let in_row_bytes = self
+            .k
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_bf16_mtile4 input row stride overflow")?;
+        let out_row_bytes = self
+            .n
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_bf16_mtile4 output row stride overflow")?;
+        let max_chunk_rows = CUDA_MAX_GRID_Y * TANS_BF16_MTILE_ROWS;
+
+        let mut row_offset = 0usize;
+        while row_offset < m {
+            let chunk_m = (m - row_offset).min(max_chunk_rows);
+            let chunk_m_u32 =
+                u32::try_from(chunk_m).context("tans_bf16_gemv_bf16_mtile4 chunk M overflow")?;
+            let grid_y = u32::try_from(chunk_m.div_ceil(TANS_BF16_MTILE_ROWS))
+                .context("tans_bf16_gemv_bf16_mtile4 grid_y overflow")?;
+            let in_byte_off = row_offset
+                .checked_mul(in_row_bytes)
+                .context("tans_bf16_gemv_bf16_mtile4 input strip byte offset overflow")?;
+            let out_byte_off = row_offset
+                .checked_mul(out_row_bytes)
+                .context("tans_bf16_gemv_bf16_mtile4 output strip byte offset overflow")?;
+
+            KernelLaunch::new(gpu, kernel)
+                .grid([grid_x, grid_y, 1])
+                .block([GEMV_BLOCK_THREADS, 1, 1])
+                .arg_ptr(input.offset(in_byte_off))
+                .arg_ptr(self.sm_bytes)
+                .arg_ptr(self.exp_blob)
+                .arg_ptr(self.tile_offsets)
+                .arg_ptr(self.decode_table)
+                .arg_ptr(output.offset(out_byte_off))
+                .arg_u32(chunk_m_u32)
+                .arg_u32(n_u32)
+                .arg_u32(k_u32)
+                .launch(stream)?;
+
+            row_offset += chunk_m;
+        }
+        Ok(())
+    }
+
+    /// Launch `tans_bf16_gemv_silu_input_bf16` fusing `silu(gate_out) * up_out` with this
+    /// compressed projection across `m` rows (`M_TILE=4` weight reuse).
+    ///
+    /// # Numerical & Dispatch Contract
+    /// - Strictly for `SiLU` gated MLPs without an EYM spike sidecar (EYM requires materialized
+    ///   `silu(gate) * up` activations).
+    /// - Evaluates `g * (1.0f / (1.0f + __expf(-g))) * u` and rounds through BF16
+    ///   (`__bfloat162float(__float2bfloat16(result))`) matching `moe_silu_mul.cu` bit-for-bit,
+    ///   so fused dispatch is 0-ULP identical to `moe_silu_mul` + unfused `tans_bf16_gemv_bf16`.
+    ///
+    /// # Errors
+    /// Fails closed if `m == 0`, `kernel` is handle `0`, any pointer is NULL or misaligned,
+    /// dimensions are invalid, or any kernel launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the exact device-buffer arguments of tans_bf16_gemv_silu_input_bf16"
+    )]
+    pub fn gemv_silu_input_bf16(
+        &self,
+        gpu: &dyn GpuBackend,
+        kernel: KernelHandle,
+        gate_out: DevicePtr,
+        up_out: DevicePtr,
+        output: DevicePtr,
+        m: usize,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            kernel.0 != 0,
+            "tans_bf16_gemv_silu_input_bf16 called with null KernelHandle(0)"
+        );
+        ensure!(
+            m > 0,
+            "tans_bf16_gemv_silu_input_bf16 batch size M must be > 0"
+        );
+        ensure!(
+            !gate_out.is_null() && gate_out.0.is_multiple_of(16),
+            "tans_bf16_gemv_silu_input_bf16 gate_out pointer must be non-null and 16-byte aligned"
+        );
+        ensure!(
+            !up_out.is_null() && up_out.0.is_multiple_of(16),
+            "tans_bf16_gemv_silu_input_bf16 up_out pointer must be non-null and 16-byte aligned"
+        );
+        ensure!(
+            !output.is_null() && output.0.is_multiple_of(BF16_BYTES as u64),
+            "tans_bf16_gemv_silu_input_bf16 output pointer must be non-null and 2-byte aligned"
+        );
+        let (n_u32, k_u32) = self.validate_device_state()?;
+
+        let num_row_tiles = n_u32.div_ceil(TANS_BF16_TILE_ROWS_U32);
+        let grid_x = num_row_tiles.div_ceil(GEMV_WARPS_PER_BLOCK);
+        let in_row_bytes = self
+            .k
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_silu_input_bf16 input row stride overflow")?;
+        let out_row_bytes = self
+            .n
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_silu_input_bf16 output row stride overflow")?;
+        let max_chunk_rows = CUDA_MAX_GRID_Y * TANS_BF16_MTILE_ROWS;
+
+        let mut row_offset = 0usize;
+        while row_offset < m {
+            let chunk_m = (m - row_offset).min(max_chunk_rows);
+            let chunk_m_u32 = u32::try_from(chunk_m)
+                .context("tans_bf16_gemv_silu_input_bf16 chunk M overflow")?;
+            let grid_y = u32::try_from(chunk_m.div_ceil(TANS_BF16_MTILE_ROWS))
+                .context("tans_bf16_gemv_silu_input_bf16 grid_y overflow")?;
+            let in_byte_off = row_offset
+                .checked_mul(in_row_bytes)
+                .context("tans_bf16_gemv_silu_input_bf16 input strip byte offset overflow")?;
+            let out_byte_off = row_offset
+                .checked_mul(out_row_bytes)
+                .context("tans_bf16_gemv_silu_input_bf16 output strip byte offset overflow")?;
+
+            KernelLaunch::new(gpu, kernel)
+                .grid([grid_x, grid_y, 1])
+                .block([GEMV_BLOCK_THREADS, 1, 1])
+                .arg_ptr(gate_out.offset(in_byte_off))
+                .arg_ptr(up_out.offset(in_byte_off))
+                .arg_ptr(self.sm_bytes)
+                .arg_ptr(self.exp_blob)
+                .arg_ptr(self.tile_offsets)
+                .arg_ptr(self.decode_table)
+                .arg_ptr(output.offset(out_byte_off))
+                .arg_u32(chunk_m_u32)
+                .arg_u32(n_u32)
+                .arg_u32(k_u32)
+                .launch(stream)?;
+
+            row_offset += chunk_m;
+        }
+        Ok(())
+    }
+
     /// Launch `tans_bf16_gemv_fp32out` for single-token decode (`M = 1`):
     /// `output[0, n] = dot(input[0, :], W[n, :])` (BF16 input, FP32 output without BF16 downcast).
     ///
@@ -575,8 +975,8 @@ impl TansBf16GpuWeight {
             "tans_bf16_dequant_bf16 called with null KernelHandle(0)"
         );
         ensure!(
-            !out_bf16.is_null(),
-            "tans_bf16_dequant_bf16 output pointer is NULL"
+            !out_bf16.is_null() && out_bf16.0.is_multiple_of(16),
+            "tans_bf16_dequant_bf16 output pointer must be non-null and 16-byte aligned"
         );
         let (n_u32, k_u32) = self.validate_device_state()?;
         let num_row_tiles = n_u32.div_ceil(TANS_BF16_TILE_ROWS_U32);
@@ -647,20 +1047,20 @@ impl TansBf16GpuWeight {
     fn validate_device_state(&self) -> Result<(u32, u32)> {
         let (n_u32, k_u32, _elems, _raw_bytes) = validate_tans_bf16_dims(self.n, self.k)?;
         ensure!(
-            !self.sm_bytes.is_null(),
-            "tANS-BF16 sm_bytes pointer is NULL"
+            !self.sm_bytes.is_null() && self.sm_bytes.0.is_multiple_of(8),
+            "tANS-BF16 sm_bytes pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !self.exp_blob.is_null(),
-            "tANS-BF16 exp_blob pointer is NULL"
+            !self.exp_blob.is_null() && self.exp_blob.0.is_multiple_of(4),
+            "tANS-BF16 exp_blob pointer must be non-null and 4-byte aligned"
         );
         ensure!(
-            !self.tile_offsets.is_null(),
-            "tANS-BF16 tile_offsets pointer is NULL"
+            !self.tile_offsets.is_null() && self.tile_offsets.0.is_multiple_of(8),
+            "tANS-BF16 tile_offsets pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !self.decode_table.is_null(),
-            "tANS-BF16 decode_table pointer is NULL"
+            !self.decode_table.is_null() && self.decode_table.0.is_multiple_of(4),
+            "tANS-BF16 decode_table pointer must be non-null and 4-byte aligned"
         );
         Ok((n_u32, k_u32))
     }
@@ -684,8 +1084,14 @@ impl TansBf16GpuWeight {
             "tans_bf16_gemv called with null KernelHandle(0)"
         );
         ensure!(m > 0, "tans_bf16_gemv batch size M must be > 0");
-        ensure!(!input.is_null(), "tans_bf16_gemv input pointer is NULL");
-        ensure!(!output.is_null(), "tans_bf16_gemv output pointer is NULL");
+        ensure!(
+            !input.is_null() && input.0.is_multiple_of(16),
+            "tans_bf16_gemv input pointer must be non-null and 16-byte aligned"
+        );
+        ensure!(
+            !output.is_null() && output.0.is_multiple_of(out_elem_bytes as u64),
+            "tans_bf16_gemv output pointer must be non-null and {out_elem_bytes}-byte aligned"
+        );
         let (n_u32, k_u32) = self.validate_device_state()?;
 
         let num_row_tiles = n_u32.div_ceil(TANS_BF16_TILE_ROWS_U32);
@@ -758,6 +1164,102 @@ impl DenseFfnWeightsTansBf16 {
             .saved_bytes()
             .saturating_add(self.up_proj.saved_bytes())
             .saturating_add(self.down_proj.saved_bytes())
+    }
+
+    /// Launch fused dual `tans_bf16_gemv_dual_bf16` for `gate_proj` (`blockIdx.z == 0`) and
+    /// `up_proj` (`blockIdx.z == 1`) with `M_TILE=4` weight reuse across `m` rows.
+    ///
+    /// # Errors
+    /// Fails closed if `m == 0`, `kernel` is handle `0`, any pointer is NULL, `gate_proj` and
+    /// `up_proj` shapes disagree, or any kernel launch fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors the exact dual gate/up device-buffer arguments of tans_bf16_gemv_dual_bf16"
+    )]
+    pub fn gemv_dual_gate_up_bf16(
+        &self,
+        gpu: &dyn GpuBackend,
+        kernel: KernelHandle,
+        input: DevicePtr,
+        gate_out: DevicePtr,
+        up_out: DevicePtr,
+        m: usize,
+        stream: u64,
+    ) -> Result<()> {
+        ensure!(
+            kernel.0 != 0,
+            "tans_bf16_gemv_dual_bf16 called with null KernelHandle(0)"
+        );
+        ensure!(m > 0, "tans_bf16_gemv_dual_bf16 batch size M must be > 0");
+        ensure!(
+            !input.is_null() && input.0.is_multiple_of(16),
+            "tans_bf16_gemv_dual_bf16 input pointer must be non-null and 16-byte aligned"
+        );
+        ensure!(
+            !gate_out.is_null() && gate_out.0.is_multiple_of(BF16_BYTES as u64),
+            "tans_bf16_gemv_dual_bf16 gate_out pointer must be non-null and 2-byte aligned"
+        );
+        ensure!(
+            !up_out.is_null() && up_out.0.is_multiple_of(BF16_BYTES as u64),
+            "tans_bf16_gemv_dual_bf16 up_out pointer must be non-null and 2-byte aligned"
+        );
+        let (n_u32, k_u32) = self.gate_proj.validate_device_state()?;
+        let (up_n, up_k) = self.up_proj.validate_device_state()?;
+        ensure!(
+            n_u32 == up_n && k_u32 == up_k,
+            "tans_bf16_gemv_dual_bf16 gate [{n_u32}, {k_u32}] != up [{up_n}, {up_k}]"
+        );
+
+        let num_row_tiles = n_u32.div_ceil(TANS_BF16_TILE_ROWS_U32);
+        let grid_x = num_row_tiles.div_ceil(GEMV_WARPS_PER_BLOCK);
+        let in_row_bytes = self
+            .gate_proj
+            .k
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_dual_bf16 input row stride overflow")?;
+        let out_row_bytes = self
+            .gate_proj
+            .n
+            .checked_mul(BF16_BYTES)
+            .context("tans_bf16_gemv_dual_bf16 output row stride overflow")?;
+        let max_chunk_rows = CUDA_MAX_GRID_Y * TANS_BF16_MTILE_ROWS;
+
+        let mut row_offset = 0usize;
+        while row_offset < m {
+            let chunk_m = (m - row_offset).min(max_chunk_rows);
+            let chunk_m_u32 =
+                u32::try_from(chunk_m).context("tans_bf16_gemv_dual_bf16 chunk M overflow")?;
+            let grid_y = u32::try_from(chunk_m.div_ceil(TANS_BF16_MTILE_ROWS))
+                .context("tans_bf16_gemv_dual_bf16 grid_y overflow")?;
+            let in_byte_off = row_offset
+                .checked_mul(in_row_bytes)
+                .context("tans_bf16_gemv_dual_bf16 input strip byte offset overflow")?;
+            let out_byte_off = row_offset
+                .checked_mul(out_row_bytes)
+                .context("tans_bf16_gemv_dual_bf16 output strip byte offset overflow")?;
+
+            KernelLaunch::new(gpu, kernel)
+                .grid([grid_x, grid_y, 2])
+                .block([GEMV_BLOCK_THREADS, 1, 1])
+                .arg_ptr(input.offset(in_byte_off))
+                .arg_ptr(self.gate_proj.sm_bytes)
+                .arg_ptr(self.gate_proj.exp_blob)
+                .arg_ptr(self.gate_proj.tile_offsets)
+                .arg_ptr(self.gate_proj.decode_table)
+                .arg_ptr(gate_out.offset(out_byte_off))
+                .arg_ptr(self.up_proj.sm_bytes)
+                .arg_ptr(self.up_proj.exp_blob)
+                .arg_ptr(self.up_proj.tile_offsets)
+                .arg_ptr(self.up_proj.decode_table)
+                .arg_ptr(up_out.offset(out_byte_off))
+                .arg_u32(chunk_m_u32)
+                .arg_u32(n_u32)
+                .arg_u32(k_u32)
+                .launch(stream)?;
+
+            row_offset += chunk_m;
+        }
+        Ok(())
     }
 
     /// Free all device buffers owned by `gate_proj`, `up_proj`, and `down_proj`.
@@ -1146,17 +1648,23 @@ impl TansFp8GpuWeight {
             "tANS-FP8 sm_bytes pointer is NULL"
         );
         ensure!(
-            !self.exp_blob.is_null(),
-            "tANS-FP8 exp_blob pointer is NULL"
+            !self.exp_blob.is_null() && self.exp_blob.0.is_multiple_of(4),
+            "tANS-FP8 exp_blob pointer must be non-null and 4-byte aligned"
         );
         ensure!(
-            !self.tile_offsets.is_null(),
-            "tANS-FP8 tile_offsets pointer is NULL"
+            !self.tile_offsets.is_null() && self.tile_offsets.0.is_multiple_of(8),
+            "tANS-FP8 tile_offsets pointer must be non-null and 8-byte aligned"
         );
         ensure!(
-            !self.decode_table.is_null(),
-            "tANS-FP8 decode_table pointer is NULL"
+            !self.decode_table.is_null() && self.decode_table.0.is_multiple_of(4),
+            "tANS-FP8 decode_table pointer must be non-null and 4-byte aligned"
         );
+        if let Some(scales) = self.block_scales {
+            ensure!(
+                !scales.is_null() && scales.0.is_multiple_of(BF16_BYTES as u64),
+                "tANS-FP8 block_scales pointer must be non-null and 2-byte aligned"
+            );
+        }
         Ok((n_u32, k_u32))
     }
 
@@ -1179,8 +1687,14 @@ impl TansFp8GpuWeight {
             "tans_fp8_gemv called with null KernelHandle(0)"
         );
         ensure!(m > 0, "tans_fp8_gemv batch size M must be > 0");
-        ensure!(!input.is_null(), "tans_fp8_gemv input pointer is NULL");
-        ensure!(!output.is_null(), "tans_fp8_gemv output pointer is NULL");
+        ensure!(
+            !input.is_null() && input.0.is_multiple_of(BF16_BYTES as u64),
+            "tans_fp8_gemv input pointer must be non-null and 2-byte aligned"
+        );
+        ensure!(
+            !output.is_null() && output.0.is_multiple_of(out_elem_bytes as u64),
+            "tans_fp8_gemv output pointer must be non-null and {out_elem_bytes}-byte aligned"
+        );
         let (n_u32, k_u32) = self.validate_device_state()?;
 
         let (scales_ptr, scale_stride_u32) = match self.block_scales {
@@ -2957,48 +3471,375 @@ mod tests {
             let out = layer.forward(input, &ctx, 5).expect("tans decode m1");
             assert_eq!(out, buffers.moe_output());
             let m1_launches = gpu.take_launches();
-            assert_eq!(m1_launches.len(), 6);
+            // GeLU + EYM: fused dual gate+up + gelu_mul + down gemv + 2 EYM = 5 launches.
+            assert_eq!(m1_launches.len(), 5);
             assert_eq!(m1_launches[0].module, TANS_BF16_KERNEL_MODULE);
-            assert_eq!(m1_launches[0].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(m1_launches[0].grid, [16, 1, 1]); // N=128 -> 32 row tiles / 2 = 16
+            assert_eq!(m1_launches[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            assert_eq!(m1_launches[0].grid, [16, 1, 2]); // N=128 -> 32 row tiles / 2 = 16, z=2
             assert_eq!(m1_launches[0].args[0], RecordedArg::Buffer(input));
             assert_eq!(
                 m1_launches[0].args[5],
                 RecordedArg::Buffer(buffers.expert_gate_out())
             );
-            assert_eq!(m1_launches[1].func_name, TANS_BF16_GEMV_BF16_KERNEL);
             assert_eq!(
-                m1_launches[1].args[5],
+                m1_launches[0].args[10],
                 RecordedArg::Buffer(buffers.expert_up_out())
             );
-            assert_eq!(m1_launches[2].func_name, "gelu_mul");
-            assert_eq!(m1_launches[3].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(m1_launches[3].grid, [8, 1, 1]); // N=64 -> 16 row tiles / 2 = 8
+            assert_eq!(m1_launches[1].func_name, "gelu_mul");
+            assert_eq!(m1_launches[2].func_name, TANS_BF16_GEMV_BF16_KERNEL);
+            assert_eq!(m1_launches[2].grid, [8, 1, 1]); // N=64 -> 16 row tiles / 2 = 8
             assert_eq!(
-                m1_launches[3].args[0],
+                m1_launches[2].args[0],
                 RecordedArg::Buffer(buffers.expert_gate_out())
             );
             assert_eq!(
-                m1_launches[3].args[5],
+                m1_launches[2].args[5],
                 RecordedArg::Buffer(buffers.moe_output())
             );
+            assert_eq!(m1_launches[3].module, EYM_SPIKE_KERNEL_MODULE);
+            assert_eq!(m1_launches[3].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
             assert_eq!(m1_launches[4].module, EYM_SPIKE_KERNEL_MODULE);
-            assert_eq!(m1_launches[4].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
-            assert_eq!(m1_launches[5].module, EYM_SPIKE_KERNEL_MODULE);
-            assert_eq!(m1_launches[5].func_name, EYM_SPIKE_U_ADD_KERNEL);
+            assert_eq!(m1_launches[4].func_name, EYM_SPIKE_U_ADD_KERNEL);
 
-            // K=2 and K=3 small-batch decode also dispatch through tANS-BF16 with grid.y = 2, 3.
+            // K=2 and K=3 small-batch decode dispatch through fused dual + mtile4 (grid.y = 1).
             layer.forward_k2(input, &ctx, 6).expect("tans decode k2");
             let k2_launches = gpu.take_launches();
-            assert_eq!(k2_launches[0].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(k2_launches[0].grid, [16, 2, 1]);
-            assert_eq!(k2_launches[3].grid, [8, 2, 1]);
+            assert_eq!(k2_launches.len(), 5);
+            assert_eq!(k2_launches[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            assert_eq!(k2_launches[0].grid, [16, 1, 2]);
+            assert_eq!(k2_launches[2].func_name, TANS_BF16_GEMV_BF16_MTILE4_KERNEL);
+            assert_eq!(k2_launches[2].grid, [8, 1, 1]);
 
             layer.forward_k3(input, &ctx, 7).expect("tans decode k3");
             let k3_launches = gpu.take_launches();
-            assert_eq!(k3_launches[0].func_name, TANS_BF16_GEMV_BF16_KERNEL);
-            assert_eq!(k3_launches[0].grid, [16, 3, 1]);
-            assert_eq!(k3_launches[3].grid, [8, 3, 1]);
+            assert_eq!(k3_launches.len(), 5);
+            assert_eq!(k3_launches[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            assert_eq!(k3_launches[0].grid, [16, 1, 2]);
+            assert_eq!(k3_launches[2].func_name, TANS_BF16_GEMV_BF16_MTILE4_KERNEL);
+            assert_eq!(k3_launches[2].grid, [8, 1, 1]);
+        }
+
+        // Case 2b: SiLU (no EYM) fuses into 2 launches (`dual` + `silu_input`) for M=1 and
+        // `forward_kgamma(M=4, 8)` with NULL NVFP4 placeholders (L4), falls back cleanly when
+        // fused symbols are hidden, and fails closed when base kernel or prefill scratch is absent (L5).
+        {
+            let gpu = RecordingGpu::new();
+            let buffers = BufferArena::new(&cfg, 8, 64, 16, 1, &gpu).expect("arena");
+            let ctx = ForwardContext {
+                buffers: &buffers,
+                gpu: &gpu,
+                config: &cfg,
+                attn_metadata: None,
+                profile: false,
+                comm: None,
+                graph_capture: false,
+                ddtree_parent_ids_dev: None,
+                tree_aware_attn: None,
+                ssm_multi_seq_ptr_table_override: None,
+                self_spec_sparse_draft: None,
+                ffn_defer: None,
+            };
+            let input = gpu.alloc(8 * cfg.hidden_size * BF16_BYTES).expect("input");
+            let mut layer = DenseFfnLayer::new_with_activation(
+                DenseFfnWeights {
+                    gate_proj: QuantizedWeight::null(),
+                    up_proj: QuantizedWeight::null(),
+                    down_proj: QuantizedWeight::null(),
+                },
+                FfnActivation::SiLU,
+                &gpu,
+            )
+            .expect("silu layer");
+            let gate_w = upload_bf16(&gpu, 41, cfg.intermediate_size, cfg.hidden_size);
+            let up_w = upload_bf16(&gpu, 42, cfg.intermediate_size, cfg.hidden_size);
+            let down_w = upload_bf16(&gpu, 43, cfg.hidden_size, cfg.intermediate_size);
+            layer.set_bf16_weights(gate_w, up_w, down_w);
+            let _ = layer
+                .compress_bf16_weights_to_tans(&gpu, cfg.hidden_size, cfg.intermediate_size)
+                .expect("compress silu");
+            assert!(layer.can_forward_kgamma());
+            assert!(layer.exact_kgamma_applicable(4));
+            assert!(!layer.decode_tc_parity_route());
+
+            // M=1 -> 2 launches: dual + silu_input (zero standalone moe_silu_mul).
+            // Verify ALL 14 arguments of `tans_bf16_gemv_dual_bf16` (M2 c).
+            let _ = layer.forward(input, &ctx, 11).expect("silu m1");
+            let m1 = gpu.take_launches();
+            assert_eq!(m1.len(), 2);
+            assert_eq!(m1[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            assert_eq!(m1[0].grid, [16, 1, 2]);
+            assert_eq!(m1[0].args.len(), 14);
+            assert_eq!(m1[0].args[0], RecordedArg::Buffer(input));
+            let tans_w = layer.tans_bf16_weights.as_ref().expect("tans weights");
+            assert_eq!(
+                m1[0].args[1],
+                RecordedArg::Buffer(tans_w.gate_proj.sm_bytes)
+            );
+            assert_eq!(
+                m1[0].args[2],
+                RecordedArg::Buffer(tans_w.gate_proj.exp_blob)
+            );
+            assert_eq!(
+                m1[0].args[3],
+                RecordedArg::Buffer(tans_w.gate_proj.tile_offsets)
+            );
+            assert_eq!(
+                m1[0].args[4],
+                RecordedArg::Buffer(tans_w.gate_proj.decode_table)
+            );
+            assert_eq!(
+                m1[0].args[5],
+                RecordedArg::Buffer(buffers.expert_gate_out())
+            );
+            assert_eq!(m1[0].args[6], RecordedArg::Buffer(tans_w.up_proj.sm_bytes));
+            assert_eq!(m1[0].args[7], RecordedArg::Buffer(tans_w.up_proj.exp_blob));
+            assert_eq!(
+                m1[0].args[8],
+                RecordedArg::Buffer(tans_w.up_proj.tile_offsets)
+            );
+            assert_eq!(
+                m1[0].args[9],
+                RecordedArg::Buffer(tans_w.up_proj.decode_table)
+            );
+            assert_eq!(m1[0].args[10], RecordedArg::Buffer(buffers.expert_up_out()));
+            assert_eq!(
+                m1[0].args[11],
+                RecordedArg::Bytes(1u32.to_le_bytes().to_vec())
+            );
+            assert_eq!(
+                m1[0].args[12],
+                RecordedArg::Bytes((cfg.intermediate_size as u32).to_le_bytes().to_vec())
+            );
+            assert_eq!(
+                m1[0].args[13],
+                RecordedArg::Bytes((cfg.hidden_size as u32).to_le_bytes().to_vec())
+            );
+            assert_eq!(m1[1].func_name, TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL);
+            assert_eq!(m1[1].grid, [8, 1, 1]);
+
+            // M=8 via forward_kgamma -> 2 launches with grid.y = ceil(8 / 4) = 2, never NULL NVFP4.
+            layer.forward_kgamma(input, &ctx, 8, 12).expect("silu m8");
+            let m8 = gpu.take_launches();
+            assert_eq!(m8.len(), 2);
+            assert_eq!(m8[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            assert_eq!(m8[0].grid, [16, 2, 2]);
+            assert_eq!(m8[1].func_name, TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL);
+            assert_eq!(m8[1].grid, [8, 2, 1]);
+
+            // M2 (a): With ATLAS_DETERMINISTIC_BATCH=1, M=8 tANS prefill (raw BF16 released +
+            // prefill scratch installed) MUST stay on direct tANS GEMV (2 fused launches, 0
+            // dequant/GEMM launches) so B=1 == B=8 stays bit-exact.
+            {
+                use crate::layers::qwen4_verify_lanes::{ScopedEnvVar, test_env_lock};
+                use crate::weight_map::tans_prefill_bridge::LosslessPrefillScratch;
+
+                let mut det_layer = DenseFfnLayer::new_with_activation(
+                    DenseFfnWeights {
+                        gate_proj: QuantizedWeight::null(),
+                        up_proj: QuantizedWeight::null(),
+                        down_proj: QuantizedWeight::null(),
+                    },
+                    FfnActivation::SiLU,
+                    &gpu,
+                )
+                .expect("det silu layer");
+                det_layer.set_bf16_weights(
+                    upload_bf16(&gpu, 44, cfg.intermediate_size, cfg.hidden_size),
+                    upload_bf16(&gpu, 45, cfg.intermediate_size, cfg.hidden_size),
+                    upload_bf16(&gpu, 46, cfg.hidden_size, cfg.intermediate_size),
+                );
+                let det_scratch = Arc::new(
+                    LosslessPrefillScratch::for_max_bf16_shape(
+                        &gpu,
+                        cfg.intermediate_size,
+                        cfg.hidden_size,
+                    )
+                    .expect("det scratch"),
+                );
+                let _ = det_layer
+                    .compress_bf16_weights_to_tans_releasing_raw(
+                        &gpu,
+                        cfg.hidden_size,
+                        cfg.intermediate_size,
+                        det_scratch,
+                    )
+                    .expect("compress det releasing raw");
+
+                let _env_lock = test_env_lock();
+                let _det_guard = ScopedEnvVar::set("ATLAS_DETERMINISTIC_BATCH", "1");
+                det_layer
+                    .forward_prefill(input, 8, &ctx, 14)
+                    .expect("det batch tans prefill m8");
+                let det_launches = gpu.take_launches();
+                assert_eq!(
+                    det_launches.len(),
+                    2,
+                    "ATLAS_DETERMINISTIC_BATCH=1 must keep M=8 tANS prefill on fused GEMV, not scratch dequant+GEMM"
+                );
+                assert_eq!(det_launches[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+                assert_eq!(det_launches[0].grid, [16, 2, 2]);
+                assert_eq!(
+                    det_launches[1].func_name,
+                    TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL
+                );
+                assert_eq!(det_launches[1].grid, [8, 2, 1]);
+            }
+
+            // M2 (b): SiLU + EYM MUST NOT fuse SiLU into `tans_bf16_gemv_silu_input_bf16` (which
+            // would silently drop EYM's materialized `silu(gate)*up` activation). Must emit
+            // dual -> moe_silu_mul -> down (gemv / mtile4) -> 2 EYM launches.
+            {
+                let eym_scratch =
+                    Arc::new(EymSpikeScratch::new(&gpu, 8, 4).expect("silu eym scratch"));
+                let spike = EymSpikeWeights {
+                    u: gpu.alloc(cfg.hidden_size * 4 * 2).expect("u"),
+                    vt: gpu.alloc(4 * cfg.intermediate_size * 2).expect("vt"),
+                    n: cfg.hidden_size,
+                    k: cfg.intermediate_size,
+                    rank: 4,
+                };
+                layer.set_down_proj_eym(spike, eym_scratch);
+
+                let _ = layer.forward(input, &ctx, 15).expect("silu eym m1");
+                let eym_m1 = gpu.take_launches();
+                assert_eq!(eym_m1.len(), 5);
+                assert_eq!(eym_m1[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+                assert_eq!(eym_m1[1].func_name, "moe_silu_mul");
+                assert_eq!(eym_m1[2].func_name, TANS_BF16_GEMV_BF16_KERNEL);
+                assert_eq!(eym_m1[3].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
+                assert_eq!(eym_m1[4].func_name, EYM_SPIKE_U_ADD_KERNEL);
+                assert!(
+                    !eym_m1
+                        .iter()
+                        .any(|l| l.func_name == TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL),
+                    "SiLU + EYM must never dispatch fused silu_input kernel"
+                );
+
+                layer
+                    .forward_kgamma(input, &ctx, 4, 16)
+                    .expect("silu eym kgamma m4");
+                let eym_m4 = gpu.take_launches();
+                assert_eq!(eym_m4.len(), 5);
+                assert_eq!(eym_m4[0].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+                assert_eq!(eym_m4[1].func_name, "moe_silu_mul");
+                assert_eq!(eym_m4[2].func_name, TANS_BF16_GEMV_BF16_MTILE4_KERNEL);
+                assert_eq!(eym_m4[3].func_name, EYM_SPIKE_VT_PROJ_KERNEL);
+                assert_eq!(eym_m4[4].func_name, EYM_SPIKE_U_ADD_KERNEL);
+            }
+
+            // Hidden fused kernels fall back cleanly to base `tans_bf16_gemv_bf16`.
+            let gpu_fb = RecordingGpu::new();
+            gpu_fb.hide_kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+            gpu_fb.hide_kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_MTILE4_KERNEL);
+            gpu_fb.hide_kernel(
+                TANS_BF16_KERNEL_MODULE,
+                TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL,
+            );
+            let buffers_fb = BufferArena::new(&cfg, 8, 64, 16, 1, &gpu_fb).expect("arena fb");
+            let ctx_fb = ForwardContext {
+                buffers: &buffers_fb,
+                gpu: &gpu_fb,
+                config: &cfg,
+                attn_metadata: None,
+                profile: false,
+                comm: None,
+                graph_capture: false,
+                ddtree_parent_ids_dev: None,
+                tree_aware_attn: None,
+                ssm_multi_seq_ptr_table_override: None,
+                self_spec_sparse_draft: None,
+                ffn_defer: None,
+            };
+            let input_fb = gpu_fb.alloc(8 * cfg.hidden_size * BF16_BYTES).expect("in");
+            let mut layer_fb = DenseFfnLayer::new_with_activation(
+                DenseFfnWeights {
+                    gate_proj: QuantizedWeight::null(),
+                    up_proj: QuantizedWeight::null(),
+                    down_proj: QuantizedWeight::null(),
+                },
+                FfnActivation::SiLU,
+                &gpu_fb,
+            )
+            .expect("layer fb");
+            layer_fb.set_bf16_weights(
+                upload_bf16(&gpu_fb, 51, cfg.intermediate_size, cfg.hidden_size),
+                upload_bf16(&gpu_fb, 52, cfg.intermediate_size, cfg.hidden_size),
+                upload_bf16(&gpu_fb, 53, cfg.hidden_size, cfg.intermediate_size),
+            );
+            let _ = layer_fb
+                .compress_bf16_weights_to_tans(&gpu_fb, cfg.hidden_size, cfg.intermediate_size)
+                .expect("compress fb");
+            layer_fb
+                .forward_kgamma(input_fb, &ctx_fb, 4, 13)
+                .expect("fallback kgamma");
+            let fb = gpu_fb.take_launches();
+            assert_eq!(fb.len(), 4);
+            assert_eq!(fb[0].func_name, TANS_BF16_GEMV_BF16_KERNEL);
+            assert_eq!(fb[0].grid, [16, 4, 1]);
+            assert_eq!(fb[1].func_name, TANS_BF16_GEMV_BF16_KERNEL);
+            assert_eq!(fb[2].func_name, "moe_silu_mul");
+            assert_eq!(fb[3].func_name, TANS_BF16_GEMV_BF16_KERNEL);
+
+            // L5 fail-closed: tANS installed with no raw BF16 and missing base kernel or scratch
+            // must return Err with 0 launches instead of dereferencing NULL NVFP4 placeholders.
+            let gpu_l5 = RecordingGpu::new();
+            gpu_l5.hide_kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_KERNEL);
+            let buffers_l5 = BufferArena::new(&cfg, 8, 64, 16, 1, &gpu_l5).expect("arena l5");
+            let ctx_l5 = ForwardContext {
+                buffers: &buffers_l5,
+                gpu: &gpu_l5,
+                config: &cfg,
+                attn_metadata: None,
+                profile: false,
+                comm: None,
+                graph_capture: false,
+                ddtree_parent_ids_dev: None,
+                tree_aware_attn: None,
+                ssm_multi_seq_ptr_table_override: None,
+                self_spec_sparse_draft: None,
+                ffn_defer: None,
+            };
+            let input_l5 = gpu_l5.alloc(8 * cfg.hidden_size * BF16_BYTES).expect("in");
+            let mut layer_l5 = DenseFfnLayer::new_with_activation(
+                DenseFfnWeights {
+                    gate_proj: QuantizedWeight::null(),
+                    up_proj: QuantizedWeight::null(),
+                    down_proj: QuantizedWeight::null(),
+                },
+                FfnActivation::SiLU,
+                &gpu_l5,
+            )
+            .expect("layer l5");
+            let g_m = TansBf16Matrix::compress_bf16_bits(
+                &make_synthetic_bf16(61, cfg.intermediate_size * cfg.hidden_size),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+            )
+            .expect("g");
+            let u_m = TansBf16Matrix::compress_bf16_bits(
+                &make_synthetic_bf16(62, cfg.intermediate_size * cfg.hidden_size),
+                cfg.intermediate_size,
+                cfg.hidden_size,
+            )
+            .expect("u");
+            let d_m = TansBf16Matrix::compress_bf16_bits(
+                &make_synthetic_bf16(63, cfg.hidden_size * cfg.intermediate_size),
+                cfg.hidden_size,
+                cfg.intermediate_size,
+            )
+            .expect("d");
+            layer_l5.set_tans_bf16_weights(DenseFfnWeightsTansBf16 {
+                gate_proj: TansBf16GpuWeight::upload(&gpu_l5, &g_m).expect("ug"),
+                up_proj: TansBf16GpuWeight::upload(&gpu_l5, &u_m).expect("uu"),
+                down_proj: TansBf16GpuWeight::upload(&gpu_l5, &d_m).expect("ud"),
+            });
+            assert!(!layer_l5.can_forward_kgamma());
+            assert!(layer_l5.forward(input_l5, &ctx_l5, 0).is_err());
+            assert!(layer_l5.forward_k2(input_l5, &ctx_l5, 0).is_err());
+            assert!(layer_l5.forward_k3(input_l5, &ctx_l5, 0).is_err());
+            assert!(layer_l5.forward_kgamma(input_l5, &ctx_l5, 4, 0).is_err());
+            assert!(layer_l5.forward_prefill(input_l5, 8, &ctx_l5, 0).is_err());
+            assert!(gpu_l5.take_launches().is_empty());
         }
 
         // Case 3: Verify realistic-sized layer saves > 25% VRAM when compressing BF16 -> tANS-BF16.
@@ -3445,5 +4286,330 @@ mod tests {
         assert!(decode_tans_fp8_payload(135, 259, &valid_payload[..100]).is_err());
 
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn tans_bf16_mtile4_dual_and_silu_input_launch_contracts() {
+        let gpu = RecordingGpu::new();
+        let h = 64usize;
+        let inter = 128usize;
+
+        let mk_weight = |seed: u64, n: usize, k: usize| {
+            let bits = make_synthetic_bf16(seed, n * k);
+            TansBf16GpuWeight::from_bf16_host(&gpu, &bits, n, k).expect("upload tans bf16")
+        };
+        let ffn = DenseFfnWeightsTansBf16 {
+            gate_proj: mk_weight(101, inter, h),
+            up_proj: mk_weight(202, inter, h),
+            down_proj: mk_weight(303, h, inter),
+        };
+
+        let mtile_k = gpu
+            .kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_MTILE4_KERNEL)
+            .expect("mtile4 kernel");
+        let dual_k = gpu
+            .kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_DUAL_BF16_KERNEL)
+            .expect("dual kernel");
+        let silu_k = gpu
+            .kernel(
+                TANS_BF16_KERNEL_MODULE,
+                TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL,
+            )
+            .expect("silu_input kernel");
+
+        let input = gpu.alloc(5 * h * BF16_BYTES).expect("input");
+        let gate_out = gpu.alloc(5 * inter * BF16_BYTES).expect("gate_out");
+        let up_out = gpu.alloc(5 * inter * BF16_BYTES).expect("up_out");
+        let output = gpu.alloc(5 * h * BF16_BYTES).expect("output");
+
+        // M=4 fits in one y-tile (grid_y = 1); M=5 spans two y-tiles (grid_y = 2).
+        ffn.gate_proj
+            .gemv_bf16_mtile4(&gpu, mtile_k, input, gate_out, 4, 11)
+            .expect("mtile4 m=4");
+        ffn.gemv_dual_gate_up_bf16(&gpu, dual_k, input, gate_out, up_out, 5, 12)
+            .expect("dual m=5");
+        ffn.down_proj
+            .gemv_silu_input_bf16(&gpu, silu_k, gate_out, up_out, output, 4, 13)
+            .expect("silu_input m=4");
+
+        let launches = gpu.take_launches();
+        assert_eq!(launches.len(), 3);
+
+        assert_eq!(launches[0].func_name, TANS_BF16_GEMV_BF16_MTILE4_KERNEL);
+        assert_eq!(launches[0].grid, [16, 1, 1]);
+        assert_eq!(launches[0].block, [GEMV_BLOCK_THREADS, 1, 1]);
+        assert_eq!(launches[0].stream, 11);
+        assert_eq!(launches[0].args[0], RecordedArg::Buffer(input));
+        assert_eq!(launches[0].args[5], RecordedArg::Buffer(gate_out));
+
+        assert_eq!(launches[1].func_name, TANS_BF16_GEMV_DUAL_BF16_KERNEL);
+        assert_eq!(launches[1].grid, [16, 2, 2]);
+        assert_eq!(launches[1].block, [GEMV_BLOCK_THREADS, 1, 1]);
+        assert_eq!(launches[1].stream, 12);
+        assert_eq!(launches[1].args[0], RecordedArg::Buffer(input));
+        assert_eq!(launches[1].args[5], RecordedArg::Buffer(gate_out));
+        assert_eq!(launches[1].args[10], RecordedArg::Buffer(up_out));
+
+        assert_eq!(launches[2].func_name, TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL);
+        assert_eq!(launches[2].grid, [8, 1, 1]);
+        assert_eq!(launches[2].block, [GEMV_BLOCK_THREADS, 1, 1]);
+        assert_eq!(launches[2].stream, 13);
+        assert_eq!(launches[2].args[0], RecordedArg::Buffer(gate_out));
+        assert_eq!(launches[2].args[1], RecordedArg::Buffer(up_out));
+        assert_eq!(launches[2].args[6], RecordedArg::Buffer(output));
+
+        // Fail-closed validation checks.
+        assert!(
+            ffn.gate_proj
+                .gemv_bf16_mtile4(&gpu, KernelHandle(0), input, gate_out, 4, 0)
+                .is_err()
+        );
+        assert!(
+            ffn.gate_proj
+                .gemv_bf16_mtile4(&gpu, mtile_k, input, gate_out, 0, 0)
+                .is_err()
+        );
+        assert!(
+            ffn.gemv_dual_gate_up_bf16(&gpu, dual_k, input, DevicePtr::NULL, up_out, 4, 0)
+                .is_err()
+        );
+        assert!(
+            ffn.down_proj
+                .gemv_silu_input_bf16(&gpu, silu_k, gate_out, DevicePtr::NULL, output, 4, 0)
+                .is_err()
+        );
+
+        ffn.free(&gpu).expect("free ffn");
+    }
+
+    #[test]
+    fn tans_bf16_and_fp8_reject_crafted_tile_headers_and_misaligned_pointers() {
+        let gpu = RecordingGpu::new();
+        let bits = make_synthetic_bf16(0xA11CE, 4 * 64);
+        let valid = TansBf16Matrix::compress_bf16_bits(&bits, 4, 64).expect("valid bf16 matrix");
+
+        // 1. Tile shorter than 128-byte header (L3).
+        let mut short_tile = valid.clone();
+        short_tile.exp_blob = vec![0u8; 64 + TANS_TAIL_PAD_BYTES];
+        short_tile.tile_offsets = vec![0, 64];
+        assert!(
+            TansBf16GpuWeight::upload(&gpu, &short_tile).is_err(),
+            "BF16 tile shorter than 128B header must fail closed"
+        );
+
+        // 2. Out-of-range init_state >= 2048 (L3).
+        let mut bad_state = valid.clone();
+        bad_state.exp_blob[0..2].copy_from_slice(&2048u16.to_le_bytes());
+        assert!(
+            TansBf16GpuWeight::upload(&gpu, &bad_state).is_err(),
+            "BF16 init_state >= 2048 must fail closed"
+        );
+
+        // 3. Out-of-bounds lane_offset exceeding tile payload (L3).
+        let mut bad_off = valid.clone();
+        bad_off.exp_blob[64 + 62..64 + 64].copy_from_slice(&u16::MAX.to_le_bytes());
+        assert!(
+            TansBf16GpuWeight::upload(&gpu, &bad_off).is_err(),
+            "BF16 lane_offset=65535 exceeding tile payload must fail closed"
+        );
+
+        // 4. Adversarial lane-31 bitstream that overruns tile/SMEM read window (L3).
+        let big_bits = make_synthetic_bf16(0xBEEF, 4 * 2048);
+        let mut big_overread =
+            TansBf16Matrix::compress_bf16_bits(&big_bits, 4, 2048).expect("valid 4x2048");
+        let big_tile_end = big_overread.tile_offsets[1] as usize;
+        let big_payload_len = u16::try_from(big_tile_end - 128).expect("u16");
+        big_overread.exp_blob[64 + 62..64 + 64].copy_from_slice(&big_payload_len.to_le_bytes());
+        assert!(
+            TansBf16GpuWeight::upload(&gpu, &big_overread).is_err(),
+            "BF16 adversarial lane-31 bitstream overrunning tile/SMEM limit must fail closed"
+        );
+
+        // 4b. Exact #0231 reviewer counterexample: dry-run vs GPU nonzero tail-pad divergence.
+        // K=2048, N=8; counts sym0=1920, sym1..128=1; two 3828-byte tiles; states and payload
+        // all 0; every lane offset 0 except tile 1 lane 31 = 3692 (64-bit slice); tail pad 0xFF.
+        {
+            let mut counts = [0u16; 256];
+            counts[0] = 1920;
+            for c in counts.iter_mut().take(129).skip(1) {
+                *c = 1;
+            }
+            let cb = TansCodebook::from_normalized_counts(&counts).expect("valid codebook");
+            let tile_len = 3828usize;
+            let mut exp_blob = vec![0u8; 2 * tile_len + TANS_TAIL_PAD_BYTES];
+            // Tile 1 lane 31 offset = 3692 -> slice budget is (3700 - 3692) * 8 = 64 bits.
+            let t1_l31_off = tile_len + 64 + 31 * 2;
+            exp_blob[t1_l31_off..t1_l31_off + 2].copy_from_slice(&3692u16.to_le_bytes());
+            // Tail pad 8x 0xFF (would drive GPU into nb=11 past SMEM[960] if dry-run zero-filled).
+            for b in &mut exp_blob[2 * tile_len..] {
+                *b = 0xFF;
+            }
+            let crafted = TansBf16Matrix {
+                rows: 8,
+                cols: 2048,
+                tans_table: *cb.decode_table(),
+                exp_blob,
+                tile_offsets: vec![0, tile_len as u64, (2 * tile_len) as u64],
+                sm_bytes: vec![0u8; 8 * 2048],
+            };
+            let err = TansBf16GpuWeight::upload(&gpu, &crafted)
+                .expect_err("#0231 tail-pad divergence counterexample MUST be rejected");
+            assert!(
+                err.to_string().contains("slice budget"),
+                "expected per-lane slice budget rejection, got: {err}"
+            );
+        }
+
+        // 4c. Non-zero lane_offsets[0] and non-monotonic lane_offsets must fail closed.
+        {
+            let mut bad_l0 = valid.clone();
+            bad_l0.exp_blob[64..66].copy_from_slice(&1u16.to_le_bytes());
+            assert!(
+                TansBf16GpuWeight::upload(&gpu, &bad_l0).is_err(),
+                "lane_offsets[0] != 0 must fail closed"
+            );
+
+            let mut non_mono = valid.clone();
+            non_mono.exp_blob[64 + 2..64 + 4].copy_from_slice(&2u16.to_le_bytes());
+            non_mono.exp_blob[64 + 4..64 + 6].copy_from_slice(&1u16.to_le_bytes());
+            assert!(
+                TansBf16GpuWeight::upload(&gpu, &non_mono).is_err(),
+                "non-monotonic lane_offsets must fail closed"
+            );
+        }
+
+        // 5. Crafted short tANS-FP8 compressed tile (< 128B) and bad raw-tile length (L3).
+        let fp8_bytes: Vec<u8> = (0..(4 * 64)).map(|i| ((i * 37) & 0x7E) as u8).collect();
+        let fp8_valid = TansFp8Matrix::encode_fp8(&fp8_bytes, 4, 64).expect("valid fp8");
+        let mut fp8_short = fp8_valid.clone();
+        fp8_short.exp_blob = vec![0u8; 32 + TANS_FP8_TAIL_PAD];
+        fp8_short.tile_offsets = vec![0, 32];
+        assert!(
+            TansFp8GpuWeight::upload(&gpu, &fp8_short).is_err(),
+            "FP8 compressed tile shorter than 128B header must fail closed"
+        );
+        {
+            // Crafted raw FP8 tile (`0x8000` flag) with mismatched byte length must fail closed.
+            let mut fp8_bad_raw = fp8_valid.clone();
+            let mut raw_blob = vec![0u8; 16 + TANS_FP8_TAIL_PAD];
+            raw_blob[0..2].copy_from_slice(&TANS_FP8_RAW_TILE_FLAG.to_le_bytes());
+            fp8_bad_raw.exp_blob = raw_blob;
+            fp8_bad_raw.tile_offsets = vec![0, 16];
+            assert!(
+                TansFp8GpuWeight::upload(&gpu, &fp8_bad_raw).is_err(),
+                "FP8 raw tile with mismatched length must fail closed"
+            );
+        }
+
+        // 5b. Encoder edge cases remain accepted (single-symbol table, K=32, odd K FP8, raw FP8).
+        {
+            let one_sym_bits = vec![0x3F80u16; 4 * 32];
+            let one_sym = TansBf16Matrix::compress_bf16_bits(&one_sym_bits, 4, 32)
+                .expect("one-symbol K=32 BF16");
+            let w_one = TansBf16GpuWeight::upload(&gpu, &one_sym)
+                .expect("one-symbol K=32 BF16 must upload cleanly");
+            w_one.free(&gpu).expect("free w_one");
+
+            let odd_fp8_bytes: Vec<u8> =
+                (0..(4 * 33)).map(|i| ((i * 19 + 7) & 0x7E) as u8).collect();
+            let odd_fp8 = TansFp8Matrix::encode_fp8(&odd_fp8_bytes, 4, 33).expect("odd K=33 FP8");
+            let w_odd =
+                TansFp8GpuWeight::upload(&gpu, &odd_fp8).expect("odd K FP8 must upload cleanly");
+            w_odd.free(&gpu).expect("free w_odd");
+
+            // High-entropy FP8 bytes across a full 4x2048 tile trigger raw-fallback (`0x8000`).
+            let mut rng = 0xDEAD_BEEF_CAFE_BABEu64;
+            let raw_fp8_bytes: Vec<u8> = (0..(4 * 2048))
+                .map(|_| {
+                    rng = rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+                    let b = (rng >> 56) as u8;
+                    if (b & 0x7F) == 0x7F { b & !1 } else { b }
+                })
+                .collect();
+            let raw_fp8 = TansFp8Matrix::encode_fp8(&raw_fp8_bytes, 4, 2048).expect("raw-tile FP8");
+            let w_raw = TansFp8GpuWeight::upload(&gpu, &raw_fp8)
+                .expect("valid raw-fallback FP8 tile must upload cleanly");
+            w_raw.free(&gpu).expect("free w_raw");
+        }
+
+        // 5c. Misaligned FP8 GEMV input/output pointers fail closed (including output+2 on fp32out).
+        {
+            let w_fp8 = TansFp8GpuWeight::upload(&gpu, &fp8_valid).expect("upload fp8");
+            let fp8_bf16_k = gpu
+                .kernel(TANS_FP8_KERNEL_MODULE, TANS_FP8_GEMV_BF16_KERNEL)
+                .expect("fp8 bf16 k");
+            let fp8_f32_k = gpu
+                .kernel(TANS_FP8_KERNEL_MODULE, TANS_FP8_GEMV_FP32OUT_KERNEL)
+                .expect("fp8 f32 k");
+            let in_buf = gpu.alloc(64 * BF16_BYTES + 16).expect("fp8 in");
+            let out_buf = gpu.alloc(4 * F32_BYTES + 16).expect("fp8 out");
+            assert!(
+                w_fp8
+                    .gemv_bf16(&gpu, fp8_bf16_k, in_buf.offset(1), out_buf, 0)
+                    .is_err(),
+                "unaligned 1B FP8 input pointer must fail closed"
+            );
+            assert!(
+                w_fp8
+                    .gemv_bf16(&gpu, fp8_bf16_k, in_buf, out_buf.offset(1), 0)
+                    .is_err(),
+                "unaligned 1B FP8 BF16 output pointer must fail closed"
+            );
+            assert!(
+                w_fp8
+                    .gemv_fp32out(&gpu, fp8_f32_k, in_buf, out_buf.offset(2), 0)
+                    .is_err(),
+                "2-byte misaligned FP8 FP32 output pointer must fail closed"
+            );
+            assert!(gpu.take_launches().is_empty());
+            w_fp8.free(&gpu).expect("free w_fp8");
+            gpu.free(in_buf).expect("free fp8 in");
+            gpu.free(out_buf).expect("free fp8 out");
+        }
+
+        // 6. Misaligned activation / output pointers fail closed before launch (L8).
+        let w = TansBf16GpuWeight::upload(&gpu, &valid).expect("upload valid");
+        let gemv_k = gpu
+            .kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_KERNEL)
+            .expect("gemv_k");
+        let mtile_k = gpu
+            .kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_GEMV_BF16_MTILE4_KERNEL)
+            .expect("mtile_k");
+        let silu_k = gpu
+            .kernel(
+                TANS_BF16_KERNEL_MODULE,
+                TANS_BF16_GEMV_SILU_INPUT_BF16_KERNEL,
+            )
+            .expect("silu_k");
+        let dequant_k = gpu
+            .kernel(TANS_BF16_KERNEL_MODULE, TANS_BF16_DEQUANT_KERNEL)
+            .expect("dequant_k");
+        let input = gpu.alloc(64 * BF16_BYTES + 16).expect("input");
+        let output = gpu.alloc(4 * 64 * BF16_BYTES + 16).expect("output");
+        assert!(
+            w.gemv_bf16(&gpu, gemv_k, input.offset(2), output, 0)
+                .is_err(),
+            "unaligned uint4 input pointer must fail closed"
+        );
+        assert!(
+            w.gemv_bf16_mtile4(&gpu, mtile_k, input.offset(8), output, 1, 0)
+                .is_err(),
+            "unaligned uint4 input pointer on mtile4 must fail closed"
+        );
+        assert!(
+            w.gemv_silu_input_bf16(&gpu, silu_k, input, input.offset(4), output, 1, 0)
+                .is_err(),
+            "unaligned uint4 up_out pointer on silu_input must fail closed"
+        );
+        assert!(
+            w.dequant_bf16(&gpu, dequant_k, output.offset(8), 0)
+                .is_err(),
+            "unaligned uint4 out_bf16 pointer on dequant must fail closed"
+        );
+        assert!(gpu.take_launches().is_empty());
+
+        w.free(&gpu).expect("free w");
+        gpu.free(input).expect("free input");
+        gpu.free(output).expect("free output");
     }
 }

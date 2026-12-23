@@ -125,6 +125,134 @@ fn param_value(schema: &Value) -> Option<String> {
     }
 }
 
+/// Keep the reference grammar for unconstrained values. For declared
+/// object fields, emit a canonical property order just like the outer
+/// DSML parameters. A field can occur at most once. Each suffix has two
+/// states so optional fields never introduce leading or trailing commas.
+fn constrained_json(
+    schema: &Value,
+    id: &str,
+    rules: &mut Vec<String>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 {
+        return None;
+    }
+    let kind = type_str(schema);
+    if let Some(values) = schema.get("enum").and_then(Value::as_array) {
+        let choices: Vec<_> = values
+            .iter()
+            .filter(|v| match kind {
+                Some("integer") => v.is_i64() || v.is_u64(),
+                Some("number") => v.is_number(),
+                Some("boolean") => v.is_boolean(),
+                Some("string") => v.is_string(),
+                Some("null") => v.is_null(),
+                None => true,
+                _ => false,
+            })
+            .filter(|v| !v.is_object() && !v.is_array())
+            .map(|v| lit(&v.to_string().replace('｜', r"\uff5c")))
+            .collect();
+        if !choices.is_empty() {
+            return Some(format!("({})", choices.join(" | ")));
+        }
+        return None;
+    }
+    if kind == Some("array")
+        && let Some(item) = schema.get("items")
+    {
+        let nested = format!("{id}i");
+        let expr = constrained_json(item, &nested, rules, depth + 1)?;
+        let element = format!("{id}elem");
+        rules.push(format!("{element} ::= {expr}"));
+        return Some(format!(
+            r#""[" jws ({element} jws ("," jws {element} jws)*)? "]""#
+        ));
+    }
+    if kind != Some("object") && !(kind.is_none() && schema.get("properties").is_some()) {
+        return Some(
+            match kind {
+                Some("array") => "jarr",
+                Some(t) => scalar_rule(t).unwrap_or("jval"),
+                None => "jval",
+            }
+            .to_string(),
+        );
+    }
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map_or(&[][..], Vec::as_slice);
+    let Some(fields) = schema.get("properties").and_then(Value::as_object) else {
+        return required.is_empty().then(|| "jobj".into());
+    };
+    if required
+        .iter()
+        .any(|key| !key.as_str().is_some_and(|s| fields.contains_key(s)))
+    {
+        return None;
+    }
+    if fields.is_empty() {
+        return Some(
+            if schema.get("additionalProperties") == Some(&Value::Bool(false)) {
+                r#""{" jws "}""#.into()
+            } else {
+                "jobj".into()
+            },
+        );
+    }
+    let mut first = String::new();
+    let mut rest = String::new();
+    for (i, (name, field)) in fields.iter().enumerate().rev() {
+        let key = lit(&Value::String(name.clone())
+            .to_string()
+            .replace('｜', r"\uff5c"));
+        let child = format!("{id}k{i}");
+        let expr = constrained_json(field, &child, rules, depth + 1)?;
+        rules.push(format!(r#"{child} ::= {key} jws ":" jws {expr} jws"#));
+        let mandatory = required.iter().any(|v| v.as_str() == Some(name.as_str()));
+        let skip = if mandatory || first.is_empty() {
+            String::new()
+        } else {
+            format!(" | {first}")
+        };
+        let head = format!("{child}first");
+        rules.push(format!("{head} ::= {child}{rest}{skip}"));
+        first = head;
+        if i != 0 {
+            let optional = if mandatory { "" } else { "?" };
+            let tail = format!("{child}rest");
+            rules.push(format!(r#"{tail} ::= ("," jws {child}){optional}{rest}"#));
+            rest = format!(" {tail}");
+        }
+    }
+    let optional = if required.is_empty() { "?" } else { "" };
+    Some(format!(r#""{{" jws {first}{optional} "}}""#))
+}
+
+fn needs_json_constraints(schema: &Value, depth: usize) -> bool {
+    if depth > 32 {
+        return true;
+    }
+    if type_str(schema) == Some("string") {
+        return depth > 0 && schema.get("enum").is_some();
+    }
+    if schema.get("properties").is_some() || schema.get("required").is_some() {
+        return true;
+    }
+    if schema
+        .get("enum")
+        .and_then(Value::as_array)
+        .is_some_and(|values| type_str(schema).is_some() || values.iter().any(|v| !v.is_string()))
+    {
+        return true;
+    }
+    schema
+        .get("items")
+        .is_some_and(|item| needs_json_constraints(item, depth + 1))
+}
+
 /// `_string_value`.
 fn string_value(schema: &Value) -> String {
     if let Some(Value::Array(e)) = schema.get("enum")
@@ -207,10 +335,46 @@ fn build_tool_grammar_inner(
                 let pschema = if pschema.is_object() { pschema } else { &empty };
                 let prid = format!("{rid}p{j}");
                 let head = format!("{}{q}{pname}{q} string=", param_open());
-                let jrule = param_value(pschema);
+                let constrained = needs_json_constraints(pschema, 0);
+                // Top-level DSML strings are raw text. An untyped mixed enum
+                // needs both wire encodings, unlike nested JSON enum values.
+                let mixed = pschema
+                    .get("enum")
+                    .and_then(Value::as_array)
+                    .filter(|values| {
+                        constrained
+                            && type_str(pschema).is_none()
+                            && values.iter().any(Value::is_string)
+                    });
+                let jrule = if constrained && mixed.is_none() {
+                    Some(constrained_json(pschema, &prid, &mut rules, 0)?)
+                } else {
+                    param_value(pschema)
+                };
                 let is_str = type_str(pschema) == Some("string");
                 let val = string_value(pschema);
-                let body = if let Some(jrule) = jrule {
+                // The full-block debug renderer retains the reference Python
+                // grammar for mixed enums. The serving matcher uses the body.
+                let body = if let Some(values) =
+                    mixed.filter(|_| framing == GrammarFraming::StructuralTagBody)
+                {
+                    let mut choices = Vec::with_capacity(values.len());
+                    for value in values {
+                        let encoded = match value.as_str() {
+                            Some(s) if s.contains('｜') => continue,
+                            Some(s) => format!("{head}{q}true{q}>{s}"),
+                            None => format!(
+                                "{head}{q}false{q}>{}",
+                                value.to_string().replace('｜', r"\uff5c")
+                            ),
+                        };
+                        choices.push(lit(&encoded));
+                    }
+                    if choices.is_empty() {
+                        return None;
+                    }
+                    format!("({})", choices.join(" | "))
+                } else if let Some(jrule) = jrule {
                     need_json = true;
                     format!("{} {jrule}", lit(&format!("{head}{q}false{q}>")))
                 } else if is_str || val != "vany" {

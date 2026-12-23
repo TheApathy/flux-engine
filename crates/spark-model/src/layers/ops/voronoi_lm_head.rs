@@ -43,6 +43,36 @@ pub const VORONOI_BF16_DEQUANT_ROWS_KERNEL: &str = "voronoi_bf16_dequant_rows";
 /// CUDA kernel 3: 0-KB-SMEM fused selective-row Voronoi decode + exact BF16xBF16->FP32 GEMV.
 pub const VORONOI_BF16_DECODE_ROWS_GEMV_KERNEL: &str = "voronoi_bf16_decode_rows_gemv_fp32";
 
+/// CUDA kernel 4: directed-rounding upward segmented BF16 hidden-vector L2 norms (`[S]` `f32`).
+pub const LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL: &str = "lmhead_compute_hidden_seg_l2_upper_bf16";
+
+/// CUDA kernel 5: directed-rounding segmented L2 SoA Cauchy-Schwarz argmax witness collector.
+///
+/// **Unwired / greedy-argmax-only contract:** Protects ONLY the top-1 argmax token (not
+/// sampling, top-k, logprobs, or penalties, which would see mixed-precision non-top logits).
+/// Soundness across differing Plane-0 vs exact FP32 summation orders requires callers to pass
+/// `extra_logit_ulp_upper >= sound_fp32_dot_ulp_upper(...)` (never `0.0` unless summation order
+/// is identical). Note also `--use_fast_math` subnormal FTZ near `|h| ~ 1e-37`.
+pub const LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL: &str =
+    "lmhead_collect_witness_set_segmented_soa_fp32";
+
+/// Environment variable opting into segmented L2 SoA Cauchy-Schwarz greedy-argmax LM-head pruning.
+///
+/// Unset / `"0"` / `"off"` keeps the single-L2 witness collector unchanged (default OFF).
+/// Currently unwired from live serving until real-weight witness counts and live GPU near-tie
+/// tests pass. `"1"` / `"on"` selects [`LMHEAD_DEFAULT_SEGMENTS`] (`8`); an explicit integer
+/// in `1..=16` selects that segment count. Any other token fails closed.
+pub const LM_HEAD_SEGMENTED_L2_ENV: &str = "ATLAS_LM_HEAD_SEGMENTED_L2";
+
+/// Maximum segment count `S` supported by `lmhead_collect_witness_set_segmented_soa_fp32`.
+pub const LMHEAD_MAX_SEGMENTS: u32 = 16;
+
+/// Default segment count `S` (`8` segments of `256` dims on `Qwen4-35B-A3B` `H = 2048`).
+pub const LMHEAD_DEFAULT_SEGMENTS: u32 = 8;
+
+/// Element alignment of `V_stride` in `[S, V_stride]` `__half` SoA tables (`4` halves = `8 B` `uint2`).
+pub const LMHEAD_SOA_STRIDE_ALIGN: usize = 4;
+
 /// Environment variable opting into Voronoi exact LM-head certification and refinement.
 ///
 /// Unset or empty keeps the baseline LM-head path unchanged (default OFF).
@@ -173,6 +203,331 @@ impl VoronoiExactLmHeadPolicy {
             )),
         }
     }
+}
+
+/// Opt-in runtime policy for segmented L2 SoA Cauchy-Schwarz greedy-argmax LM-head pruning
+/// parsed from [`LM_HEAD_SEGMENTED_L2_ENV`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum SegmentedL2LmHeadPolicy {
+    /// Disabled (default): keep single-L2 Cauchy-Schwarz witness collection.
+    #[default]
+    Disabled,
+    /// Enabled with `num_segments` in `1..=LMHEAD_MAX_SEGMENTS` (`1..=16`).
+    Enabled {
+        /// Number of disjoint contiguous hidden-dimension segments `S`.
+        num_segments: u32,
+    },
+}
+
+impl SegmentedL2LmHeadPolicy {
+    /// Parse [`LM_HEAD_SEGMENTED_L2_ENV`] from the process environment (default OFF).
+    ///
+    /// # Errors
+    /// Fails closed on non-UTF-8 or unrecognized tokens.
+    pub fn from_env() -> std::result::Result<Self, VoronoiExactLmHeadConfigError> {
+        let raw = std::env::var_os(LM_HEAD_SEGMENTED_L2_ENV);
+        Self::parse_os(raw.as_deref())
+    }
+
+    /// Parse an optional OS string strictly (fail-closed).
+    ///
+    /// # Errors
+    /// Fails closed on non-UTF-8 or unrecognized tokens.
+    pub fn parse_os(
+        raw: Option<&OsStr>,
+    ) -> std::result::Result<Self, VoronoiExactLmHeadConfigError> {
+        let Some(os_val) = raw else {
+            return Ok(Self::Disabled);
+        };
+        let utf8 = os_val
+            .to_str()
+            .ok_or(VoronoiExactLmHeadConfigError::NonUtf8)?;
+        Self::parse_optional(Some(utf8))
+    }
+
+    /// Parse an optional UTF-8 string slice strictly (fail-closed).
+    ///
+    /// # Errors
+    /// Fails closed on unrecognized tokens or segment counts outside `1..=16`.
+    pub fn parse_optional(
+        raw: Option<&str>,
+    ) -> std::result::Result<Self, VoronoiExactLmHeadConfigError> {
+        let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(Self::Disabled);
+        };
+        match trimmed.to_ascii_lowercase().as_str() {
+            "0" | "false" | "off" => return Ok(Self::Disabled),
+            "1" | "true" | "on" => {
+                return Ok(Self::Enabled {
+                    num_segments: LMHEAD_DEFAULT_SEGMENTS,
+                });
+            }
+            _ => {}
+        }
+        if trimmed.bytes().all(|b| b.is_ascii_digit())
+            && let Ok(parsed) = trimmed.parse::<u32>()
+            && (1..=LMHEAD_MAX_SEGMENTS).contains(&parsed)
+        {
+            return Ok(Self::Enabled {
+                num_segments: parsed,
+            });
+        }
+        Err(VoronoiExactLmHeadConfigError::InvalidToken(
+            trimmed.to_owned(),
+        ))
+    }
+
+    /// Returns `Some(S)` when enabled and `hidden` is divisible by `S * 16` (NVFP4 group boundary).
+    #[inline]
+    #[must_use]
+    pub const fn active_segments_for_hidden(self, hidden: usize) -> Option<u32> {
+        let Self::Enabled { num_segments } = self else {
+            return None;
+        };
+        if num_segments == 0 || num_segments > LMHEAD_MAX_SEGMENTS {
+            return None;
+        }
+        let seg_elems = (num_segments as usize).saturating_mul(NVFP4_GROUP_SIZE);
+        if hidden == 0 || !hidden.is_multiple_of(seg_elems) {
+            return None;
+        }
+        Some(num_segments)
+    }
+}
+
+/// Align `vocab` up to [`LMHEAD_SOA_STRIDE_ALIGN`] (`4` `__half`s = `8 B` `uint2`) for coalesced
+/// Structure-of-Arrays `[S, V_stride]` segment error tables.
+///
+/// # Errors
+/// Fails closed if `vocab == 0`, `vocab >= WITNESS_FAIL_CLOSED_BIT`, or alignment overflows.
+pub fn align_segmented_soa_stride(vocab: usize) -> Result<usize> {
+    ensure!(vocab > 0, "segmented SoA stride: vocab must be > 0");
+    ensure!(
+        vocab < WITNESS_FAIL_CLOSED_BIT as usize,
+        "segmented SoA stride: vocab={vocab} must be < WITNESS_FAIL_CLOSED_BIT"
+    );
+    let aligned = vocab
+        .checked_add(LMHEAD_SOA_STRIDE_ALIGN - 1)
+        .map(|v| v & !(LMHEAD_SOA_STRIDE_ALIGN - 1))
+        .context("segmented SoA stride: alignment overflow")?;
+    ensure!(
+        u32::try_from(aligned).is_ok(),
+        "segmented SoA stride: aligned={aligned} exceeds u32::MAX"
+    );
+    Ok(aligned)
+}
+
+/// Compute directed-rounding upward Structure-of-Arrays `[num_segments, v_stride]` segment error
+/// L2 norms `out[s * v_stride + v] >= ||w_{v,s}^BF16 - w_{v,s}^P0||_2`.
+///
+/// By Cauchy-Schwarz across segments:
+/// `sum_{s=0}^{S-1} ||e_{v,s}||_2 * ||h_s||_2 <= ||e_v||_2 * ||h||_2`
+/// giving a strictly tighter sound upper bound whenever hidden activations exhibit channel outliers
+/// (paired with `extra_logit_ulp_upper >= sound_fp32_dot_ulp_upper(...)` for greedy argmax).
+///
+/// # Errors
+/// Fails closed if `num_segments` is outside `1..=16`, `hidden` is not divisible by
+/// `num_segments * 16`, or `matrix`/`bf16_bits` dimensions mismatch.
+pub fn compute_voronoi_segmented_err_l2_upper_soa(
+    bf16_bits: &[u16],
+    matrix: &VoronoiProgressiveBf16Matrix,
+    num_segments: usize,
+) -> Result<(usize, Vec<f32>)> {
+    ensure!(
+        (1..=LMHEAD_MAX_SEGMENTS as usize).contains(&num_segments),
+        "segmented row err: num_segments={num_segments} must be in 1..={LMHEAD_MAX_SEGMENTS}"
+    );
+    let (vocab_u32, hidden_u32) = validate_voronoi_matrix_structure(matrix)?;
+    let vocab = vocab_u32 as usize;
+    let hidden = hidden_u32 as usize;
+    let groups_per_row = hidden / NVFP4_GROUP_SIZE;
+    ensure!(
+        groups_per_row.is_multiple_of(num_segments),
+        "segmented row err: hidden={hidden} ({groups_per_row} NVFP4 groups) must be divisible by num_segments={num_segments}"
+    );
+    let expected_elems = vocab
+        .checked_mul(hidden)
+        .context("segmented row err: vocab * hidden overflow")?;
+    ensure!(
+        bf16_bits.len() == expected_elems,
+        "segmented row err: bf16_bits len {} != expected {}",
+        bf16_bits.len(),
+        expected_elems
+    );
+
+    let v_stride = align_segmented_soa_stride(vocab)?;
+    let total_soa = num_segments
+        .checked_mul(v_stride)
+        .context("segmented row err: num_segments * v_stride overflow")?;
+    let mut out = vec![0.0_f32; total_soa];
+    let groups_per_seg = groups_per_row / num_segments;
+    let packed_row_stride = hidden / 2;
+    let scale2_f32 = matrix.scale2;
+    let scale2_d = f64::from(scale2_f32);
+    let scale2_ok = scale2_f32.is_finite() && scale2_f32 >= 0.0;
+
+    for r in 0..vocab {
+        let row_bits = &bf16_bits[r * hidden..(r + 1) * hidden];
+        let row_packed = &matrix.w_packed[r * packed_row_stride..(r + 1) * packed_row_stride];
+        let row_scales = &matrix.block_scales[r * groups_per_row..(r + 1) * groups_per_row];
+
+        for s in 0..num_segments {
+            let mut sum_sq_up = 0.0_f64;
+            let mut overflow_or_nonfinite = !scale2_ok;
+            let g_start = s * groups_per_seg;
+            let g_end = g_start + groups_per_seg;
+
+            'seg_loop: for g in g_start..g_end {
+                if overflow_or_nonfinite {
+                    break 'seg_loop;
+                }
+                let sb_f32 = ue4m3_to_f32(row_scales[g]);
+                let sb_d = f64::from(sb_f32);
+                let Ok(eff_lo) = mul_down(sb_d, scale2_d) else {
+                    overflow_or_nonfinite = true;
+                    break 'seg_loop;
+                };
+                let Ok(eff_hi) = mul_up(sb_d, scale2_d) else {
+                    overflow_or_nonfinite = true;
+                    break 'seg_loop;
+                };
+                let scale_f32 = sb_f32 * scale2_f32;
+                if !scale_f32.is_finite() {
+                    overflow_or_nonfinite = true;
+                    break 'seg_loop;
+                }
+
+                let g_packed = &row_packed[g * 8..(g + 1) * 8];
+                let g_bits = &row_bits[g * NVFP4_GROUP_SIZE..(g + 1) * NVFP4_GROUP_SIZE];
+
+                for (j, &packed_byte) in g_packed.iter().enumerate() {
+                    let nibs = [packed_byte & 0x0F, (packed_byte >> 4) & 0x0F];
+                    for (slot, &nib) in nibs.iter().enumerate() {
+                        let w_exact = bf16_bits_to_f32(g_bits[2 * j + slot]);
+                        if !w_exact.is_finite() {
+                            overflow_or_nonfinite = true;
+                            break 'seg_loop;
+                        }
+                        let q_f32 = e2m1_to_f32(nib);
+                        let w_p0_f32 = q_f32 * scale_f32;
+                        if !w_p0_f32.is_finite() {
+                            overflow_or_nonfinite = true;
+                            break 'seg_loop;
+                        }
+                        let q_d = f64::from(q_f32);
+                        let (p_lo, p_hi) = if q_d >= 0.0 {
+                            match (mul_down(q_d, eff_lo), mul_up(q_d, eff_hi)) {
+                                (Ok(lo), Ok(hi)) => (lo, hi),
+                                _ => {
+                                    overflow_or_nonfinite = true;
+                                    break 'seg_loop;
+                                }
+                            }
+                        } else {
+                            match (mul_down(q_d, eff_hi), mul_up(q_d, eff_lo)) {
+                                (Ok(lo), Ok(hi)) => (lo, hi),
+                                _ => {
+                                    overflow_or_nonfinite = true;
+                                    break 'seg_loop;
+                                }
+                            }
+                        };
+                        let w_exact_d = f64::from(w_exact);
+                        let (Ok(d_f32), Ok(d_lo), Ok(d_hi)) = (
+                            abs_diff_up(w_exact_d, f64::from(w_p0_f32)),
+                            abs_diff_up(w_exact_d, p_lo),
+                            abs_diff_up(w_exact_d, p_hi),
+                        ) else {
+                            overflow_or_nonfinite = true;
+                            break 'seg_loop;
+                        };
+                        let d_up = d_f32.max(d_lo).max(d_hi);
+                        let Ok(sq_up) = mul_up(d_up, d_up) else {
+                            overflow_or_nonfinite = true;
+                            break 'seg_loop;
+                        };
+                        let Ok(next_sum) = add_up(sum_sq_up, sq_up) else {
+                            overflow_or_nonfinite = true;
+                            break 'seg_loop;
+                        };
+                        sum_sq_up = next_sum;
+                    }
+                }
+            }
+
+            let bound = if overflow_or_nonfinite {
+                f32::INFINITY
+            } else {
+                match sqrt_up(sum_sq_up) {
+                    Ok(root_up) => f64_to_f32_ru(root_up),
+                    Err(_) => f32::INFINITY,
+                }
+            };
+            out[s * v_stride + r] = bound;
+        }
+    }
+
+    Ok((v_stride, out))
+}
+
+/// Compute directed-rounding upward per-segment L2 norms `out[s] >= ||h_s||_2` on a BF16 vector.
+///
+/// # Errors
+/// Fails closed if `num_segments` is outside `1..=16`, `bf16_bits.is_empty()`, or `bf16_bits.len()`
+/// is not divisible by `num_segments`.
+pub fn compute_bf16_vec_segmented_l2_norm_upper(
+    bf16_bits: &[u16],
+    num_segments: usize,
+) -> Result<Vec<f32>> {
+    ensure!(
+        (1..=LMHEAD_MAX_SEGMENTS as usize).contains(&num_segments),
+        "segmented hidden norm: num_segments={num_segments} must be in 1..={LMHEAD_MAX_SEGMENTS}"
+    );
+    ensure!(
+        !bf16_bits.is_empty() && bf16_bits.len().is_multiple_of(num_segments),
+        "segmented hidden norm: len={} must be non-zero and divisible by num_segments={num_segments}",
+        bf16_bits.len()
+    );
+    let seg_len = bf16_bits.len() / num_segments;
+    let mut out = Vec::with_capacity(num_segments);
+    for s in 0..num_segments {
+        out.push(compute_bf16_vec_l2_norm_upper(
+            &bf16_bits[s * seg_len..(s + 1) * seg_len],
+        ));
+    }
+    Ok(out)
+}
+
+/// Exact directed-rounding upward segmented Cauchy-Schwarz dot-product error bound:
+/// `sum_up_{s=0}^{S-1} mul_up(seg_err_l2[s], h_seg_l2[s])`.
+///
+/// Returns `f32::INFINITY` (fail-closed) on any non-finite or negative norm or FP64 overflow.
+///
+/// # Errors
+/// Fails closed if slices are empty, length-mismatched, or exceed [`LMHEAD_MAX_SEGMENTS`].
+pub fn segmented_cauchy_schwarz_bound_upper(seg_err_l2: &[f32], h_seg_l2: &[f32]) -> Result<f32> {
+    ensure!(
+        !seg_err_l2.is_empty()
+            && seg_err_l2.len() == h_seg_l2.len()
+            && seg_err_l2.len() <= LMHEAD_MAX_SEGMENTS as usize,
+        "segmented Cauchy-Schwarz: invalid segment slice lengths ({}, {})",
+        seg_err_l2.len(),
+        h_seg_l2.len()
+    );
+    let mut total_up = 0.0_f64;
+    for (&e, &h) in seg_err_l2.iter().zip(h_seg_l2.iter()) {
+        if !e.is_finite() || e < 0.0 || !h.is_finite() || h < 0.0 {
+            return Ok(f32::INFINITY);
+        }
+        let Ok(prod_up) = mul_up(f64::from(e), f64::from(h)) else {
+            return Ok(f32::INFINITY);
+        };
+        let Ok(next_up) = add_up(total_up, prod_up) else {
+            return Ok(f32::INFINITY);
+        };
+        total_up = next_up;
+    }
+    Ok(f64_to_f32_ru(total_up))
 }
 
 // ── Pure Witness Counter Classification & Outcome Types ─────────────────────
@@ -649,6 +1004,10 @@ fn validate_voronoi_dims(vocab: usize, hidden: usize) -> Result<(u32, u32)> {
         .checked_mul(hidden)
         .context("voronoi_lm_head: vocab * hidden overflows usize")?;
     let vocab_u32 = u32::try_from(vocab).context("voronoi_lm_head: vocab exceeds u32::MAX")?;
+    ensure!(
+        vocab_u32 < WITNESS_FAIL_CLOSED_BIT,
+        "voronoi_lm_head: vocab {vocab_u32} must be < WITNESS_FAIL_CLOSED_BIT (0x{WITNESS_FAIL_CLOSED_BIT:08x})"
+    );
     let hidden_u32 = u32::try_from(hidden).context("voronoi_lm_head: hidden exceeds u32::MAX")?;
     Ok((vocab_u32, hidden_u32))
 }
@@ -673,6 +1032,17 @@ fn validate_voronoi_matrix_structure(matrix: &VoronoiProgressiveBf16Matrix) -> R
         "voronoi_lm_head: block_scales length {} != expected {expected_scales}",
         matrix.block_scales.len()
     );
+    if let Some((idx, &sb)) = matrix
+        .block_scales
+        .iter()
+        .enumerate()
+        .find(|&(_, &sb)| sb >= 0x7F)
+    {
+        anyhow::bail!(
+            "voronoi_lm_head: block_scales[{idx}]=0x{sb:02x} must be a non-negative finite E4M3 byte in 0x00..=0x7E \
+             (signed __nv_fp8_e4m3 in w4a16_gemv_logits decodes 0x7F/0xFF as NaN and 0x80..=0xFE as negative)"
+        );
+    }
     ensure!(
         matrix.scale2.is_finite() && matrix.scale2 >= 0.0,
         "voronoi_lm_head: scale2={} must be finite and non-negative",
@@ -1400,6 +1770,159 @@ pub fn launch_lmhead_collect_witness_set_fp32(
         .arg_u32(vocab)
         .arg_u32(top_token)
         .arg_f32(hidden_norm_l2_upper)
+        .arg_f32(hidden_drift_l2_upper)
+        .arg_f32(extra_logit_ulp_upper)
+        .arg_u32(max_witnesses)
+        .arg_ptr(out_witness_ids)
+        .arg_ptr(out_witness_count)
+        .launch(stream)
+}
+
+/// Kernel 4: Launch `lmhead_compute_hidden_seg_l2_upper_bf16`.
+///
+/// Computes directed-rounding upward `[num_segments]` `f32` L2 norms of `hidden_bf16` directly on
+/// GPU with zero host sync (100% CUDA-graph capturable).
+///
+/// Grid: `(1, 1, 1)`  Block: `(num_segments * 32, 1, 1)`  Shared mem: `0 B`.
+///
+/// # Errors
+/// Fails closed before launch on null handle, null/misaligned pointers, `hidden == 0`,
+/// `num_segments` outside `1..=16`, or `hidden % num_segments != 0`.
+pub fn launch_lmhead_compute_hidden_seg_l2_upper_bf16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    hidden_bf16: DevicePtr,
+    out_seg_l2_upper: DevicePtr,
+    hidden: u32,
+    num_segments: u32,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        kernel.0 != 0,
+        "{LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL} requires a non-zero kernel handle"
+    );
+    ensure!(
+        !hidden_bf16.is_null() && hidden_bf16.0.is_multiple_of(2),
+        "{LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL}: hidden_bf16 must be non-null and 2-byte aligned"
+    );
+    ensure!(
+        !out_seg_l2_upper.is_null() && out_seg_l2_upper.0.is_multiple_of(4),
+        "{LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL}: out_seg_l2_upper must be non-null and 4-byte aligned"
+    );
+    ensure!(
+        (1..=LMHEAD_MAX_SEGMENTS).contains(&num_segments),
+        "{LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL}: num_segments={num_segments} must be in 1..={LMHEAD_MAX_SEGMENTS}"
+    );
+    ensure!(
+        hidden > 0 && hidden.is_multiple_of(num_segments),
+        "{LMHEAD_COMPUTE_HIDDEN_SEG_L2_KERNEL}: hidden={hidden} must be > 0 and divisible by num_segments={num_segments}"
+    );
+
+    KernelLaunch::new(gpu, kernel)
+        .grid([1, 1, 1])
+        .block([num_segments * VORONOI_WARP_THREADS, 1, 1])
+        .arg_ptr(hidden_bf16)
+        .arg_ptr(out_seg_l2_upper)
+        .arg_u32(hidden)
+        .arg_u32(num_segments)
+        .launch(stream)
+}
+
+/// Kernel 5: Launch `lmhead_collect_witness_set_segmented_soa_fp32`.
+///
+/// Caller MUST zero-initialize `*out_witness_count = 0` on `stream` before launching.
+///
+/// Grid: `(ceil(vocab / 1024), 1, 1)`  Block: `(256, 1, 1)`  Shared mem: `0 B` dynamic (`192 B` static).
+///
+/// # Errors
+/// Fails closed before launch on null handle, invalid dimensions/stride/segments/`top_token`,
+/// null/misaligned required pointers, or negative/non-finite scalar bounds.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_lmhead_collect_witness_set_segmented_soa_fp32(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    approx_logits: DevicePtr,
+    seg_err_l2_upper_soa: DevicePtr,
+    row_norm_l2_upper: DevicePtr,
+    hidden_seg_l2_upper: DevicePtr,
+    vocab: u32,
+    v_stride: u32,
+    num_segments: u32,
+    top_token: u32,
+    hidden_drift_l2_upper: f32,
+    extra_logit_ulp_upper: f32,
+    max_witnesses: u32,
+    out_witness_ids: DevicePtr,
+    out_witness_count: DevicePtr,
+    stream: u64,
+) -> Result<()> {
+    ensure!(
+        kernel.0 != 0,
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL} requires a non-zero kernel handle"
+    );
+    ensure!(
+        vocab > 0 && vocab < WITNESS_FAIL_CLOSED_BIT,
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: vocab={vocab} must be in 1..WITNESS_FAIL_CLOSED_BIT"
+    );
+    ensure!(
+        v_stride >= vocab && v_stride.is_multiple_of(LMHEAD_SOA_STRIDE_ALIGN as u32),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: v_stride={v_stride} must be >= vocab={vocab} and divisible by {LMHEAD_SOA_STRIDE_ALIGN}"
+    );
+    ensure!(
+        (1..=LMHEAD_MAX_SEGMENTS).contains(&num_segments),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: num_segments={num_segments} must be in 1..={LMHEAD_MAX_SEGMENTS}"
+    );
+    ensure!(
+        top_token < vocab,
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: top_token={top_token} out of bounds for vocab={vocab}"
+    );
+    ensure!(
+        !approx_logits.is_null() && approx_logits.0.is_multiple_of(4),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: approx_logits must be non-null and 4-byte aligned"
+    );
+    ensure!(
+        !seg_err_l2_upper_soa.is_null() && seg_err_l2_upper_soa.0.is_multiple_of(2),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: seg_err_l2_upper_soa must be non-null and 2-byte aligned"
+    );
+    ensure!(
+        !hidden_seg_l2_upper.is_null() && hidden_seg_l2_upper.0.is_multiple_of(4),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: hidden_seg_l2_upper must be non-null and 4-byte aligned"
+    );
+    ensure!(
+        !out_witness_count.is_null() && out_witness_count.0.is_multiple_of(4),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: out_witness_count must be non-null and 4-byte aligned"
+    );
+    ensure!(
+        max_witnesses == 0 || (!out_witness_ids.is_null() && out_witness_ids.0.is_multiple_of(4)),
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: out_witness_ids must be non-null and 4-byte aligned for max_witnesses={max_witnesses}"
+    );
+    ensure!(
+        hidden_drift_l2_upper.is_finite() && hidden_drift_l2_upper >= 0.0,
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: hidden_drift_l2_upper={hidden_drift_l2_upper} must be finite and >= 0"
+    );
+    ensure!(
+        extra_logit_ulp_upper.is_finite() && extra_logit_ulp_upper > 0.0,
+        "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: extra_logit_ulp_upper={extra_logit_ulp_upper} must be finite and > 0 (pass sound_fp32_dot_ulp_upper(...))"
+    );
+    if hidden_drift_l2_upper > 0.0 {
+        ensure!(
+            !row_norm_l2_upper.is_null() && row_norm_l2_upper.0.is_multiple_of(2),
+            "{LMHEAD_COLLECT_WITNESS_SEGMENTED_SOA_KERNEL}: row_norm_l2_upper must be non-null and 2-byte aligned when hidden_drift_l2_upper > 0"
+        );
+    }
+
+    let grid_x = div_ceil(vocab, WITNESS_COLLECT_TOKENS_PER_CTA);
+    KernelLaunch::new(gpu, kernel)
+        .grid([grid_x, 1, 1])
+        .block([WITNESS_COLLECT_BLOCK_THREADS, 1, 1])
+        .arg_ptr(approx_logits)
+        .arg_ptr(seg_err_l2_upper_soa)
+        .arg_ptr(row_norm_l2_upper)
+        .arg_ptr(hidden_seg_l2_upper)
+        .arg_u32(vocab)
+        .arg_u32(v_stride)
+        .arg_u32(num_segments)
+        .arg_u32(top_token)
         .arg_f32(hidden_drift_l2_upper)
         .arg_f32(extra_logit_ulp_upper)
         .arg_u32(max_witnesses)
@@ -3017,6 +3540,30 @@ mod tests {
         assert!(cu.contains("const __half* __restrict__ row_norm_l2_upper"));
     }
 
+    #[test]
+    fn voronoi_matrix_rejects_signed_or_nan_fp8_block_scales_v4() {
+        let vocab = 4_usize;
+        let hidden = 32_usize;
+        let bf16_bits = deterministic_bf16_bits(vocab * hidden, 0x7040_0001, 0.5);
+        let valid = VoronoiProgressiveBf16Matrix::encode_bf16(&bf16_bits, vocab, hidden)
+            .expect("encode valid voronoi matrix");
+        assert!(validate_voronoi_matrix_structure(&valid).is_ok());
+
+        for bad_scale in [0x7F_u8, 0x80_u8, 0xC4_u8, 0xFE_u8, 0xFF_u8] {
+            let mut tampered = valid.clone();
+            tampered.block_scales[0] = bad_scale;
+            assert!(
+                validate_voronoi_matrix_structure(&tampered).is_err(),
+                "V4: block_scale=0x{bad_scale:02x} must be rejected because w4a16_gemv_logits decodes signed __nv_fp8_e4m3"
+            );
+        }
+
+        // Max finite positive UE4M3 (0x7E = 448.0) remains accepted.
+        let mut max_ok = valid;
+        max_ok.block_scales[0] = 0x7E;
+        assert!(validate_voronoi_matrix_structure(&max_ok).is_ok());
+    }
+
     /// Live GB10 (`sm_121a`) hardware parity test verifying bit-exact Voronoi dequant,
     /// selective Plane-1 GEMV, Plane-0 + witness certification, argmax flip recovery,
     /// overflow fail-closed, and NaN anomaly fail-closed on real CUDA silicon.
@@ -3289,5 +3836,331 @@ mod tests {
         gpu.free(argmax_dev).expect("free argmax");
         gpu.free(logits_dev).expect("free logits");
         gpu.free(hidden_dev).expect("free hidden");
+    }
+
+    #[test]
+    fn segmented_l2_policy_parsing_and_divisibility_fail_closed() {
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("FALSE")] {
+            assert_eq!(
+                SegmentedL2LmHeadPolicy::parse_optional(raw).unwrap(),
+                SegmentedL2LmHeadPolicy::Disabled
+            );
+        }
+        for raw in [Some("1"), Some("on"), Some("TRUE")] {
+            assert_eq!(
+                SegmentedL2LmHeadPolicy::parse_optional(raw).unwrap(),
+                SegmentedL2LmHeadPolicy::Enabled { num_segments: 8 }
+            );
+        }
+        assert_eq!(
+            SegmentedL2LmHeadPolicy::parse_optional(Some("16")).unwrap(),
+            SegmentedL2LmHeadPolicy::Enabled { num_segments: 16 }
+        );
+        for bad in ["17", "32", "-1", "8/8", "bogus"] {
+            assert!(
+                SegmentedL2LmHeadPolicy::parse_optional(Some(bad)).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
+
+        // Qwen4-35B-A3B H=2048 divides cleanly by 8*16=128 and 16*16=256.
+        let p8 = SegmentedL2LmHeadPolicy::Enabled { num_segments: 8 };
+        assert_eq!(p8.active_segments_for_hidden(2048), Some(8));
+        assert_eq!(p8.active_segments_for_hidden(2560), Some(8));
+        assert_eq!(p8.active_segments_for_hidden(192), None); // 192 % 128 != 0
+        assert_eq!(
+            SegmentedL2LmHeadPolicy::Disabled.active_segments_for_hidden(2048),
+            None
+        );
+    }
+
+    #[test]
+    fn segmented_l2_cauchy_schwarz_is_0ulp_sound_and_strictly_tighter_on_outliers() {
+        let vocab = 13_usize; // deliberately non-multiple of 4 to verify SoA stride alignment
+        let hidden = 256_usize; // 16 NVFP4 groups -> 8 segments of 2 groups (32 dims)
+        let num_segments = 8_usize;
+
+        // Construct deterministic weights where quantization error lives mostly in segments 4..7,
+        // while the hidden activation has a sharp outlier spike concentrated in segment 0.
+        let mut w_bits = vec![0_u16; vocab * hidden];
+        for r in 0..vocab {
+            for c in 0..hidden {
+                let seg = c / 32;
+                let base = if seg < 4 {
+                    // Low-magnitude smooth weights in segments 0..3
+                    ((r * 7 + c * 3) % 19) as f32 * 0.01 - 0.09
+                } else {
+                    // Wide dynamic range in segments 4..7 creating larger NVFP4 residual error
+                    let sgn = if (r + c) % 2 == 0 { 1.0 } else { -1.0 };
+                    sgn * (0.15 + (((r * 13 + c * 5) % 29) as f32) * 0.09)
+                };
+                w_bits[r * hidden + c] = f32_to_bf16_rne(base);
+            }
+        }
+        let matrix = VoronoiProgressiveBf16Matrix::encode_bf16(&w_bits, vocab, hidden)
+            .expect("encode Voronoi matrix");
+
+        let global_err =
+            compute_voronoi_row_err_l2_upper(&w_bits, &matrix).expect("global row err");
+        let (v_stride, seg_soa) =
+            compute_voronoi_segmented_err_l2_upper_soa(&w_bits, &matrix, num_segments)
+                .expect("segmented SoA err");
+        assert_eq!(v_stride, 16); // align_up(13, 4)
+        assert_eq!(seg_soa.len(), num_segments * v_stride);
+        // Padding columns (13..16) are strictly 0.0
+        for s in 0..num_segments {
+            for pad_v in vocab..v_stride {
+                assert_eq!(seg_soa[s * v_stride + pad_v], 0.0);
+            }
+        }
+
+        // Outlier hidden activation: huge energy in segment 0, tiny elsewhere.
+        let mut h_bits = vec![0_u16; hidden];
+        for c in 0..hidden {
+            let v = if c < 32 {
+                if c % 2 == 0 { 12.0 } else { -11.5 }
+            } else {
+                0.02 * if c % 3 == 0 { 1.0 } else { -1.0 }
+            };
+            h_bits[c] = f32_to_bf16_rne(v);
+        }
+        let h_global = compute_bf16_vec_l2_norm_upper(&h_bits);
+        let h_segs =
+            compute_bf16_vec_segmented_l2_norm_upper(&h_bits, num_segments).expect("h seg norms");
+
+        // Verify mathematical soundness (no false pruning in exact arithmetic) AND strict tightening.
+        let mut tighter_rows = 0usize;
+        let groups_per_row = hidden / NVFP4_GROUP_SIZE;
+        let packed_stride = hidden / 2;
+        for r in 0..vocab {
+            let mut exact_dot = 0.0_f64;
+            let mut p0_dot = 0.0_f64;
+            for g in 0..groups_per_row {
+                let sb = ue4m3_to_f32(matrix.block_scales[r * groups_per_row + g]);
+                let scale = f64::from(sb) * f64::from(matrix.scale2);
+                for j in 0..8 {
+                    let b = matrix.w_packed[r * packed_stride + g * 8 + j];
+                    for (slot, nib) in [b & 0x0F, (b >> 4) & 0x0F].into_iter().enumerate() {
+                        let c = g * NVFP4_GROUP_SIZE + 2 * j + slot;
+                        let h_val = f64::from(bf16_bits_to_f32(h_bits[c]));
+                        let w_ex = f64::from(bf16_bits_to_f32(w_bits[r * hidden + c]));
+                        let w_p0 = f64::from(e2m1_to_f32(nib)) * scale;
+                        exact_dot += w_ex * h_val;
+                        p0_dot += w_p0 * h_val;
+                    }
+                }
+            }
+            let true_err = (exact_dot - p0_dot).abs();
+            let row_segs: Vec<f32> = (0..num_segments)
+                .map(|s| seg_soa[s * v_stride + r])
+                .collect();
+            let seg_bound =
+                segmented_cauchy_schwarz_bound_upper(&row_segs, &h_segs).expect("seg bound");
+            let glob_bound = global_err[r] * h_global;
+
+            assert!(
+                f64::from(seg_bound) >= true_err,
+                "row {r}: segmented bound {seg_bound} < true_err {true_err} (unsound!)"
+            );
+            assert!(
+                seg_bound <= glob_bound * 1.0001,
+                "row {r}: segmented bound {seg_bound} exceeded global bound {glob_bound}"
+            );
+            if seg_bound < glob_bound * 0.5 {
+                tighter_rows += 1;
+            }
+        }
+        assert_eq!(
+            tighter_rows, vocab,
+            "expected segmented L2 bound to be >2x tighter on every row under outlier h"
+        );
+    }
+
+    #[test]
+    fn segmented_l2_kernel_launchers_verify_abi_and_fail_closed() {
+        let gpu = RecordingMockGpu::new();
+        let seg_h_k = KernelHandle(401);
+        let seg_w_k = KernelHandle(402);
+
+        // 1. Hidden segmented L2 norm launcher ABI + validation.
+        launch_lmhead_compute_hidden_seg_l2_upper_bf16(
+            &gpu,
+            seg_h_k,
+            DevicePtr(0x1000),
+            DevicePtr(0x2000),
+            2048,
+            8,
+            7,
+        )
+        .expect("valid seg hidden norm launch");
+        assert!(
+            launch_lmhead_compute_hidden_seg_l2_upper_bf16(
+                &gpu,
+                seg_h_k,
+                DevicePtr(0x1000),
+                DevicePtr(0x2000),
+                2048,
+                0,
+                7,
+            )
+            .is_err()
+        );
+        assert!(
+            launch_lmhead_compute_hidden_seg_l2_upper_bf16(
+                &gpu,
+                seg_h_k,
+                DevicePtr(0x1000),
+                DevicePtr(0x2000),
+                2048,
+                17,
+                7,
+            )
+            .is_err()
+        );
+        assert!(
+            launch_lmhead_compute_hidden_seg_l2_upper_bf16(
+                &gpu,
+                seg_h_k,
+                DevicePtr(0x1001),
+                DevicePtr(0x2000),
+                2048,
+                8,
+                7,
+            )
+            .is_err()
+        );
+
+        // 2. Segmented SoA witness collector ABI + validation.
+        launch_lmhead_collect_witness_set_segmented_soa_fp32(
+            &gpu,
+            seg_w_k,
+            DevicePtr(0x3000),
+            DevicePtr(0x4000),
+            DevicePtr::NULL,
+            DevicePtr(0x5000),
+            248_320,
+            248_320,
+            8,
+            42,
+            0.0,
+            1e-4,
+            256,
+            DevicePtr(0x6000),
+            DevicePtr(0x7000),
+            7,
+        )
+        .expect("valid seg witness launch");
+        // Reject v_stride < vocab, unaligned v_stride, extra_logit_ulp_upper == 0.0, drift without row_norm.
+        assert!(
+            launch_lmhead_collect_witness_set_segmented_soa_fp32(
+                &gpu,
+                seg_w_k,
+                DevicePtr(0x3000),
+                DevicePtr(0x4000),
+                DevicePtr::NULL,
+                DevicePtr(0x5000),
+                248_320,
+                248_320,
+                8,
+                42,
+                0.0,
+                0.0,
+                256,
+                DevicePtr(0x6000),
+                DevicePtr(0x7000),
+                7,
+            )
+            .is_err(),
+            "segmented witness launcher must reject extra_logit_ulp_upper == 0.0"
+        );
+        assert!(
+            launch_lmhead_collect_witness_set_segmented_soa_fp32(
+                &gpu,
+                seg_w_k,
+                DevicePtr(0x3000),
+                DevicePtr(0x4000),
+                DevicePtr::NULL,
+                DevicePtr(0x5000),
+                1001,
+                1000,
+                8,
+                42,
+                0.0,
+                1e-4,
+                256,
+                DevicePtr(0x6000),
+                DevicePtr(0x7000),
+                7,
+            )
+            .is_err()
+        );
+        assert!(
+            launch_lmhead_collect_witness_set_segmented_soa_fp32(
+                &gpu,
+                seg_w_k,
+                DevicePtr(0x3000),
+                DevicePtr(0x4000),
+                DevicePtr::NULL,
+                DevicePtr(0x5000),
+                1001,
+                1002,
+                8,
+                42,
+                0.0,
+                1e-4,
+                256,
+                DevicePtr(0x6000),
+                DevicePtr(0x7000),
+                7,
+            )
+            .is_err()
+        );
+        assert!(
+            launch_lmhead_collect_witness_set_segmented_soa_fp32(
+                &gpu,
+                seg_w_k,
+                DevicePtr(0x3000),
+                DevicePtr(0x4000),
+                DevicePtr::NULL,
+                DevicePtr(0x5000),
+                248_320,
+                248_320,
+                8,
+                42,
+                0.01,
+                1e-4,
+                256,
+                DevicePtr(0x6000),
+                DevicePtr(0x7000),
+                7,
+            )
+            .is_err()
+        );
+
+        let launches = gpu.recorded_launches();
+        assert_eq!(launches.len(), 2);
+        assert_eq!(launches[0].func, seg_h_k.0);
+        assert_eq!(launches[0].grid, [1, 1, 1]);
+        assert_eq!(launches[0].block, [8 * 32, 1, 1]);
+        assert_eq!(launches[0].args.len(), 4);
+        assert_eq!(launches[1].func, seg_w_k.0);
+        assert_eq!(launches[1].grid, [248_320_u32.div_ceil(1024), 1, 1]);
+        assert_eq!(launches[1].block, [256, 1, 1]);
+        assert_eq!(launches[1].args.len(), 13);
+
+        // 3. Reject signed/NaN FP8 block scales (0xC0 / 0x7F) and short slices in segmented builder (#0364 C).
+        let w_bits = vec![f32_to_bf16_rne(0.25); 4 * 128];
+        let mut bad_matrix = VoronoiProgressiveBf16Matrix::encode_bf16(&w_bits, 4, 128).unwrap();
+        bad_matrix.block_scales[0] = 0xC0;
+        assert!(
+            compute_voronoi_segmented_err_l2_upper_soa(&w_bits, &bad_matrix, 8).is_err(),
+            "segmented builder must reject signed FP8 scale 0xC0"
+        );
+        bad_matrix.block_scales[0] = 0x01;
+        bad_matrix.w_packed.pop();
+        assert!(
+            compute_voronoi_segmented_err_l2_upper_soa(&w_bits, &bad_matrix, 8).is_err(),
+            "segmented builder must reject truncated w_packed without panicking"
+        );
     }
 }

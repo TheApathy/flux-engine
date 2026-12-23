@@ -677,11 +677,7 @@ fn preflight_reserve_dsv41(
         "DeepSeek-V4.1 --max-batch-size {} is outside 1..={max_batch}",
         args.max_batch_size
     );
-    let max_chunk = std::env::var("ATLAS_DSV41_CHUNK")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|&v| v > 0)
-        .unwrap_or(512);
+    let max_chunk = spark_model::factory::dsv41_chunk()?;
     let per_seq_bytes = dsv41_per_seq_state_bytes(args.max_seq_len, max_chunk)?;
     let dsv41_seq_state_bytes = checked_preflight_mul(
         args.max_batch_size,

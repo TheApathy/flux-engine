@@ -36,6 +36,177 @@ use crate::weight_map::QuantizedWeight;
 /// Primary selector gating native cuBLASLt NVFP4 dense projections.
 pub(crate) const NVFP4_SELECTOR: &str = "ATLAS_QWEN4_FAST_PROJ_NVFP4";
 
+/// Opt-in selector gating interior-layer NVFP4 GDN `QKVZ` prefill on full chunks while keeping
+/// the first `first_keep_fp8` and last `last_keep_fp8` layers on FP8 (default OFF).
+///
+/// Accepted tokens:
+/// - absent / `""` / `"0"` / `"off"` / `"false"` -> [`InteriorQkvzNvfp4Policy::Disabled`]
+/// - `"1"` / `"on"` / `"true"` / `"8/8"` -> protect first 8 & last 8 layers (`min_rows = 256`)
+/// - `"<first>/<last>"` (e.g. `"8/8"`, `"6/6"`) -> custom edge protection (`min_rows = 256`)
+/// - `"<first>/<last>:<min_rows>"` (e.g. `"8/8:512"`) -> custom edge protection + chunk floor
+///
+/// Any malformed token fails closed on the first prefill.
+pub(crate) const INTERIOR_QKVZ_NVFP4_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4";
+
+/// Default protected leading and trailing FP8 layer count for `W8-1` (`8/8` on 40-layer Qwen4-35B-A3B).
+pub(crate) const DEFAULT_INTERIOR_QKVZ_EDGE_LAYERS: usize = 8;
+
+/// Default minimum prefill chunk size (rows) for interior `8/8` NVFP4 GDN `QKVZ`.
+pub(crate) const DEFAULT_INTERIOR_QKVZ_MIN_ROWS: usize = 256;
+
+/// Opt-in policy for interior-layer NVFP4 GDN `QKVZ` prefill (keeping edge layers on FP8).
+///
+/// # Chunking / prefix-cache caveat
+/// Because admission requires `rows >= min_rows` (default `256`), a prompt split into a full
+/// chunk plus a short tail (e.g. `8192 + 100` rows) runs NVFP4 on the full chunk and FP8 on
+/// the `< min_rows` tail. Outputs can therefore differ slightly across chunk or prefix-cache
+/// boundaries (`ATLAS_DETERMINISTIC_BATCH=1` disables this policy automatically).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(crate) enum InteriorQkvzNvfp4Policy {
+    /// Disabled (default): preserve exact existing FP8 / global-NVFP4 behavior.
+    #[default]
+    Disabled,
+    /// Enable native Blackwell NVFP4 GDN `QKVZ` on full prefill chunks (`rows >= min_rows`)
+    /// strictly for interior layers `layer_idx in first_keep_fp8..(num_hidden_layers - last_keep_fp8)`.
+    Interior {
+        first_keep_fp8: usize,
+        last_keep_fp8: usize,
+        min_rows: usize,
+    },
+}
+
+impl InteriorQkvzNvfp4Policy {
+    /// Pure eligibility predicate for one SSM prefill call.
+    ///
+    /// Fails closed (returns `false`) when disabled, `layer_idx` is unknown, `rows < min_rows`,
+    /// `first_keep_fp8 + last_keep_fp8 >= num_hidden_layers`, `layer_idx` lies in the protected
+    /// leading or trailing edge layers, or deterministic-batch / parity-check / LoRA is active.
+    #[inline]
+    #[must_use]
+    pub(crate) const fn admits_layer_and_rows(
+        self,
+        layer_idx: Option<usize>,
+        num_hidden_layers: usize,
+        rows: usize,
+        det_batch: crate::layers::deterministic_batch::DeterministicBatchPolicy,
+        check_active: bool,
+        lora_active: bool,
+    ) -> bool {
+        let Self::Interior {
+            first_keep_fp8,
+            last_keep_fp8,
+            min_rows,
+        } = self
+        else {
+            return false;
+        };
+        if det_batch.is_enabled() || check_active || lora_active || rows < min_rows {
+            return false;
+        }
+        let Some(layer) = layer_idx else {
+            return false;
+        };
+        if first_keep_fp8.saturating_add(last_keep_fp8) >= num_hidden_layers {
+            return false;
+        }
+        layer >= first_keep_fp8 && layer < num_hidden_layers - last_keep_fp8
+    }
+}
+
+/// Strictly parse [`INTERIOR_QKVZ_NVFP4_SELECTOR`] (fail-closed on any unrecognized token).
+pub(crate) fn parse_interior_qkvz_policy(raw: Option<&str>) -> Result<InteriorQkvzNvfp4Policy> {
+    let Some(raw) = raw else {
+        return Ok(InteriorQkvzNvfp4Policy::Disabled);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(InteriorQkvzNvfp4Policy::Disabled);
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    match lower.as_str() {
+        "0" | "off" | "false" => return Ok(InteriorQkvzNvfp4Policy::Disabled),
+        "1" | "on" | "true" => {
+            return Ok(InteriorQkvzNvfp4Policy::Interior {
+                first_keep_fp8: DEFAULT_INTERIOR_QKVZ_EDGE_LAYERS,
+                last_keep_fp8: DEFAULT_INTERIOR_QKVZ_EDGE_LAYERS,
+                min_rows: DEFAULT_INTERIOR_QKVZ_MIN_ROWS,
+            });
+        }
+        _ => {}
+    }
+
+    let (edges_str, min_rows) = match trimmed.split_once(':') {
+        Some((edges, min_str)) => {
+            if min_str.is_empty() || !min_str.bytes().all(|b| b.is_ascii_digit()) {
+                bail!(
+                    "{INTERIOR_QKVZ_NVFP4_SELECTOR}: invalid min_rows {min_str:?} in {raw:?} (expected positive integer)"
+                );
+            }
+            let parsed = min_str.parse::<usize>().map_err(|_| {
+                anyhow::anyhow!("{INTERIOR_QKVZ_NVFP4_SELECTOR}: min_rows overflow in {raw:?}")
+            })?;
+            if parsed == 0 {
+                bail!("{INTERIOR_QKVZ_NVFP4_SELECTOR}: min_rows must be >= 1 in {raw:?}");
+            }
+            (edges, parsed)
+        }
+        None => (trimmed, DEFAULT_INTERIOR_QKVZ_MIN_ROWS),
+    };
+
+    let Some((first_str, last_str)) = edges_str.split_once('/') else {
+        bail!(
+            "{INTERIOR_QKVZ_NVFP4_SELECTOR}: unknown value {raw:?} (expected 0/off, 1/on, or <first>/<last>[:<min_rows>])"
+        );
+    };
+    if first_str.is_empty()
+        || last_str.is_empty()
+        || !first_str.bytes().all(|b| b.is_ascii_digit())
+        || !last_str.bytes().all(|b| b.is_ascii_digit())
+    {
+        bail!(
+            "{INTERIOR_QKVZ_NVFP4_SELECTOR}: invalid edge counts in {raw:?} (expected <first>/<last>[:<min_rows>])"
+        );
+    }
+    let first_keep_fp8 = first_str.parse::<usize>().map_err(|_| {
+        anyhow::anyhow!("{INTERIOR_QKVZ_NVFP4_SELECTOR}: first_keep_fp8 overflow in {raw:?}")
+    })?;
+    let last_keep_fp8 = last_str.parse::<usize>().map_err(|_| {
+        anyhow::anyhow!("{INTERIOR_QKVZ_NVFP4_SELECTOR}: last_keep_fp8 overflow in {raw:?}")
+    })?;
+    Ok(InteriorQkvzNvfp4Policy::Interior {
+        first_keep_fp8,
+        last_keep_fp8,
+        min_rows,
+    })
+}
+
+/// Strictly parse an optional OS string for [`INTERIOR_QKVZ_NVFP4_SELECTOR`] (fail-closed on
+/// non-UTF-8 or any unrecognized token).
+pub(crate) fn parse_interior_qkvz_policy_os(
+    raw: Option<&std::ffi::OsStr>,
+) -> Result<InteriorQkvzNvfp4Policy> {
+    let Some(os_val) = raw else {
+        return Ok(InteriorQkvzNvfp4Policy::Disabled);
+    };
+    let Some(utf8) = os_val.to_str() else {
+        bail!("{INTERIOR_QKVZ_NVFP4_SELECTOR}: environment value must be valid UTF-8");
+    };
+    parse_interior_qkvz_policy(Some(utf8))
+}
+
+/// Process-wide parsed [`InteriorQkvzNvfp4Policy`]; malformed or non-UTF-8 values fail closed
+/// on first prefill.
+pub(crate) fn interior_qkvz_policy() -> Result<InteriorQkvzNvfp4Policy> {
+    static POLICY: OnceLock<std::result::Result<InteriorQkvzNvfp4Policy, String>> = OnceLock::new();
+    POLICY
+        .get_or_init(|| {
+            parse_interior_qkvz_policy_os(std::env::var_os(INTERIOR_QKVZ_NVFP4_SELECTOR).as_deref())
+                .map_err(|e| e.to_string())
+        })
+        .clone()
+        .map_err(anyhow::Error::msg)
+}
+
 /// Toggle for fused BA projection + GDN gate transform directly from pre-quantized
 /// NVFP4 activations (`default ON` when [`NVFP4_SELECTOR`] is enabled; set `0`/`off`/`false`
 /// to keep the BF16 cuBLASLt BA GEMM + `mixed` BF16 writeback).
@@ -2369,11 +2540,67 @@ pub(crate) fn try_ba_gates_from_prequant_nvfp4(
     )
 }
 
-/// Try dispatching [`super::fp8_qkvz_and_ba_gates_fused`] via native cuBLASLt NVFP4
-/// for `qkvz_weight` (`16384 x 2560` on Flash-Next or `12288 x 2048` on Qwen4-35B-A3B)
-/// paired with fused NVFP4 or cuBLASLt BF16 -> FP32 BA projection + GDN gate transform.
+/// Try dispatching a standalone interior GDN `QKVZ` prefill GEMM via native Blackwell cuBLASLt
+/// NVFP4 when `ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4` admitted this interior layer and full chunk.
+///
+/// Fails closed (returns `Ok(false)`) on pre-Blackwell GPUs (`CC < 10.0`), unsupported shapes,
+/// or unavailable NVFP4 kernels/scratch so the caller seamlessly falls back to FP8.
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn try_qkvz_and_ba_gates_fused(
+pub(crate) fn try_bf16_qkvz_interior_nvfp4(
+    gpu: &dyn GpuBackend,
+    act: DevicePtr,
+    qkvz_weight: &QuantizedWeight,
+    qkvz_out: DevicePtr,
+    m: usize,
+    n_qkvz: usize,
+    k: usize,
+    stream: u64,
+) -> Result<bool> {
+    if !matches!(
+        atlas_core::device::active_compute_capability(),
+        Some((maj, _)) if maj >= NVFP4_MIN_COMPUTE_MAJOR
+    ) {
+        return Ok(false);
+    }
+    if !Nvfp4FastProjMode::Wide.admits_call(m, n_qkvz, k, n_qkvz, None, false, verify_min_m()) {
+        return Ok(false);
+    }
+    let handled = run_bf16_gemm_unchecked(
+        gpu,
+        act,
+        None,
+        qkvz_weight,
+        qkvz_out,
+        m,
+        n_qkvz,
+        k,
+        n_qkvz,
+        None,
+        false,
+        stream,
+    )?;
+    if handled {
+        static LOGGED_INTERIOR: std::sync::Once = std::sync::Once::new();
+        LOGGED_INTERIOR.call_once(|| {
+            tracing::info!(
+                selector = INTERIOR_QKVZ_NVFP4_SELECTOR,
+                m,
+                n_qkvz,
+                k,
+                "FAST_PROJ_NVFP4_INTERIOR_QKVZ_PREFILL_ENGAGED"
+            );
+        });
+    }
+    Ok(handled)
+}
+
+/// Try dispatching [`super::fp8_qkvz_and_ba_gates_fused_ex`] via native cuBLASLt NVFP4
+/// for `qkvz_weight` (`16384 x 2560` on Flash-Next or `12288 x 2048` on Qwen4-35B-A3B)
+/// paired with fused NVFP4 or cuBLASLt BF16 -> FP32 BA projection + GDN gate transform,
+/// also honoring per-layer opt-in `allow_interior_nvfp4`
+/// (`ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4`) on Blackwell GPUs (`CC >= 10.0`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn try_qkvz_and_ba_gates_fused_ex(
     gpu: &dyn GpuBackend,
     act: DevicePtr,
     qkvz_weight: &QuantizedWeight,
@@ -2386,9 +2613,22 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
     n_qkvz: usize,
     k: usize,
     planar: bool,
+    allow_interior_nvfp4: bool,
     stream: u64,
 ) -> Result<bool> {
-    let active_mode = mode()?;
+    let global_mode = mode()?;
+    let active_mode = if global_mode.is_enabled() {
+        global_mode
+    } else if allow_interior_nvfp4
+        && matches!(
+            atlas_core::device::active_compute_capability(),
+            Some((maj, _)) if maj >= NVFP4_MIN_COMPUTE_MAJOR
+        )
+    {
+        Nvfp4FastProjMode::Wide
+    } else {
+        Nvfp4FastProjMode::Off
+    };
     let Some((ba_gates_dim, _nv, vheads_per_group)) = qkvz_ba_geometry(n_qkvz, k) else {
         return Ok(false);
     };
@@ -2527,26 +2767,143 @@ pub(crate) fn try_qkvz_and_ba_gates_fused(
         .arg_u32(last_arg)
         .launch(stream)?;
 
-    static LOGGED: std::sync::Once = std::sync::Once::new();
-    LOGGED.call_once(|| {
-        tracing::info!(
-            selector = NVFP4_SELECTOR,
-            mode = active_mode.label(),
-            m,
-            n_qkvz,
-            k,
-            ba_gates_dim,
-            vheads_per_group,
-            planar,
-            "FAST_PROJ_NVFP4_QKVZ_BA_ENGAGED"
-        );
-    });
+    if !global_mode.is_enabled() && allow_interior_nvfp4 {
+        static LOGGED_INTERIOR_BA: std::sync::Once = std::sync::Once::new();
+        LOGGED_INTERIOR_BA.call_once(|| {
+            tracing::info!(
+                selector = INTERIOR_QKVZ_NVFP4_SELECTOR,
+                mode = active_mode.label(),
+                m,
+                n_qkvz,
+                k,
+                ba_gates_dim,
+                vheads_per_group,
+                planar,
+                "FAST_PROJ_NVFP4_INTERIOR_QKVZ_BA_ENGAGED"
+            );
+        });
+    } else {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                selector = NVFP4_SELECTOR,
+                mode = active_mode.label(),
+                m,
+                n_qkvz,
+                k,
+                ba_gates_dim,
+                vheads_per_group,
+                planar,
+                "FAST_PROJ_NVFP4_QKVZ_BA_ENGAGED"
+            );
+        });
+    }
     Ok(true)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn interior_qkvz_nvfp4_policy_protects_edges_and_fails_closed() {
+        use crate::layers::deterministic_batch::DeterministicBatchPolicy;
+
+        // Default OFF on unset, empty, 0, off, false.
+        for raw in [None, Some(""), Some("0"), Some("off"), Some("FALSE")] {
+            assert_eq!(
+                parse_interior_qkvz_policy(raw).unwrap(),
+                InteriorQkvzNvfp4Policy::Disabled
+            );
+        }
+
+        // Default 8/8 edge protection with 256-row chunk floor.
+        let p_default = InteriorQkvzNvfp4Policy::Interior {
+            first_keep_fp8: 8,
+            last_keep_fp8: 8,
+            min_rows: 256,
+        };
+        for raw in [Some("1"), Some("on"), Some("TRUE"), Some("8/8")] {
+            assert_eq!(parse_interior_qkvz_policy(raw).unwrap(), p_default);
+        }
+
+        // Custom edge margins + chunk floor.
+        assert_eq!(
+            parse_interior_qkvz_policy(Some("6/10:512")).unwrap(),
+            InteriorQkvzNvfp4Policy::Interior {
+                first_keep_fp8: 6,
+                last_keep_fp8: 10,
+                min_rows: 512,
+            }
+        );
+
+        // Malformed values fail closed.
+        for bad in [
+            "2",
+            "8",
+            "8/",
+            "/8",
+            "8/8:0",
+            "8/8:abc",
+            "-1/8",
+            "8/8:512:1",
+        ] {
+            assert!(
+                parse_interior_qkvz_policy(Some(bad)).is_err(),
+                "expected fail-closed error for {bad:?}"
+            );
+        }
+
+        // Qwen4-35B-A3B (40 layers): 0..8 and 32..40 protected on FP8; 8..32 (24 layers) admitted.
+        let off = DeterministicBatchPolicy::Disabled;
+        let on = DeterministicBatchPolicy::Enabled;
+        let mut admitted = Vec::new();
+        for layer in 0..40 {
+            if p_default.admits_layer_and_rows(Some(layer), 40, 256, off, false, false) {
+                admitted.push(layer);
+            }
+        }
+        assert_eq!(admitted, (8..32).collect::<Vec<_>>());
+
+        // Short chunk (< min_rows), unknown layer_idx, det_batch, parity check, LoRA, or shallow model reject.
+        assert!(!p_default.admits_layer_and_rows(Some(16), 40, 255, off, false, false));
+        assert!(!p_default.admits_layer_and_rows(None, 40, 512, off, false, false));
+        assert!(!p_default.admits_layer_and_rows(Some(16), 40, 512, on, false, false));
+        assert!(!p_default.admits_layer_and_rows(Some(16), 40, 512, off, true, false));
+        assert!(!p_default.admits_layer_and_rows(Some(16), 40, 512, off, false, true));
+        assert!(!p_default.admits_layer_and_rows(Some(8), 16, 512, off, false, false));
+        assert!(!InteriorQkvzNvfp4Policy::Disabled.admits_layer_and_rows(
+            Some(16),
+            40,
+            512,
+            off,
+            false,
+            false
+        ));
+
+        // Verify prefix parsing used by linear_attn_arms.rs to stamp layer_idx.
+        use crate::layers::Qwen3SsmLayer;
+        assert_eq!(
+            Qwen3SsmLayer::parse_layer_idx_from_prefix("model.layers.8"),
+            Some(8)
+        );
+        assert_eq!(
+            Qwen3SsmLayer::parse_layer_idx_from_prefix("model.language_model.layers.31"),
+            Some(31)
+        );
+        assert_eq!(
+            Qwen3SsmLayer::parse_layer_idx_from_prefix("model.layers.abc"),
+            None
+        );
+        assert_eq!(
+            Qwen3SsmLayer::parse_layer_idx_from_prefix("model.layers."),
+            None
+        );
+        assert_eq!(
+            Qwen3SsmLayer::parse_layer_idx_from_prefix("no_layer_segment"),
+            None
+        );
+    }
 
     #[test]
     fn parses_selector_modes_and_min_m_cleanly() {
@@ -3708,5 +4065,33 @@ mod tests {
             assert_eq!(s1 % 16, 0);
             assert_eq!(o1 % 16, 0);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interior_qkvz_policy_os_fails_closed_on_non_utf8() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let bad = OsStr::from_bytes(&[0xFF, 0xFE]);
+        let err = super::parse_interior_qkvz_policy_os(Some(bad))
+            .expect_err("non-UTF-8 ATLAS_QWEN4_PREFILL_INTERIOR_QKVZ_NVFP4 must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("valid UTF-8"),
+            "unexpected error message: {msg}"
+        );
+        assert_eq!(
+            super::parse_interior_qkvz_policy_os(None).unwrap(),
+            super::InteriorQkvzNvfp4Policy::Disabled
+        );
+        assert_eq!(
+            super::parse_interior_qkvz_policy_os(Some(OsStr::new("1"))).unwrap(),
+            super::InteriorQkvzNvfp4Policy::Interior {
+                first_keep_fp8: super::DEFAULT_INTERIOR_QKVZ_EDGE_LAYERS,
+                last_keep_fp8: super::DEFAULT_INTERIOR_QKVZ_EDGE_LAYERS,
+                min_rows: super::DEFAULT_INTERIOR_QKVZ_MIN_ROWS,
+            }
+        );
     }
 }

@@ -271,7 +271,7 @@ impl Dspark {
             batch_seed_tmp: a(BATCH_VERIFY_MAX_T * SEED_COLS * d * 2)?,
             draft_logits,
             lg: a(MAX_BATCH_DSPARK * v * 4)?,
-            ids: a(BATCH_VERIFY_MAX_T.max(MTP_MAX_T) * 4)?,
+            ids: a(DSPARK_IDS_CAP * 4)?,
             am: a(BATCH_VERIFY_MAX_T * 4)?,
             res: a(BATCH_VERIFY_MAX_T * 4)?,
             vocab: v,
@@ -822,21 +822,11 @@ impl Dspark {
         tap: &Tap,
     ) -> Result<Vec<Vec<u32>>> {
         let c = seq_ids.len();
-        ensure!(
-            (2..=MAX_BATCH_DSPARK).contains(&c)
-                && toks.len() == c
-                && pos_list.len() == c
-                && (1..=B).contains(&k)
-                && c * k <= BATCH_VERIFY_MAX_T
-                && c * B <= MTP_MAX_T,
-            "DSpark draft_batch: bad shape c={c} toks={} pos={} k={k}",
-            toks.len(),
-            pos_list.len()
-        );
+        let total_draft =
+            validate_draft_batch_shape(c, toks.len(), pos_list.len(), k, fwd.attn_scratch.max_t)?;
         let w = fwd.dspark.as_ref().context("DSpark weights")?;
         let (gpu, d, v) = (ops.gpu, fwd.dims.hidden, self.vocab);
         let s = &fwd.scratch;
-        let total_draft = c * B;
 
         let mut embed_ids = Vec::with_capacity(total_draft);
         let mut init_ids = vec![0u32; c * (k + 1)];
@@ -1428,3 +1418,69 @@ impl V41AttentionBlock for BatchDraftAttention<'_> {
 
 /// Number of target-layer hidden blocks concatenated per row in `fwd.dspark_seed` (L37-39 -> 3 * hidden).
 pub const SEED_COLS: usize = DSPARK_TARGET_LAYERS.len();
+
+/// Maximum number of `u32` token slots in `Dspark::ids`: covers `c * (k + 1)` up to
+/// `MAX_BATCH_DSPARK * (B + 1)` (`16 * 6 = 96`) so `draft_batch` never overflows `self.ids` (`K2`).
+pub(crate) const DSPARK_IDS_CAP: usize = {
+    let batch_ids = MAX_BATCH_DSPARK * (B + 1);
+    let base = if BATCH_VERIFY_MAX_T > MTP_MAX_T {
+        BATCH_VERIFY_MAX_T
+    } else {
+        MTP_MAX_T
+    };
+    if batch_ids > base { batch_ids } else { base }
+};
+
+/// Validates `Dspark::draft_batch` shape against `self.ids` (`DSPARK_IDS_CAP`), `batch_x_head`/
+/// `draft_logits` (`BATCH_VERIFY_MAX_T`), `MTP_MAX_T`, and `fwd.attn_scratch.max_t` (`K2`).
+fn validate_draft_batch_shape(
+    c: usize,
+    toks_len: usize,
+    pos_len: usize,
+    k: usize,
+    fwd_max_chunk: usize,
+) -> Result<usize> {
+    let total_draft = c
+        .checked_mul(B)
+        .context("DSpark draft_batch: c * B overflow")?;
+    let init_ids_len = c
+        .checked_mul(k.saturating_add(1))
+        .context("DSpark draft_batch: c * (k + 1) overflow")?;
+    let ck = c
+        .checked_mul(k)
+        .context("DSpark draft_batch: c * k overflow")?;
+    ensure!(
+        (2..=MAX_BATCH_DSPARK).contains(&c)
+            && toks_len == c
+            && pos_len == c
+            && (1..=B).contains(&k)
+            && ck <= BATCH_VERIFY_MAX_T
+            && init_ids_len <= DSPARK_IDS_CAP
+            && total_draft <= MTP_MAX_T
+            && total_draft <= fwd_max_chunk,
+        "DSpark draft_batch: bad shape c={c} toks={toks_len} pos={pos_len} k={k} \
+         (init_ids={init_ids_len}/{DSPARK_IDS_CAP}, total_draft={total_draft}/min({MTP_MAX_T},{fwd_max_chunk}))"
+    );
+    Ok(total_draft)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draft_batch_shape_covers_c16_k5_ids_and_rejects_undersized_fwd_chunk() {
+        // K2: c=16, k=5 requires 16 * 6 = 96 u32s in `self.ids` (previously only 80 allocated!).
+        assert_eq!(DSPARK_IDS_CAP, 96);
+        assert_eq!(validate_draft_batch_shape(16, 16, 16, 5, 128).unwrap(), 80);
+        // Reject when `c * B` exceeds `fwd.attn_scratch.max_t` (e.g. max_chunk = 64, c=14 -> 70 > 64).
+        assert!(
+            validate_draft_batch_shape(14, 14, 14, 5, 64).is_err(),
+            "total_draft > fwd_max_chunk must be rejected"
+        );
+        // Reject c > MAX_BATCH_DSPARK or k > B or c < 2.
+        assert!(validate_draft_batch_shape(17, 17, 17, 4, 256).is_err());
+        assert!(validate_draft_batch_shape(2, 2, 2, B + 1, 256).is_err());
+        assert!(validate_draft_batch_shape(1, 1, 1, 4, 256).is_err());
+    }
+}
