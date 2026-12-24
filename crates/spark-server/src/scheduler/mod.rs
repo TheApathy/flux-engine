@@ -887,52 +887,76 @@ pub fn run(
             prefill_interleave::TickPlan::chunk_tokens,
         );
         // SLO interleave: decide this tick's chunk for the prompt mid-prefill
-        // (else the head of the queue). While a row decodes, a new prompt is
-        // admitted only on a chunk tick with nothing mid-prefill.
-        let slo_candidate = prefilling
-            .first()
-            .map(|p| prefill_slo::Candidate {
-                offset: p.chunk_offset,
-                remaining: p.prompt_tokens.len().saturating_sub(p.chunk_offset),
-            })
-            .or_else(|| {
-                pending
-                    .0
-                    .lock()
-                    .requests
-                    .first()
-                    .map(|r| prefill_slo::Candidate {
-                        offset: 0,
-                        remaining: r.prompt_len(),
-                    })
-            });
-        let tick_plan = slo_interleave.plan_tick(
-            slo_candidate,
-            prefill_sees_active,
-            prefill_chunk_with_active_decode,
-            tick_chunk_tokens,
-            model.is_mla(),
-        );
-        let admit_batch_cap = if vision_in_flight {
-            0
+        // (else the next queued prompt). When `ATLAS_PREFILL_SRPT_SLO_ALIGN=1`
+        // (default OFF), align the SLO candidate peek with SRPT/policy
+        // selection and remove by request ID without holding `pending` across
+        // `plan_tick`.
+        let srpt_slo_align = prefill_slo::prefill_srpt::srpt_slo_align_enabled();
+        let (tick_plan, new_reqs) = if srpt_slo_align {
+            plan_and_drain_for_tick_aligned(
+                &mut slo_interleave,
+                legacy_tick.as_ref(),
+                &pending,
+                &active,
+                &prefilling,
+                &swapped,
+                &*policy,
+                max_batch_size,
+                vision_in_flight,
+                prefill_sees_active,
+                prefill_chunk_with_active_decode,
+                tick_chunk_tokens,
+                model.is_mla(),
+            )
         } else {
-            match legacy_tick.as_ref() {
-                Some(tick) => tick.drain_limit(max_batch_size, active.len(), prefilling.len()),
-                None => {
-                    tick_plan.admission_batch_cap(max_batch_size, active.len(), prefilling.len())
+            let slo_candidate = prefilling
+                .first()
+                .map(|p| prefill_slo::Candidate {
+                    offset: p.chunk_offset,
+                    remaining: p.prompt_tokens.len().saturating_sub(p.chunk_offset),
+                })
+                .or_else(|| {
+                    pending
+                        .0
+                        .lock()
+                        .requests
+                        .first()
+                        .map(|r| prefill_slo::Candidate {
+                            offset: 0,
+                            remaining: r.prompt_len(),
+                        })
+                });
+            let tick_plan = slo_interleave.plan_tick(
+                slo_candidate,
+                prefill_sees_active,
+                prefill_chunk_with_active_decode,
+                tick_chunk_tokens,
+                model.is_mla(),
+            );
+            let admit_batch_cap = if vision_in_flight {
+                0
+            } else {
+                match legacy_tick.as_ref() {
+                    Some(tick) => tick.drain_limit(max_batch_size, active.len(), prefilling.len()),
+                    None => tick_plan.admission_batch_cap(
+                        max_batch_size,
+                        active.len(),
+                        prefilling.len(),
+                    ),
                 }
-            }
+            };
+            // ── Drain pending → start prefill (chunked or full) ──
+            let new_reqs = drain_pending_requests_for_tick(
+                &pending,
+                &active,
+                &prefilling,
+                &swapped,
+                &*policy,
+                admit_batch_cap,
+                tick_plan.plan.widths.is_some(),
+            );
+            (tick_plan, new_reqs)
         };
-        // ── Drain pending → start prefill (chunked or full) ──
-        let new_reqs = drain_pending_requests_for_tick(
-            &pending,
-            &active,
-            &prefilling,
-            &swapped,
-            &*policy,
-            admit_batch_cap,
-            tick_plan.plan.widths.is_some(),
-        );
         let new_reqs = admission::gate_admissions(
             &*model,
             &pending,
@@ -1141,13 +1165,26 @@ pub fn run(
         if !det_batch.is_enabled() && ple_queue_prefetch.selected() {
             let budget = tick_chunk_tokens.min(max_batch_tokens);
             let pending_guard = pending.0.lock();
-            ple_queue_prefetch.tick(
-                &*model,
-                !active.is_empty() || !prefilling.is_empty(),
+            let next_prompt = if srpt_slo_align {
+                peek_next_pending_prompt_index(
+                    &pending_guard.requests,
+                    &*policy,
+                    active.len(),
+                    prefilling.len(),
+                    tick_plan.plan.widths.is_some(),
+                )
+                .and_then(|idx| pending_guard.requests.get(idx))
+                .map(InferenceRequest::prompt_tokens)
+            } else {
                 pending_guard
                     .requests
                     .first()
-                    .map(|req| req.prompt_tokens()),
+                    .map(InferenceRequest::prompt_tokens)
+            };
+            ple_queue_prefetch.tick(
+                &*model,
+                !active.is_empty() || !prefilling.is_empty(),
+                next_prompt,
                 budget,
             );
         }

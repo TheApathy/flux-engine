@@ -829,4 +829,729 @@ mod pending_queue {
             "swapped sequence must not be destroyed when prefilling occupies batch capacity"
         );
     }
+
+    fn calibrated_slo_runtime(target_ms: u32) -> crate::scheduler::prefill_slo::SloRuntime {
+        use crate::scheduler::prefill_slo::{PrefillTickLedger, SloRuntime};
+        let mut rt = SloRuntime::new(&[512, 1024, 2048, 4096], target_ms, true, false, 16);
+        rt.plan_tick(None, true, None, 4096, false);
+        rt.observe_tick(PrefillTickLedger::default(), true, 30.0);
+        let mut chunk = PrefillTickLedger::default();
+        chunk.record_chunk(4096, 0);
+        for _ in 0..3 {
+            // chunk time = 100 ms (< target 150 - 30 = 120 ms), so 4096 fits TargetMet.
+            rt.observe_tick(chunk, true, 130.0);
+        }
+        rt
+    }
+
+    fn streaming_request_with_cancel(
+        prompt: Vec<u32>,
+    ) -> (
+        InferenceRequest,
+        tokio::sync::mpsc::Receiver<StreamEvent>,
+        Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let (tx, rx) = tokio::sync::mpsc::channel(4);
+        let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let req = InferenceRequest::Streaming {
+            prompt_tokens: prompt,
+            session_hash: 0,
+            cache_salt: 0,
+            image_pixels: Vec::new(),
+            max_tokens: 16,
+            min_tokens: 0,
+            ignore_eos: false,
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            top_n_sigma: 0.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            dry_multiplier: 0.0,
+            dry_base: 1.75,
+            dry_allowed_length: 3,
+            lz_penalty: 0.0,
+            logit_bias: Vec::new(),
+            stop_tokens: Vec::new(),
+            enable_thinking: false,
+            thinking_budget: None,
+            require_tool_call: false,
+            suppress_tool_call: false,
+            disable_mtp: false,
+            grammar_spec: None,
+            seed: None,
+            top_logprobs: None,
+            timeout_at: None,
+            decode_timeout_at: None,
+            intervention_ledger: None,
+            think_nudge: None,
+            token_tx: tx,
+            cancel_flag: Arc::clone(&cancel_flag),
+        };
+        (req, rx, cancel_flag)
+    }
+
+    fn configured_gate(limit: usize) -> crate::scheduler::queue_gate::QueueGate {
+        let gate = crate::scheduler::queue_gate::QueueGate::new();
+        gate.configure(Some(limit));
+        gate
+    }
+
+    #[test]
+    fn aligned_tick_keeps_wide_slo_chunk_on_one_token_srpt_jump() {
+        use crate::scheduler::prefill_chunk_policy::initial_chunk_budget;
+        use crate::scheduler::prefill_slo::prefill_srpt::{SrptConfig, SrptWaitTracker};
+        use crate::scheduler::prefill_slo::{Decision, Reason};
+
+        let p = pending();
+        let (long_req, _c0) = blocking_request(vec![1; 18_112]);
+        let (short_req, _c1) = blocking_request(vec![2; 18_111]);
+        {
+            let mut g = p.0.lock();
+            g.requests.push(long_req);
+            g.requests.push(short_req);
+        }
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let mut slo = calibrated_slo_runtime(150);
+        let gate = configured_gate(16);
+        let mut tracker = SrptWaitTracker::new();
+
+        let (tick_plan, new_reqs) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            || {},
+        );
+
+        assert_eq!(
+            tick_plan.decision,
+            Decision::Chunk {
+                rows: 4096,
+                reason: Reason::TargetMet
+            }
+        );
+        assert_eq!(new_reqs.len(), 1);
+        assert_eq!(new_reqs[0].prompt_len(), 18_111);
+        let slo_chunk = tick_plan.plan.slo.expect("aligned SLO decision");
+        assert_eq!(slo_chunk.remaining, 18_111);
+        assert_eq!(
+            initial_chunk_budget(
+                4096,
+                4096,
+                tick_plan.plan,
+                true,
+                false,
+                new_reqs[0].prompt_len()
+            ),
+            4096,
+            "aligned SRPT candidate must keep the full 4096-row SLO chunk instead of 512 fallback"
+        );
+        // Contrast: mismatched prompt length still fails safe to 512.
+        assert_eq!(
+            initial_chunk_budget(4096, 4096, tick_plan.plan, true, false, 18_112),
+            512
+        );
+        assert_eq!(queued(&p), 1);
+    }
+
+    #[test]
+    fn aligned_tick_concurrent_cancel_between_pick_and_drain_does_not_deadlock_or_fallback() {
+        use crate::scheduler::prefill_slo::prefill_srpt::{
+            SrptConfig, SrptWaitTracker, pending_wait_key,
+        };
+        use std::sync::atomic::Ordering;
+
+        let p = pending();
+        let (long_req, _c0) = blocking_request(vec![1; 18_112]);
+        let long_key = pending_wait_key(long_req.prompt_tokens().as_ptr() as usize, 18_112);
+        let (short_req, _rx1, cancel_short) = streaming_request_with_cancel(vec![2; 18_111]);
+        let gate = configured_gate(16);
+        assert_eq!(gate.try_enter(), Ok(()));
+        assert_eq!(gate.try_enter(), Ok(()));
+        {
+            let mut g = p.0.lock();
+            g.requests.push(long_req);
+            g.requests.push(short_req);
+        }
+
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let mut slo = calibrated_slo_runtime(150);
+        let mut tracker = SrptWaitTracker::new();
+        let p_thread = Arc::clone(&p);
+
+        let (tick_plan, new_reqs) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            move || {
+                // Prove `pending.0` is unlocked across `plan_tick` by acquiring
+                // it on a separate OS thread with a strict timeout.
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let g = p_thread.0.lock();
+                    assert_eq!(g.requests.len(), 2);
+                    drop(g);
+                    cancel_short.store(true, Ordering::Release);
+                    let _ = done_tx.send(());
+                });
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("pending mutex must not be held across plan_tick (deadlock)");
+                handle.join().expect("concurrent cancel thread");
+            },
+        );
+
+        assert!(
+            new_reqs.is_empty(),
+            "cancelled pinned request must return empty without falling back to a different prompt"
+        );
+        assert_eq!(
+            tick_plan.plan.slo, None,
+            "stale SLO decision must be cleared when pinned target disappears"
+        );
+        assert_eq!(queued(&p), 1, "unpicked 18112 request stays queued");
+        assert_eq!(
+            tracker.wait_ticks(long_key),
+            0,
+            "aborted admission must not age the remaining request"
+        );
+        assert_eq!(gate.waiting(), 1, "cancelled request left QueueGate");
+    }
+
+    #[test]
+    fn aligned_tick_concurrent_shorter_submit_still_drains_pinned_target_by_id() {
+        use crate::scheduler::prefill_slo::prefill_srpt::{SrptConfig, SrptWaitTracker};
+
+        let p = pending();
+        let (long_req, _c0) = blocking_request(vec![1; 18_112]);
+        let (mid_req, _c1) = blocking_request(vec![2; 18_111]);
+        {
+            let mut g = p.0.lock();
+            g.requests.push(long_req);
+            g.requests.push(mid_req);
+        }
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let mut slo = calibrated_slo_runtime(150);
+        let gate = configured_gate(16);
+        let mut tracker = SrptWaitTracker::new();
+        let p_thread = Arc::clone(&p);
+        let (_urgent_rx_keepalive, urgent_holder) = {
+            let (urgent_req, rx) = blocking_request(vec![9; 256]);
+            (rx, std::sync::Mutex::new(Some(urgent_req)))
+        };
+
+        let (tick_plan, new_reqs) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            move || {
+                let urgent = urgent_holder.lock().unwrap().take().unwrap();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let mut g = p_thread.0.lock();
+                    g.requests.push(urgent);
+                    let _ = done_tx.send(());
+                });
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("concurrent submit must not block on pending mutex");
+                handle.join().expect("concurrent submit thread");
+            },
+        );
+
+        assert_eq!(new_reqs.len(), 1);
+        assert_eq!(
+            new_reqs[0].prompt_len(),
+            18_111,
+            "drain must remove the pinned SLO target by ID instead of switching to the new arrival"
+        );
+        assert_eq!(tick_plan.plan.slo.expect("matched SLO").remaining, 18_111);
+        assert_eq!(queued(&p), 2, "18112 and newly arrived 256 remain queued");
+    }
+
+    #[test]
+    fn aligned_tick_prunes_dead_head_and_ages_skipped_entries_exactly_once_per_tick() {
+        use crate::scheduler::prefill_slo::prefill_srpt::{
+            SrptConfig, SrptWaitTracker, pending_wait_key,
+        };
+        use std::sync::atomic::Ordering;
+
+        let p = pending();
+        let (dead_head, _rx_dead, cancel_dead) = streaming_request_with_cancel(vec![7; 1_000]);
+        cancel_dead.store(true, Ordering::Release);
+        let (long_req, _c_long) = blocking_request(vec![1; 6_000]);
+        let long_key = pending_wait_key(long_req.prompt_tokens().as_ptr() as usize, 6_000);
+        let (short_a, _ca) = blocking_request(vec![2; 512]);
+        let (short_b, _cb) = blocking_request(vec![3; 512]);
+        let gate = configured_gate(16);
+        assert_eq!(gate.try_enter(), Ok(()));
+        {
+            let mut g = p.0.lock();
+            g.requests.push(dead_head);
+            g.requests.push(long_req);
+            g.requests.push(short_a);
+            g.requests.push(short_b);
+        }
+
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let mut slo = calibrated_slo_runtime(150);
+        let mut tracker = SrptWaitTracker::new();
+
+        // Tick 1: dead head pruned before peek; short_a admitted; long_req aged 0 -> 1 (not 2).
+        let (plan1, reqs1) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            || {},
+        );
+        assert_eq!(reqs1.len(), 1);
+        assert_eq!(reqs1[0].prompt_len(), 512);
+        assert_eq!(plan1.plan.slo.expect("short_a SLO").remaining, 512);
+        assert_eq!(tracker.wait_ticks(long_key), 1);
+        assert_eq!(gate.waiting(), 0, "dead head pruned in Phase 1");
+
+        // Tick 2: short_b admitted; long_req aged 1 -> 2 (never double-incremented).
+        let (plan2, reqs2) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            || {},
+        );
+        assert_eq!(reqs2.len(), 1);
+        assert_eq!(reqs2[0].prompt_len(), 512);
+        assert_eq!(plan2.plan.slo.expect("short_b SLO").remaining, 512);
+        assert_eq!(tracker.wait_ticks(long_key), 2);
+    }
+
+    #[test]
+    fn aligned_tick_handles_vision_in_flight_single_chunk_take_gt_1_and_multi_prefilling() {
+        use crate::scheduler::prefill_slo::prefill_srpt::{SrptConfig, SrptWaitTracker};
+        use crate::scheduler::prefill_slo::{Decision, Reason, SloRuntime};
+
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let gate = configured_gate(16);
+
+        // 1. vision_in_flight blocks admission and skips SLO candidate.
+        let p_vis = pending();
+        let (r0, _c0) = blocking_request(vec![1; 2_048]);
+        p_vis.0.lock().requests.push(r0);
+        let mut slo_vis = calibrated_slo_runtime(150);
+        let (plan_vis, reqs_vis) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo_vis,
+            None,
+            &p_vis,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            true,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            None,
+            || {},
+        );
+        assert!(reqs_vis.is_empty());
+        assert_eq!(plan_vis.plan.slo, None);
+
+        // 2. single_chunk_required returns Reason::SingleChunk and removes target by ID.
+        let p_mla = pending();
+        let (r_long, _cl) = blocking_request(vec![1; 4_096]);
+        let (r_short, _cs) = blocking_request(vec![2; 1_024]);
+        {
+            let mut g = p_mla.0.lock();
+            g.requests.push(r_long);
+            g.requests.push(r_short);
+        }
+        let mut slo_mla = calibrated_slo_runtime(150);
+        let mut tracker_mla = SrptWaitTracker::new();
+        let (plan_mla, reqs_mla) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo_mla,
+            None,
+            &p_mla,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            true,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker_mla),
+            || {},
+        );
+        assert_eq!(
+            plan_mla.decision,
+            Decision::Chunk {
+                rows: 1_024,
+                reason: Reason::SingleChunk
+            }
+        );
+        assert_eq!(reqs_mla.len(), 1);
+        assert_eq!(reqs_mla[0].prompt_len(), 1_024);
+
+        // 3. take > 1 under parity_width on idle box drains multiple requests with pinned first.
+        let p_multi = pending();
+        let (m0, _cm0) = blocking_request(vec![1; 4_096]);
+        let (m1, _cm1) = blocking_request(vec![2; 1_536]);
+        let (m2, _cm2) = blocking_request(vec![3; 2_048]);
+        {
+            let mut g = p_multi.0.lock();
+            g.requests.push(m0);
+            g.requests.push(m1);
+            g.requests.push(m2);
+        }
+        let mut slo_parity = SloRuntime::new(&[512, 1024, 2048, 4096], 150, true, false, 16)
+            .with_parity_width(Some(1024));
+        let mut tracker_multi = SrptWaitTracker::new();
+        let (plan_multi, reqs_multi) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo_parity,
+            None,
+            &p_multi,
+            &[],
+            &[],
+            &[],
+            &FifoPolicy,
+            2,
+            false,
+            false,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker_multi),
+            || {},
+        );
+        assert_eq!(plan_multi.plan.slo.expect("parity SLO").remaining, 1_536);
+        let lens: Vec<usize> = reqs_multi
+            .iter()
+            .map(InferenceRequest::prompt_len)
+            .collect();
+        assert_eq!(lens, vec![1_536, 2_048], "take>1 puts pinned target first");
+        assert_eq!(queued(&p_multi), 1, "4096 remains queued");
+
+        // 4. prefilling.len() > 1 while decoding peeks shortest in-flight without mutating tracker.
+        let mut long_p = prefill_in_progress(ResponseSink::Blocking(None));
+        long_p.prompt_tokens = vec![1; 8_192];
+        long_p.chunk_offset = 512;
+        long_p.session_hash = 0xAA01;
+        long_p.seq.slot_idx = 1;
+        let mut short_p = prefill_in_progress(ResponseSink::Blocking(None));
+        short_p.prompt_tokens = vec![2; 1_536];
+        short_p.chunk_offset = 512;
+        short_p.session_hash = 0xBB02;
+        short_p.seq.slot_idx = 2;
+        let prefilling = vec![long_p, short_p];
+        let p_empty = pending();
+        let mut slo_inf = calibrated_slo_runtime(150);
+        let (plan_inf, reqs_inf) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo_inf,
+            None,
+            &p_empty,
+            &active,
+            &prefilling,
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            None,
+            || {},
+        );
+        assert!(reqs_inf.is_empty());
+        assert_eq!(
+            plan_inf.plan.slo.expect("in-flight SRPT SLO").remaining,
+            1_024,
+            "SLO must plan for shortest remaining in-flight prefill (1536 - 512 = 1024)"
+        );
+    }
+
+    #[test]
+    fn aligned_tick_blocks_unplanned_arrival_between_empty_peek_and_drain() {
+        use crate::scheduler::prefill_chunk_policy::initial_chunk_budget;
+        use crate::scheduler::prefill_slo::prefill_srpt::{SrptConfig, SrptWaitTracker};
+        use crate::scheduler::prefill_slo::{Decision, Reason};
+
+        let p = pending();
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let mut slo = calibrated_slo_runtime(150);
+        let gate = configured_gate(16);
+        let mut tracker = SrptWaitTracker::new();
+        let p_thread = Arc::clone(&p);
+        let ((_c0, _c1), arrivals) = {
+            let (r0, c0) = blocking_request(vec![1; 18_112]);
+            let (r1, c1) = blocking_request(vec![2; 18_111]);
+            ((c0, c1), std::sync::Mutex::new(Some((r0, r1))))
+        };
+
+        // Tick 1: queue is empty at Phase 1 peek while a row is decoding. Two
+        // requests arrive after `plan_tick` and before drain; neither may be
+        // admitted unplanned at the 512-row fallback width.
+        let (plan1, reqs1) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            move || {
+                let (r0, r1) = arrivals.lock().unwrap().take().unwrap();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let handle = std::thread::spawn(move || {
+                    let mut g = p_thread.0.lock();
+                    g.requests.push(r0);
+                    g.requests.push(r1);
+                    let _ = done_tx.send(());
+                });
+                done_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("pending mutex must not be held across empty-peek plan_tick");
+                handle.join().expect("arrival thread");
+            },
+        );
+        assert!(
+            reqs1.is_empty(),
+            "arrivals between empty peek and drain must not be admitted unplanned"
+        );
+        assert_eq!(plan1.plan.slo, None);
+        assert_eq!(queued(&p), 2);
+
+        // Tick 2: the aligned peek sees both queued prompts, picks 18111 via
+        // SRPT, and admits it with the full 4096-row SLO budget.
+        let (plan2, reqs2) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo,
+            None,
+            &p,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker),
+            || {},
+        );
+        assert_eq!(
+            plan2.decision,
+            Decision::Chunk {
+                rows: 4096,
+                reason: Reason::TargetMet
+            }
+        );
+        assert_eq!(reqs2.len(), 1);
+        assert_eq!(reqs2[0].prompt_len(), 18_111);
+        assert_eq!(
+            initial_chunk_budget(4096, 4096, plan2.plan, true, false, reqs2[0].prompt_len()),
+            4096
+        );
+        assert_eq!(queued(&p), 1);
+    }
+
+    #[test]
+    fn one_token_srpt_jump_off_path_falls_back_to_512_while_aligned_keeps_4096() {
+        use crate::scheduler::prefill_chunk_policy::initial_chunk_budget;
+        use crate::scheduler::prefill_slo::Candidate;
+        use crate::scheduler::prefill_slo::prefill_srpt::{SrptConfig, SrptWaitTracker};
+
+        let active = vec![active_seq(ResponseSink::Blocking(None), 0)];
+        let gate = configured_gate(16);
+
+        // Flag-OFF path (legacy `mod.rs`): peeks `pending.first()` (18_112),
+        // plans for 18_112, then SRPT drains 18_111 -> `remaining` mismatch
+        // forces `initial_chunk_budget` down to 512.
+        let p_off = pending();
+        let (r0_off, _c0_off) = blocking_request(vec![1; 18_112]);
+        let (r1_off, _c1_off) = blocking_request(vec![2; 18_111]);
+        {
+            let mut g = p_off.0.lock();
+            g.requests.push(r0_off);
+            g.requests.push(r1_off);
+        }
+        let mut slo_off = calibrated_slo_runtime(150);
+        let head_candidate = p_off.0.lock().requests.first().map(|r| Candidate {
+            offset: 0,
+            remaining: r.prompt_len(),
+        });
+        let tick_off = slo_off.plan_tick(head_candidate, true, None, 4096, false);
+        let cap_off = tick_off.admission_batch_cap(8, active.len(), 0);
+        let reqs_off = drain_pending_requests_with_gate_and_srpt(
+            &p_off,
+            &active,
+            &[],
+            &FifoPolicy,
+            cap_off,
+            &gate,
+            tick_off.plan.widths.is_some(),
+        );
+        assert_eq!(reqs_off.len(), 1);
+        assert_eq!(reqs_off[0].prompt_len(), 18_111);
+        assert_eq!(tick_off.plan.slo.expect("off SLO").remaining, 18_112);
+        assert_eq!(
+            initial_chunk_budget(
+                4096,
+                4096,
+                tick_off.plan,
+                true,
+                false,
+                reqs_off[0].prompt_len()
+            ),
+            512,
+            "legacy unaligned OFF path reproduces the 512-row fallback bug on [18112, 18111]"
+        );
+
+        // Flag-ON path (aligned): peeks & pins 18_111 -> keeps full 4096-row chunk.
+        let p_on = pending();
+        let (r0_on, _c0_on) = blocking_request(vec![1; 18_112]);
+        let (r1_on, _c1_on) = blocking_request(vec![2; 18_111]);
+        {
+            let mut g = p_on.0.lock();
+            g.requests.push(r0_on);
+            g.requests.push(r1_on);
+        }
+        let mut slo_on = calibrated_slo_runtime(150);
+        let mut tracker_on = SrptWaitTracker::new();
+        let (tick_on, reqs_on) = plan_and_drain_for_tick_aligned_inner(
+            &mut slo_on,
+            None,
+            &p_on,
+            &active,
+            &[],
+            &[],
+            &FifoPolicy,
+            8,
+            false,
+            true,
+            None,
+            4096,
+            false,
+            &gate,
+            SrptConfig::default(),
+            DEFAULT_VISION_MAX_SLOTS,
+            Some(&mut tracker_on),
+            || {},
+        );
+        assert_eq!(reqs_on.len(), 1);
+        assert_eq!(reqs_on[0].prompt_len(), 18_111);
+        assert_eq!(tick_on.plan.slo.expect("on SLO").remaining, 18_111);
+        assert_eq!(
+            initial_chunk_budget(
+                4096,
+                4096,
+                tick_on.plan,
+                true,
+                false,
+                reqs_on[0].prompt_len()
+            ),
+            4096,
+            "aligned ON path keeps the full 4096-row chunk on [18112, 18111]"
+        );
+    }
 }

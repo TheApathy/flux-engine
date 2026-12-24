@@ -204,14 +204,14 @@ pub(super) fn admit_count_with_lookahead(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct PendingEnqueueKey {
+pub(super) struct PendingEnqueueKey {
     prompt_ptr: usize,
     prompt_len: usize,
     session_hash: u64,
     cancel_ptr: usize,
 }
 
-fn pending_enqueue_key(req: &InferenceRequest) -> PendingEnqueueKey {
+pub(super) fn pending_enqueue_key(req: &InferenceRequest) -> PendingEnqueueKey {
     match req {
         InferenceRequest::Blocking {
             prompt_tokens,
@@ -265,7 +265,7 @@ pub(super) fn record_pending_enqueued(req: &InferenceRequest, enqueued_at: Insta
     map.insert(key, enqueued_at);
 }
 
-fn lookup_pending_enqueued(req: &InferenceRequest) -> Option<Instant> {
+pub(super) fn lookup_pending_enqueued(req: &InferenceRequest) -> Option<Instant> {
     let key = pending_enqueue_key(req);
     pending_enqueue_times().lock().get(&key).copied()
 }

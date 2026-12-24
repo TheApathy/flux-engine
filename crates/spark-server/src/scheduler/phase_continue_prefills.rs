@@ -472,6 +472,32 @@ fn remove_retired_prefills(
     }
 }
 
+fn in_flight_srpt_candidates(prefilling: &[PrefillInProgress]) -> Vec<(u64, usize, usize)> {
+    prefilling
+        .iter()
+        .map(|p| {
+            let key =
+                super::prefill_slo::prefill_srpt::prefill_wait_key(p.session_hash, p.seq.slot_idx);
+            let remaining = p.prompt_tokens.len().saturating_sub(p.chunk_offset);
+            (key, remaining, p.chunk_offset)
+        })
+        .collect()
+}
+
+/// Non-mutating peek of the in-progress prefill index that
+/// [`select_active_continue_index`] will advance while decode rows are active.
+#[must_use]
+pub(super) fn peek_active_continue_index(
+    prefilling: &[PrefillInProgress],
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+) -> usize {
+    if !srpt_cfg.enabled || prefilling.len() <= 1 {
+        return 0;
+    }
+    let candidates = in_flight_srpt_candidates(prefilling);
+    super::prefill_slo::prefill_srpt::peek_in_flight_index(srpt_cfg, &candidates).unwrap_or(0)
+}
+
 /// Pick the single in-progress prefill index to advance while decode rows are
 /// active: shortest effective remaining tokens under SRPT, or index `0` under FIFO.
 fn select_active_continue_index(
@@ -481,15 +507,7 @@ fn select_active_continue_index(
     if !srpt_cfg.enabled || prefilling.len() <= 1 {
         return 0;
     }
-    let candidates: Vec<(u64, usize, usize)> = prefilling
-        .iter()
-        .map(|p| {
-            let key =
-                super::prefill_slo::prefill_srpt::prefill_wait_key(p.session_hash, p.seq.slot_idx);
-            let remaining = p.prompt_tokens.len().saturating_sub(p.chunk_offset);
-            (key, remaining, p.chunk_offset)
-        })
-        .collect();
+    let candidates = in_flight_srpt_candidates(prefilling);
     super::prefill_slo::prefill_srpt::select_in_flight_index(srpt_cfg, &candidates).unwrap_or(0)
 }
 

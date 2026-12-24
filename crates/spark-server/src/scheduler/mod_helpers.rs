@@ -261,6 +261,529 @@ fn drain_pending_requests_with_gate_and_srpt(
     )
 }
 
+/// Stable identity of a queued [`InferenceRequest`] without altering
+/// `PendingQueue`'s struct layout. Pairing [`super::admission::PendingEnqueueKey`]
+/// with the monotonic enqueue timestamp prevents pointer-reuse ABA between the
+/// lock-free SLO peek and the final removal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct PendingRequestId {
+    key: super::admission::PendingEnqueueKey,
+    enqueued_at: Option<Instant>,
+}
+
+impl PendingRequestId {
+    pub(super) fn from_request(req: &InferenceRequest) -> Self {
+        Self {
+            key: super::admission::pending_enqueue_key(req),
+            enqueued_at: super::admission::lookup_pending_enqueued(req),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct PeekedPendingCandidate {
+    candidate: super::prefill_slo::Candidate,
+    id: PendingRequestId,
+}
+
+fn pending_srpt_candidates(requests: &[InferenceRequest]) -> Vec<(u64, usize)> {
+    requests
+        .iter()
+        .map(|req| {
+            let key = super::prefill_slo::prefill_srpt::pending_wait_key(
+                req.prompt_tokens().as_ptr() as usize,
+                req.prompt_len(),
+            );
+            (key, req.prompt_len())
+        })
+        .collect()
+}
+
+/// Non-mutating pending-queue selector mirroring [`select_pending_with_srpt`].
+fn peek_pending_with_srpt(
+    policy: &dyn SchedulingPolicy,
+    requests: &[InferenceRequest],
+    infos: &[PendingRequestInfo],
+    cap: usize,
+    idle_drain: bool,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    tracker: Option<&super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+) -> Vec<usize> {
+    if srpt_cfg.enabled && (idle_drain || requests.len() > 1) {
+        let candidates = pending_srpt_candidates(requests);
+        return match tracker {
+            Some(local) => local.peek_pending_order(srpt_cfg, &candidates, cap),
+            None => {
+                super::prefill_slo::prefill_srpt::peek_pending_indices(srpt_cfg, &candidates, cap)
+            }
+        };
+    }
+    policy.select_prefills(infos, cap)
+}
+
+fn commit_pending_srpt_selection(
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    requests: &[InferenceRequest],
+    selected: &[usize],
+    tracker: Option<&mut super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+) {
+    let candidates = pending_srpt_candidates(requests);
+    match tracker {
+        Some(local) => local.commit_pending_selection(srpt_cfg, &candidates, selected),
+        None => super::prefill_slo::prefill_srpt::commit_pending_selection(
+            srpt_cfg,
+            &candidates,
+            selected,
+        ),
+    }
+}
+
+/// Non-mutating peek of the next pending prompt index for PLE queue prefetch
+/// when `ATLAS_PREFILL_SRPT_SLO_ALIGN=1` is active.
+#[must_use]
+pub(super) fn peek_next_pending_prompt_index(
+    requests: &[InferenceRequest],
+    policy: &dyn SchedulingPolicy,
+    active_len: usize,
+    prefilling_len: usize,
+    interleave_active: bool,
+) -> Option<usize> {
+    if requests.is_empty() {
+        return None;
+    }
+    if requests[0].has_images() {
+        return Some(0);
+    }
+    let text_prefix_len = requests
+        .iter()
+        .position(InferenceRequest::has_images)
+        .unwrap_or(requests.len());
+    let text_requests = &requests[..text_prefix_len];
+    let infos: Vec<PendingRequestInfo> = text_requests
+        .iter()
+        .enumerate()
+        .map(|(i, req)| PendingRequestInfo {
+            prompt_len: req.prompt_len(),
+            index: i,
+        })
+        .collect();
+    let srpt_cfg = super::prefill_slo::prefill_srpt::SrptConfig::from_env(interleave_active);
+    let idle_drain = active_len == 0 && prefilling_len == 0;
+    peek_pending_with_srpt(policy, text_requests, &infos, 1, idle_drain, srpt_cfg, None)
+        .first()
+        .copied()
+}
+
+/// Phase 1 of an aligned SLO tick: acquire `pending`, prune dead entries,
+/// perform a non-mutating peek of the next admissible request, record its
+/// stable identity, and release `pending` BEFORE `plan_tick` runs.
+#[allow(clippy::too_many_arguments)]
+fn peek_pending_candidate_for_tick(
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    vision_in_flight: bool,
+    gate: &super::queue_gate::QueueGate,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    max_vision_slots: usize,
+    tracker: Option<&super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+) -> Option<PeekedPendingCandidate> {
+    let (ref mtx, ref cv) = **pending;
+    let mut g = mtx.lock();
+    let pruned = super::admission::prune_dead_pending_requests(&mut g.requests, Instant::now());
+    if pruned > 0 {
+        gate.leave(pruned);
+        cv.notify_all();
+    }
+    if vision_in_flight || g.requests.is_empty() {
+        return None;
+    }
+    let timings: Vec<ActiveSeqTiming> = active
+        .iter()
+        .map(|a| ActiveSeqTiming {
+            last_token_time: a.last_token_time,
+        })
+        .collect();
+    if !policy.should_prefill(&timings) {
+        return None;
+    }
+    let in_flight = active.len() + prefilling.len();
+    let cap_hint = max_batch_size.saturating_sub(in_flight);
+    if cap_hint == 0 {
+        return None;
+    }
+    let max_vision_slots = max_vision_slots.clamp(DEFAULT_VISION_MAX_SLOTS, MAX_VISION_MAX_SLOTS);
+    let chosen_idx = if g.requests[0].has_images() {
+        if max_vision_slots <= 1 {
+            (active.is_empty() && prefilling.is_empty() && swapped.is_empty()).then_some(0)
+        } else {
+            (max_vision_slots.saturating_sub(in_flight).min(cap_hint) > 0).then_some(0)
+        }
+    } else {
+        let text_prefix_len = g
+            .requests
+            .iter()
+            .position(InferenceRequest::has_images)
+            .unwrap_or(g.requests.len());
+        let text_requests = &g.requests[..text_prefix_len];
+        let infos: Vec<PendingRequestInfo> = text_requests
+            .iter()
+            .enumerate()
+            .map(|(i, req)| PendingRequestInfo {
+                prompt_len: req.prompt_len(),
+                index: i,
+            })
+            .collect();
+        let idle_drain = active.is_empty() && prefilling.is_empty();
+        peek_pending_with_srpt(
+            policy,
+            text_requests,
+            &infos,
+            cap_hint,
+            idle_drain,
+            srpt_cfg,
+            tracker,
+        )
+        .first()
+        .copied()
+    }?;
+    let req = g.requests.get(chosen_idx)?;
+    Some(PeekedPendingCandidate {
+        candidate: super::prefill_slo::Candidate {
+            offset: 0,
+            remaining: req.prompt_len(),
+        },
+        id: PendingRequestId::from_request(req),
+    })
+}
+
+/// Phase 3 of an aligned SLO tick: remove the exact `pinned_target` by ID (or
+/// fall through to normal drain when no single-request SLO target was pinned).
+///
+/// If `pinned_target` disappeared between Phase 1 and Phase 3 (e.g. concurrent
+/// cancellation), returns an empty batch without falling back to a different
+/// request so the caller can clear the stale SLO plan cleanly.
+#[allow(clippy::too_many_arguments)]
+fn drain_pending_requests_with_target(
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    gate: &super::queue_gate::QueueGate,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    max_vision_slots: usize,
+    pinned_target: Option<PendingRequestId>,
+    tracker: Option<&mut super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+) -> (Vec<InferenceRequest>, bool) {
+    let Some(target_id) = pinned_target else {
+        let drained = drain_pending_requests_with_vision_slots_and_srpt_cfg(
+            pending,
+            active,
+            prefilling,
+            swapped,
+            policy,
+            max_batch_size,
+            gate,
+            srpt_cfg,
+            max_vision_slots,
+            tracker,
+        );
+        let has_remaining = !pending.0.lock().requests.is_empty();
+        return (drained, has_remaining);
+    };
+
+    let (ref mtx, ref cv) = **pending;
+    let mut g = mtx.lock();
+    let pruned = super::admission::prune_dead_pending_requests(&mut g.requests, Instant::now());
+    if pruned > 0 {
+        gate.leave(pruned);
+        cv.notify_all();
+    }
+
+    let timings: Vec<ActiveSeqTiming> = active
+        .iter()
+        .map(|a| ActiveSeqTiming {
+            last_token_time: a.last_token_time,
+        })
+        .collect();
+    let in_flight = active.len() + prefilling.len();
+    if g.requests.is_empty() || !policy.should_prefill(&timings) {
+        crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+        return (Vec::new(), !g.requests.is_empty());
+    }
+
+    let cap = max_batch_size.saturating_sub(in_flight);
+    if cap == 0 {
+        crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+        return (Vec::new(), !g.requests.is_empty());
+    }
+
+    let Some(target_pos) = g
+        .requests
+        .iter()
+        .position(|req| PendingRequestId::from_request(req) == target_id)
+    else {
+        crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+        return (Vec::new(), !g.requests.is_empty());
+    };
+
+    let max_vision_slots = max_vision_slots.clamp(DEFAULT_VISION_MAX_SLOTS, MAX_VISION_MAX_SLOTS);
+    let selected = if g.requests[0].has_images() {
+        if max_vision_slots <= 1 {
+            if target_pos == 0 && active.is_empty() && prefilling.is_empty() && swapped.is_empty() {
+                vec![0]
+            } else {
+                crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+                return (Vec::new(), !g.requests.is_empty());
+            }
+        } else {
+            let vision_headroom = max_vision_slots.saturating_sub(in_flight).min(cap);
+            let vision_prefix_len = g
+                .requests
+                .iter()
+                .position(|req| !req.has_images())
+                .unwrap_or(g.requests.len());
+            if vision_headroom == 0 || target_pos >= vision_prefix_len {
+                crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+                return (Vec::new(), !g.requests.is_empty());
+            }
+            let mut picks = Vec::with_capacity(vision_headroom.min(vision_prefix_len));
+            picks.push(target_pos);
+            for idx in 0..vision_prefix_len {
+                if picks.len() >= vision_headroom {
+                    break;
+                }
+                if idx != target_pos {
+                    picks.push(idx);
+                }
+            }
+            picks
+        }
+    } else {
+        let text_prefix_len = g
+            .requests
+            .iter()
+            .position(InferenceRequest::has_images)
+            .unwrap_or(g.requests.len());
+        if target_pos >= text_prefix_len {
+            crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+            return (Vec::new(), !g.requests.is_empty());
+        }
+        let text_requests = &g.requests[..text_prefix_len];
+        let idle_drain = active.is_empty() && prefilling.is_empty();
+        let mut picks = Vec::with_capacity(cap.min(text_prefix_len));
+        picks.push(target_pos);
+        if cap > 1 && text_prefix_len > 1 {
+            let infos: Vec<PendingRequestInfo> = text_requests
+                .iter()
+                .enumerate()
+                .map(|(i, req)| PendingRequestInfo {
+                    prompt_len: req.prompt_len(),
+                    index: i,
+                })
+                .collect();
+            let ranked = peek_pending_with_srpt(
+                policy,
+                text_requests,
+                &infos,
+                cap,
+                idle_drain,
+                srpt_cfg,
+                tracker.as_deref(),
+            );
+            for idx in ranked {
+                if picks.len() >= cap {
+                    break;
+                }
+                if idx != target_pos {
+                    picks.push(idx);
+                }
+            }
+        }
+        if srpt_cfg.enabled && (idle_drain || text_prefix_len > 1) {
+            commit_pending_srpt_selection(srpt_cfg, text_requests, &picks, tracker);
+        }
+        picks
+    };
+
+    let mut remove_indices = selected.clone();
+    remove_indices.sort_unstable_by(|a, b| b.cmp(a));
+    let mut taken: Vec<(usize, InferenceRequest)> = Vec::with_capacity(selected.len());
+    for idx in remove_indices {
+        taken.push((idx, g.requests.remove(idx)));
+    }
+
+    let mut result = Vec::with_capacity(selected.len());
+    for &sel_idx in &selected {
+        if let Some(pos) = taken.iter().position(|(i, _)| *i == sel_idx) {
+            let (_, req) = taken.swap_remove(pos);
+            result.push(req);
+        }
+    }
+    crate::metrics::compat_metrics::set_scheduler_counts(in_flight, g.requests.len());
+    if !result.is_empty() {
+        cv.notify_all();
+    }
+    (result, !g.requests.is_empty())
+}
+
+/// Plan one SLO tick and drain pending requests with aligned candidate
+/// selection (`ATLAS_PREFILL_SRPT_SLO_ALIGN=1`).
+///
+/// Lock discipline: `pending.0` is never held across `slo_interleave.plan_tick`
+/// or `drain_pending_requests_with_target`. `plan_tick` runs exactly once per
+/// tick; if the pinned pending request vanished before removal, returns empty
+/// and clears the stale SLO decision instead of falling back to another prompt.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_and_drain_for_tick_aligned(
+    slo_interleave: &mut super::prefill_slo::SloRuntime,
+    legacy_tick: Option<&super::prefill_interleave::TickPlan>,
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    vision_in_flight: bool,
+    prefill_sees_active: bool,
+    prefill_chunk_with_active_decode: Option<usize>,
+    tick_chunk_tokens: usize,
+    single_chunk_required: bool,
+) -> (super::prefill_slo::TickPlan, Vec<InferenceRequest>) {
+    let srpt_cfg = super::prefill_slo::prefill_srpt::SrptConfig::from_env(slo_interleave.engaged());
+    plan_and_drain_for_tick_aligned_inner(
+        slo_interleave,
+        legacy_tick,
+        pending,
+        active,
+        prefilling,
+        swapped,
+        policy,
+        max_batch_size,
+        vision_in_flight,
+        prefill_sees_active,
+        prefill_chunk_with_active_decode,
+        tick_chunk_tokens,
+        single_chunk_required,
+        &super::queue_gate::QUEUE_GATE,
+        srpt_cfg,
+        vision_max_slots_from_env(),
+        None,
+        || {},
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn plan_and_drain_for_tick_aligned_inner(
+    slo_interleave: &mut super::prefill_slo::SloRuntime,
+    legacy_tick: Option<&super::prefill_interleave::TickPlan>,
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    vision_in_flight: bool,
+    prefill_sees_active: bool,
+    prefill_chunk_with_active_decode: Option<usize>,
+    tick_chunk_tokens: usize,
+    single_chunk_required: bool,
+    gate: &super::queue_gate::QueueGate,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    max_vision_slots: usize,
+    tracker: Option<&mut super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+    after_plan: impl FnOnce(),
+) -> (super::prefill_slo::TickPlan, Vec<InferenceRequest>) {
+    let (slo_candidate, pinned_target) = if !prefilling.is_empty() {
+        let idx = if prefilling.len() > 1 && prefill_sees_active {
+            super::phase_continue_prefills::peek_active_continue_index(prefilling, srpt_cfg)
+        } else {
+            0
+        };
+        let p = &prefilling[idx];
+        (
+            Some(super::prefill_slo::Candidate {
+                offset: p.chunk_offset,
+                remaining: p.prompt_tokens.len().saturating_sub(p.chunk_offset),
+            }),
+            None,
+        )
+    } else {
+        let peeked = peek_pending_candidate_for_tick(
+            pending,
+            active,
+            prefilling,
+            swapped,
+            policy,
+            max_batch_size,
+            vision_in_flight,
+            gate,
+            srpt_cfg,
+            max_vision_slots,
+            tracker.as_deref(),
+        );
+        (peeked.map(|p| p.candidate), peeked.map(|p| p.id))
+    };
+
+    let mut tick_plan = slo_interleave.plan_tick(
+        slo_candidate,
+        prefill_sees_active,
+        prefill_chunk_with_active_decode,
+        tick_chunk_tokens,
+        single_chunk_required,
+    );
+    let admit_batch_cap = if vision_in_flight {
+        0
+    } else if slo_interleave.engaged()
+        && prefilling.is_empty()
+        && prefill_sees_active
+        && pinned_target.is_none()
+    {
+        // Close the peek->drain arrival race while decoding under SLO: if no
+        // request was admissible at Phase 1 (empty queue or `should_prefill`
+        // false), admit nothing this tick so a fresh arrival waits for the
+        // next tick's aligned SLO plan instead of entering unplanned at 512.
+        0
+    } else {
+        match legacy_tick {
+            Some(tick) => tick.drain_limit(max_batch_size, active.len(), prefilling.len()),
+            None => tick_plan.admission_batch_cap(max_batch_size, active.len(), prefilling.len()),
+        }
+    };
+
+    after_plan();
+
+    let pinned_for_drain = tick_plan
+        .plan
+        .slo
+        .is_some()
+        .then_some(pinned_target)
+        .flatten();
+    let (new_reqs, has_remaining_pending) = drain_pending_requests_with_target(
+        pending,
+        active,
+        prefilling,
+        swapped,
+        policy,
+        admit_batch_cap,
+        gate,
+        srpt_cfg,
+        max_vision_slots,
+        pinned_for_drain,
+        tracker,
+    );
+    if pinned_for_drain.is_some() && new_reqs.is_empty() {
+        tick_plan.plan.slo = None;
+        slo_interleave.clear_stale_decision(has_remaining_pending);
+    }
+    (tick_plan, new_reqs)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn drain_pending_requests_with_vision_slots(
     pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
@@ -272,6 +795,34 @@ pub(super) fn drain_pending_requests_with_vision_slots(
     gate: &super::queue_gate::QueueGate,
     interleave_active: bool,
     max_vision_slots: usize,
+) -> Vec<InferenceRequest> {
+    let srpt_cfg = super::prefill_slo::prefill_srpt::SrptConfig::from_env(interleave_active);
+    drain_pending_requests_with_vision_slots_and_srpt_cfg(
+        pending,
+        active,
+        prefilling,
+        swapped,
+        policy,
+        max_batch_size,
+        gate,
+        srpt_cfg,
+        max_vision_slots,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_pending_requests_with_vision_slots_and_srpt_cfg(
+    pending: &Arc<(Mutex<PendingQueue>, Condvar)>,
+    active: &[ActiveSeq],
+    prefilling: &[PrefillInProgress],
+    swapped: &[SwappedSeq],
+    policy: &dyn SchedulingPolicy,
+    max_batch_size: usize,
+    gate: &super::queue_gate::QueueGate,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    max_vision_slots: usize,
+    tracker: Option<&mut super::prefill_slo::prefill_srpt::SrptWaitTracker>,
 ) -> Vec<InferenceRequest> {
     let (ref mtx, ref cv) = **pending;
     let mut g = mtx.lock();
@@ -400,15 +951,14 @@ pub(super) fn drain_pending_requests_with_vision_slots(
                 index: i,
             })
             .collect();
-        let srpt_enabled =
-            super::prefill_slo::prefill_srpt::SrptConfig::from_env(interleave_active).enabled;
-        select_pending_with_srpt(
+        select_pending_with_srpt_cfg(
             policy,
             text_requests,
             &infos,
             cap,
             active.is_empty() && prefilling.is_empty(),
-            srpt_enabled,
+            srpt_cfg,
+            tracker,
         )
     };
 
@@ -444,6 +994,7 @@ pub(super) fn drain_pending_requests_with_vision_slots(
 /// aging and FIFO tie-breaking when SRPT is enabled (`ATLAS_PREFILL_SRPT=1`,
 /// or unset while SLO interleave is active), otherwise deferring to
 /// `policy.select_prefills`.
+#[cfg_attr(not(test), allow(dead_code))]
 fn select_pending_with_srpt(
     policy: &dyn SchedulingPolicy,
     requests: &[InferenceRequest],
@@ -452,22 +1003,30 @@ fn select_pending_with_srpt(
     idle_drain: bool,
     srpt_enabled: bool,
 ) -> Vec<usize> {
-    if srpt_enabled && (idle_drain || requests.len() > 1) {
-        let cfg = super::prefill_slo::prefill_srpt::SrptConfig {
-            enabled: true,
-            ..super::prefill_slo::prefill_srpt::SrptConfig::default()
+    let srpt_cfg = super::prefill_slo::prefill_srpt::SrptConfig {
+        enabled: srpt_enabled,
+        ..super::prefill_slo::prefill_srpt::SrptConfig::default()
+    };
+    select_pending_with_srpt_cfg(policy, requests, infos, cap, idle_drain, srpt_cfg, None)
+}
+
+fn select_pending_with_srpt_cfg(
+    policy: &dyn SchedulingPolicy,
+    requests: &[InferenceRequest],
+    infos: &[PendingRequestInfo],
+    cap: usize,
+    idle_drain: bool,
+    srpt_cfg: super::prefill_slo::prefill_srpt::SrptConfig,
+    tracker: Option<&mut super::prefill_slo::prefill_srpt::SrptWaitTracker>,
+) -> Vec<usize> {
+    if srpt_cfg.enabled && (idle_drain || requests.len() > 1) {
+        let candidates = pending_srpt_candidates(requests);
+        return match tracker {
+            Some(local) => local.select_pending_order(srpt_cfg, &candidates, cap),
+            None => {
+                super::prefill_slo::prefill_srpt::select_pending_indices(srpt_cfg, &candidates, cap)
+            }
         };
-        let candidates: Vec<(u64, usize)> = requests
-            .iter()
-            .map(|req| {
-                let key = super::prefill_slo::prefill_srpt::pending_wait_key(
-                    req.prompt_tokens().as_ptr() as usize,
-                    req.prompt_len(),
-                );
-                (key, req.prompt_len())
-            })
-            .collect();
-        return super::prefill_slo::prefill_srpt::select_pending_indices(cfg, &candidates, cap);
     }
     policy.select_prefills(infos, cap)
 }

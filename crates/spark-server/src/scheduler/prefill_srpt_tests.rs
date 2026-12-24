@@ -360,3 +360,46 @@ fn srpt_disabled_preserves_strict_fifo_parity() {
         vec![0, 1]
     );
 }
+
+#[test]
+fn srpt_slo_align_env_defaults_off_and_enables_on_one_or_true() {
+    assert!(!parse_srpt_slo_align(None));
+    assert!(!parse_srpt_slo_align(Some("")));
+    assert!(!parse_srpt_slo_align(Some("0")));
+    assert!(!parse_srpt_slo_align(Some("false")));
+    assert!(parse_srpt_slo_align(Some("1")));
+    assert!(parse_srpt_slo_align(Some(" 1 ")));
+    assert!(parse_srpt_slo_align(Some("true")));
+    assert!(parse_srpt_slo_align(Some("TRUE")));
+}
+
+#[test]
+fn srpt_peek_does_not_mutate_wait_ticks_and_matches_select() {
+    let cfg = SrptConfig::default();
+    let mut tracker = SrptWaitTracker::new();
+    let pending = [(100u64, 18_112usize), (200u64, 18_111usize)];
+
+    // Repeated peeks must return the same winner without mutating wait_ticks.
+    for _ in 0..5 {
+        assert_eq!(tracker.peek_pending_order(cfg, &pending, 1), vec![1]);
+        assert_eq!(tracker.wait_ticks(100), 0);
+        assert_eq!(tracker.wait_ticks(200), 0);
+    }
+
+    // Committing once ages only the skipped entry by exactly 1.
+    tracker.commit_pending_selection(cfg, &pending, &[1]);
+    assert_eq!(tracker.wait_ticks(100), 1);
+    assert_eq!(tracker.wait_ticks(200), 0);
+
+    // In-flight peek is also strictly non-mutating and agrees with select_in_flight.
+    let mut in_flight_tracker = SrptWaitTracker::new();
+    let in_flight = [(10u64, 7_680usize, 512usize), (20u64, 1_024usize, 512usize)];
+    for _ in 0..5 {
+        assert_eq!(in_flight_tracker.peek_in_flight(cfg, &in_flight), Some(1));
+        assert_eq!(in_flight_tracker.wait_ticks(10), 0);
+        assert_eq!(in_flight_tracker.wait_ticks(20), 0);
+    }
+    assert_eq!(in_flight_tracker.select_in_flight(cfg, &in_flight), Some(1));
+    assert_eq!(in_flight_tracker.wait_ticks(10), 1);
+    assert_eq!(in_flight_tracker.wait_ticks(20), 0);
+}

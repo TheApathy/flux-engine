@@ -39,6 +39,24 @@ use parking_lot::Mutex;
 /// Environment selector: `"0"` disables SRPT back to strict FIFO; `"1"` forces
 /// SRPT on; unset defaults to enabled whenever SLO interleave is active.
 pub const SRPT_ENABLE_ENV: &str = "ATLAS_PREFILL_SRPT";
+/// Default-OFF rollout gate aligning SLO candidate peeking with SRPT/policy
+/// admission and in-flight selection (without holding `PendingQueue` across
+/// `plan_tick`).
+pub const SRPT_SLO_ALIGN_ENV: &str = "ATLAS_PREFILL_SRPT_SLO_ALIGN";
+
+/// Parse `ATLAS_PREFILL_SRPT_SLO_ALIGN`: default OFF, enabled only on `"1"` or `"true"`.
+#[must_use]
+pub fn parse_srpt_slo_align(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Cached `ATLAS_PREFILL_SRPT_SLO_ALIGN` flag (default OFF).
+#[must_use]
+pub fn srpt_slo_align_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| parse_srpt_slo_align(std::env::var(SRPT_SLO_ALIGN_ENV).ok().as_deref()))
+}
 /// Priority credit (in tokens) accrued per skipped tick to prevent starvation.
 pub const DEFAULT_AGING_TOKENS_PER_TICK: usize = 256;
 /// Minimum effective-remaining margin a pending prompt must beat an in-flight
@@ -259,15 +277,14 @@ impl SrptWaitTracker {
         self.wait_ticks.get(&key).copied().unwrap_or(0)
     }
 
-    /// Select one in-flight prefill index from `(wait_key, remaining_tokens, chunk_offset)`
-    /// tuples, resetting the chosen entry's wait ticks and aging every skipped entry.
-    pub fn select_in_flight(
-        &mut self,
+    /// Non-mutating peek of the in-flight prefill index that [`Self::select_in_flight`]
+    /// would choose for `candidates`. Does not modify `wait_ticks`.
+    #[must_use]
+    pub fn peek_in_flight(
+        &self,
         cfg: SrptConfig,
         candidates: &[(u64, usize, usize)],
     ) -> Option<usize> {
-        self.wait_ticks
-            .retain(|key, _| candidates.iter().any(|(k, _, _)| k == key));
         if candidates.is_empty() {
             return None;
         }
@@ -283,7 +300,7 @@ impl SrptWaitTracker {
                 },
             )
             .collect();
-        let chosen = match select_prefill_work(cfg, &in_flight, &[], 1, 0, false) {
+        match select_prefill_work(cfg, &in_flight, &[], 1, 0, false) {
             SrptSelection::ContinueInFlight {
                 prefill_idx,
                 remaining_tokens,
@@ -295,10 +312,22 @@ impl SrptWaitTracker {
                     chunk_offset,
                     "SRPT selected in-flight prefill continuation"
                 );
-                prefill_idx
+                Some(prefill_idx)
             }
-            SrptSelection::AdmitPending { .. } | SrptSelection::Idle => return None,
-        };
+            SrptSelection::AdmitPending { .. } | SrptSelection::Idle => None,
+        }
+    }
+
+    /// Select one in-flight prefill index from `(wait_key, remaining_tokens, chunk_offset)`
+    /// tuples, resetting the chosen entry's wait ticks and aging every skipped entry.
+    pub fn select_in_flight(
+        &mut self,
+        cfg: SrptConfig,
+        candidates: &[(u64, usize, usize)],
+    ) -> Option<usize> {
+        self.wait_ticks
+            .retain(|key, _| candidates.iter().any(|(k, _, _)| k == key));
+        let chosen = self.peek_in_flight(cfg, candidates)?;
         for (idx, &(key, _, _)) in candidates.iter().enumerate() {
             if idx == chosen {
                 self.wait_ticks.insert(key, 0);
@@ -310,26 +339,21 @@ impl SrptWaitTracker {
         Some(chosen)
     }
 
-    /// Select up to `capacity` pending request indices from `(wait_key, prompt_tokens)`
-    /// tuples in SRPT order (with aging and FIFO tie-breaking), aging any skipped entries.
-    pub fn select_pending_order(
-        &mut self,
+    /// Non-mutating peek of up to `capacity` pending request indices in SRPT order
+    /// (with current aging and FIFO tie-breaking). Does not modify `wait_ticks`.
+    #[must_use]
+    pub fn peek_pending_order(
+        &self,
         cfg: SrptConfig,
         candidates: &[(u64, usize)],
         capacity: usize,
     ) -> Vec<usize> {
-        self.wait_ticks
-            .retain(|key, _| candidates.iter().any(|(k, _)| k == key));
         let take = capacity.min(candidates.len());
         if take == 0 {
             return Vec::new();
         }
         if !cfg.enabled {
-            let selected: Vec<usize> = (0..take).collect();
-            for &idx in &selected {
-                self.wait_ticks.remove(&candidates[idx].0);
-            }
-            return selected;
+            return (0..take).collect();
         }
 
         let mut pending: Vec<PendingPrefill> = candidates
@@ -342,7 +366,7 @@ impl SrptWaitTracker {
             })
             .collect();
 
-        let selected: Vec<usize> = if take == 1 {
+        if take == 1 {
             match select_prefill_work(cfg, &[], &pending, 0, 0, true) {
                 SrptSelection::AdmitPending {
                     pending_idx,
@@ -364,8 +388,27 @@ impl SrptWaitTracker {
                 .take(take)
                 .map(|p| p.pending_idx)
                 .collect()
-        };
+        }
+    }
 
+    /// Commit wait-tick aging for a pending selection: prune stale keys, drop
+    /// admitted entries, and age every skipped entry by 1 tick when SRPT is enabled.
+    pub fn commit_pending_selection(
+        &mut self,
+        cfg: SrptConfig,
+        candidates: &[(u64, usize)],
+        selected: &[usize],
+    ) {
+        self.wait_ticks
+            .retain(|key, _| candidates.iter().any(|(k, _)| k == key));
+        if !cfg.enabled {
+            for &idx in selected {
+                if let Some(&(key, _)) = candidates.get(idx) {
+                    self.wait_ticks.remove(&key);
+                }
+            }
+            return;
+        }
         for (idx, &(key, _)) in candidates.iter().enumerate() {
             if selected.contains(&idx) {
                 self.wait_ticks.remove(&key);
@@ -374,12 +417,33 @@ impl SrptWaitTracker {
                 *entry = entry.saturating_add(1);
             }
         }
+    }
+
+    /// Select up to `capacity` pending request indices from `(wait_key, prompt_tokens)`
+    /// tuples in SRPT order (with aging and FIFO tie-breaking), aging any skipped entries.
+    pub fn select_pending_order(
+        &mut self,
+        cfg: SrptConfig,
+        candidates: &[(u64, usize)],
+        capacity: usize,
+    ) -> Vec<usize> {
+        let selected = self.peek_pending_order(cfg, candidates, capacity);
+        self.commit_pending_selection(cfg, candidates, &selected);
         selected
     }
 }
 
 static IN_FLIGHT_WAIT_TRACKER: OnceLock<Mutex<SrptWaitTracker>> = OnceLock::new();
 static PENDING_WAIT_TRACKER: OnceLock<Mutex<SrptWaitTracker>> = OnceLock::new();
+
+/// Non-mutating process-wide in-flight SRPT peek used by SLO tick planning.
+#[must_use]
+pub fn peek_in_flight_index(cfg: SrptConfig, candidates: &[(u64, usize, usize)]) -> Option<usize> {
+    IN_FLIGHT_WAIT_TRACKER
+        .get_or_init(|| Mutex::new(SrptWaitTracker::new()))
+        .lock()
+        .peek_in_flight(cfg, candidates)
+}
 
 /// Process-wide in-flight SRPT selector used by `phase_continue_prefills`.
 pub fn select_in_flight_index(
@@ -390,6 +454,28 @@ pub fn select_in_flight_index(
         .get_or_init(|| Mutex::new(SrptWaitTracker::new()))
         .lock()
         .select_in_flight(cfg, candidates)
+}
+
+/// Non-mutating process-wide pending-queue SRPT peek used by SLO tick planning
+/// and PLE queue prefetch.
+#[must_use]
+pub fn peek_pending_indices(
+    cfg: SrptConfig,
+    candidates: &[(u64, usize)],
+    capacity: usize,
+) -> Vec<usize> {
+    PENDING_WAIT_TRACKER
+        .get_or_init(|| Mutex::new(SrptWaitTracker::new()))
+        .lock()
+        .peek_pending_order(cfg, candidates, capacity)
+}
+
+/// Commit wait-tick updates for an already-selected set of pending indices.
+pub fn commit_pending_selection(cfg: SrptConfig, candidates: &[(u64, usize)], selected: &[usize]) {
+    PENDING_WAIT_TRACKER
+        .get_or_init(|| Mutex::new(SrptWaitTracker::new()))
+        .lock()
+        .commit_pending_selection(cfg, candidates, selected);
 }
 
 /// Process-wide pending-queue SRPT selector used by `mod_helpers::drain_pending_requests`.

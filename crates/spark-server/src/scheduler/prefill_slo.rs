@@ -552,6 +552,13 @@ impl SloRuntime {
     pub fn steps_since_chunk(&self) -> u32 {
         self.steps_since_chunk
     }
+
+    /// Clear a planned single-request prediction when its pinned pending
+    /// request disappeared before admission (for example, concurrent cancel).
+    pub fn clear_stale_decision(&mut self, has_remaining_candidates: bool) {
+        self.prediction = None;
+        self.candidate_pending = has_remaining_candidates;
+    }
 }
 
 impl Drop for SloRuntime {
