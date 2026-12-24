@@ -638,6 +638,9 @@ mod tests {
             ("ATLAS_QWEN4_K5_BATCH_ATTN_QKV", "1"),
             ("ATLAS_MARCONI_EXACT", "1"),
             ("ATLAS_MARCONI_EXACT_ONLY", "1"),
+            ("ATLAS_PREFILL_SRPT_SLO_ALIGN", "1"),
+            ("ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4", "1"),
+            ("ATLAS_QWEN4_QSA_NVFP4_GQA12", "1"),
         ] {
             assert_eq!(
                 profile.env.get(key).map(String::as_str),
@@ -1234,7 +1237,7 @@ mod tests {
     fn every_builtin_recipe_with_prefill_native_avoids_fused_4bit_hc_prep_unless_allowlisted() {
         const ALLOWLIST: &[(&str, &str)] = &[(
             "qwen3.8/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local",
-            "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; PREP=0 is tracked for v1.3.8",
+            "v1.3.7/v1.3.8 keeps Flash-Next QAD5500 HC prefill in 4-bit to match measured runs; PREP=0 is tracked for a future release",
         )];
 
         let mut seen_allowlisted = std::collections::BTreeSet::new();

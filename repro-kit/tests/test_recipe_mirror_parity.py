@@ -42,22 +42,22 @@ OVERLAY_ENV_BASES = {
 # Every entry must name its concrete reason and must match an existing recipe.
 PREFILL_NATIVE_HC_FUSED_PREP_ALLOWLIST = {
     "qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml": (
-        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
-        "PREP=0 is tracked for v1.3.8"
+        "v1.3.7/v1.3.8 keeps Flash-Next QAD5500 HC prefill in 4-bit to match measured runs; "
+        "PREP=0 is tracked for a future release"
     ),
     "repro-kit/recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env": (
-        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
-        "PREP=0 is tracked for v1.3.8"
+        "v1.3.7/v1.3.8 keeps Flash-Next QAD5500 HC prefill in 4-bit to match measured runs; "
+        "PREP=0 is tracked for a future release"
     ),
     "recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env": (
-        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
-        "PREP=0 is tracked for v1.3.8"
+        "v1.3.7/v1.3.8 keeps Flash-Next QAD5500 HC prefill in 4-bit to match measured runs; "
+        "PREP=0 is tracked for a future release"
     ),
     "repro-kit/recipes/qwen38-flash-next-native-dense.toml": (
-        "v1.3.7 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for v1.3.8"
+        "v1.3.7/v1.3.8 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for a future release"
     ),
     "recipes/qwen38-flash-next-native-dense.toml": (
-        "v1.3.7 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for v1.3.8"
+        "v1.3.7/v1.3.8 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for a future release"
     ),
 }
 

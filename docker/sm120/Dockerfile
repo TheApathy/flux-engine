@@ -40,7 +40,7 @@ FROM --platform=linux/amd64 nvidia/cuda:13.0.3-devel-ubuntu24.04@sha256:b7ae301d
 ARG FLUX_TARGET_HW=rtx6000
 ARG FLUX_TARGET_MODEL=*
 ARG FLUX_TARGET_QUANT=*
-ARG FLUX_ENGINE_VERSION=1.3.7
+ARG FLUX_ENGINE_VERSION=1.3.8
 ARG ATLAS_EMBED_AOT_CUBIN=1
 # Optional parallelism caps (unset/empty = auto: all cores for rustc,
 # min(cores, 16) concurrent nvcc jobs in crates/atlas-kernels/build.rs).
@@ -113,7 +113,7 @@ RUN --mount=type=cache,id=flux-cargo-registry-amd64,target=/usr/local/cargo/regi
 FROM --platform=linux/amd64 nvidia/cuda:13.0.3-runtime-ubuntu24.04@sha256:76f46f3e649824ebd3685d3d86c42b0ea62af04f59242f419f56cd5804a72efb
 
 ARG FLUX_TARGET_HW=rtx6000
-ARG FLUX_ENGINE_VERSION=1.3.7
+ARG FLUX_ENGINE_VERSION=1.3.8
 
 LABEL org.opencontainers.image.title="Flux Engine (Blackwell SM120 / linux-amd64)" \
       org.opencontainers.image.description="Native Rust/CUDA inference engine for discrete NVIDIA Blackwell SM120 GPUs (RTX 50-series & RTX PRO 5000/6000), with FlashInfer FA2 prefill, single- and multi-GPU NCCL serving, and local qualification tools." \

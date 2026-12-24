@@ -4,6 +4,38 @@
 
 ---
 
+## [v1.3.8] — 2026-12-24 (Bit-Equal GQA-12 NVFP4 QSA Kernel, NVFP4 Batched-Verify CUDA Graphs & SRPT-Aligned SLO Prefill Planning)
+
+> **What changed from `v1.3.7`:**
+> - **Faster concurrent and long-context `Qwen3.8-Flash-Next` serving with bit-identical accuracy:** Adds a bit-equal GQA-12 NVFP4 sparse-attention decode/verify kernel (`ATLAS_QWEN4_QSA_NVFP4_GQA12=1`), NVFP4 batched-verify CUDA graph capture (`ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4=1`), and SRPT-aligned SLO prefill planning (`ATLAS_PREFILL_SRPT_SLO_ALIGN=1`), and enables all three in the shipped `Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` recipe (built-in YAML + both `.env` mirrors).
+> - **Measured impact on our GB10 harness (`Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid`, strict `12,288 MiB` floor, 6-arm symmetric A/B):**
+>   - **4×16K staggered concurrent prefill + decode (C4):** median wall across 8 rounds **`34.68 -> 29.45 s`** (`-5.23 s`; post-warmup 6-round median `34.52 -> 29.12 s`, `-5.40 s`), steady 4-stream decode step `123.78 -> 96.40 ms/step`, largest visible gap `1.61 -> 1.53 s`, `80/80` streams byte-identical text, `0` errors, `0` evictions.
+>   - **Fidelity (`55,671` scored tokens):** bit-identical to the last printed digit (`short 1.424818`, `32K 0.622003`, `overall 0.971056`, `0` non-finite).
+>   - **Multi-turn `>2K`-context agent decode (`go-transfer-ledger`, `300 s` cap, 6-arm alternating A/B):** `+10.7%..+13.0%` faster on matched `>2K`-context turns (`67.85 -> 75.14` to `77.51 -> 87.56 tok/s`), advancing `8–9 -> 11` steps and `0/3 -> 2/3` artefact passes within the deadline (all 6 runs reached the 300s conversation deadline without finishing).
+> - **Strict `12,288 MiB` memory floor unchanged:** No memory-floor relaxation or override; minimum `MemAvailable` remained `>= 16,109 MiB` across all measured runs.
+
+- **Added — Bit-Equal GQA-12 NVFP4 Sparse Attention Partial Kernel (`kernels/gb10/common/qwen4_qsa.cu`, `crates/spark-model/src/layers/qwen4_qsa.rs`):**
+  - Adds opt-in `ATLAS_QWEN4_QSA_NVFP4_GQA12=1` (enabled in the `Qwen3.8-Flash-Next` NVFP4 recipe; default OFF elsewhere) selecting `qwen4_qsa_sparse_attention_nvfp4_partial_rows_gqa12` on unmasked `12:1` GQA (`24` query heads, `2` KV heads, `head_dim=256`) NVFP4 frames.
+  - Decodes each selected K/V vector once per KV head for all 12 query heads while preserving exact `v2` warp token-walk and float accumulation order (`20.06 KiB` static SMEM, `0` register spills). Verified `memcmp` byte-identical to `v2` on GB10 at `1 / 5 / 20 / 40` rows (`0.114 -> 0.066 ms`, `0.54 -> 0.128 ms` [`4.22×`], `1.67 -> 0.39 ms` [`4.28×`], `3.11 -> 0.67 ms` [`4.64×`]).
+- **Added — NVFP4 Batched-Verify CUDA Graphs & Flat Dense `rows > 32` (`crates/spark-model/src/model/trait_impl/verify_qwen4_batched.rs`, `crates/spark-model/src/layers/qwen3_attention/trait_impl/cross_seq_verify.rs`):**
+  - Adds opt-in `ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4=1` (enabled in the `Qwen3.8-Flash-Next` NVFP4 recipe; default OFF elsewhere) lifting cross-sequence batched verify CUDA graphs to NVFP4 KV cache and routing dense `rows > 32` through flat `paged_decode_attn_nvfp4`, with `QWEN4_BATCHED_VERIFY_GRAPH_STATS` telemetry.
+  - Measured `96.3–96.7%` pure graph replay hit rate (`0` UMA evictions), `24/24` byte-exact parity streams, isolated ABBA multi-stream concurrency gains (mean across paired arms: `C2 +6.6%`, `C4 +2.5%`, `C8 +3.3%`, with OFF `C8` itself spanning `203.7–211.3 tok/s`), and no measurable C4 wall gain on its own.
+- **Added — SRPT-Aligned SLO Prefill Planning (`crates/spark-server/src/scheduler/{mod_helpers.rs,prefill_srpt.rs,phase_continue_prefills.rs,admission.rs}`):**
+  - Adds opt-in `ATLAS_PREFILL_SRPT_SLO_ALIGN=1` (enabled in the `Qwen3.8-Flash-Next` NVFP4 recipe; default OFF elsewhere) aligning SLO prefill candidate peeking with SRPT/policy selection and fixing `admit_batch_cap = 0` clamping.
+  - Eliminates 512-token fallback prefill ladders on 4×16K staggered arrivals (`first_chunks = [18090, 4096, 4096, 4096]`), reducing C4 median wall from `30.98 -> 29.45 s` (8 rounds) / `30.70 -> 29.12 s` (6 post-warmup rounds) on top of `GQA-12 + NVFP4 graphs`.
+- **Added — Opt-In Prefill QSA Tight Mask Word Scan (`ATLAS_QWEN4_PREFILL_QSA_TIGHT_MASK_WORDS=1`, default OFF):**
+  - Tightens 262K QSA prefill sparse mask word scans behind an opt-in flag (`crates/spark-model/src/layers/qwen4_qsa/prefill_fused_topk.rs`, `prefill_sparse.rs`); kept OFF by default and OFF in the shipped `Qwen3.8-Flash-Next` recipe.
+- **Updated — `Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` Built-In & `.env` Recipe (`qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml`, `recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env`, `repro-kit/recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env`):**
+  - Enabled `ATLAS_PREFILL_SRPT_SLO_ALIGN=1`, `ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4=1`, and `ATLAS_QWEN4_QSA_NVFP4_GQA12=1` across the built-in YAML and both `.env` mirrors (`179` keys synced 1-to-1).
+  - Fixed the incorrect model publisher comment on line 4 of `flux-qwen38-flash-next-mtp-nvfp4kv.env` (`local-inference-lab` -> `JMNI-Labs`).
+- **Known Limitations:**
+  - With the default speed settings (speculative population prior ON), repeating a question at temperature `0` can depend on earlier requests and produce different reasoning text.
+  - Answers of overlapping requests can depend on when the other request arrives.
+  - The shipped `Qwen3.8-Flash-Next` NVFP4 recipe keeps hyper-connection prefill in 4-bit (`ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=1`); switching to BF16 (`PREP=0`) is tracked for a future release.
+  - `flux-qwen38-flash-next-v133.env` and built-in `qwen3.8-flash-next-v133-local.yaml` still differ on the 8 keys noted under `v1.3.6`.
+
+---
+
 ## [v1.3.7] — 2026-12-24 (Qwen4-35B QTIP Memory & Accuracy Fixes, Qwen3.8-Flash-Next Recipe, Memory Safety & Follow-Up Reasoning Fixes)
 
 > **Who is affected / important behavior change from `v1.3.6`:**
