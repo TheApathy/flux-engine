@@ -2377,6 +2377,170 @@ extern "C" __global__ void __launch_bounds__(256) qwen4_qsa_sparse_attention_nvf
         num_splits, query_row_stride, block_table_row_stride, blockIdx.z);
 }
 
+// GQA-12 grouped form of qwen4_qsa_sparse_attention_nvfp4_partial_rows_v2 for
+// Qwen3.8-Flash-Next (24 query heads, 2 KV heads, head_dim 256).
+// Grid: [num_kv_heads, num_splits, num_rows], block [256, 1, 1]; same argument
+// list and same (partial_output, partial_max, partial_sum) layout as v2.
+//
+// Each selected K/V vector is loaded and decoded once for the 12 query heads
+// that share its KV head, instead of once per query head. Every head keeps the
+// v2 token chain (warp w walks slots split + w * num_splits, step 8 *
+// num_splits), the v2 lane layout and the v2 expressions, so the partials are
+// bit-equal to v2 (gated by nvfp4_partial_rows_gqa12_is_bit_equal_to_v2_on_gb10).
+extern "C" __global__ void __launch_bounds__(256) qwen4_qsa_sparse_attention_nvfp4_partial_rows_gqa12(
+    const __nv_bfloat16* __restrict__ query,
+    const unsigned char* __restrict__ k_pool,
+    const unsigned char* __restrict__ v_pool,
+    const int* __restrict__ token_indices,
+    const int* __restrict__ block_table,
+    float* __restrict__ partial_output,
+    float* __restrict__ partial_max,
+    float* __restrict__ partial_sum,
+    unsigned long long k_block_stride_bytes,
+    unsigned long long v_block_stride_bytes,
+    unsigned long long data_section_bytes,
+    unsigned int page_size,
+    unsigned int num_query_heads,
+    unsigned int num_kv_heads,
+    unsigned int head_dim,
+    float softmax_scale,
+    unsigned int num_splits,
+    unsigned int query_row_stride,
+    unsigned int block_table_row_stride) {
+    constexpr int GROUP = 12;
+    constexpr int SPA_WARPS = 8;
+    constexpr int LANE_DIMS = 8;  // 256 / 32
+    const unsigned int kv_head = blockIdx.x;
+    const unsigned int split = blockIdx.y;
+    const unsigned int row = blockIdx.z;
+    const unsigned int tid = threadIdx.x;
+    const unsigned int warp = tid >> 5;
+    const unsigned int lane = tid & 31u;
+    if (kv_head >= num_kv_heads || split >= num_splits || head_dim != 256u ||
+        num_query_heads != num_kv_heads * (unsigned int)GROUP || page_size == 0u) {
+        return;
+    }
+    const unsigned int first_head = kv_head * (unsigned int)GROUP;
+    const __nv_bfloat16* q_ptr = query + (unsigned long long)row * query_row_stride +
+                                 (unsigned long long)first_head * 256ull;
+    const int* row_bt = block_table + (unsigned long long)row * block_table_row_stride;
+    const int* row_indices = token_indices + (unsigned long long)row * OUTPUT_WIDTH;
+
+    __shared__ float s_q[GROUP][256];
+#pragma unroll
+    for (int h = 0; h < GROUP; ++h) {
+        s_q[h][tid] = __bfloat162float(q_ptr[(unsigned int)h * 256u + tid]);
+    }
+    __syncthreads();
+
+    float running_max[GROUP];
+    float running_sum[GROUP];
+    float acc[GROUP][LANE_DIMS];
+#pragma unroll
+    for (int h = 0; h < GROUP; ++h) {
+        running_max[h] = -CUDART_INF_F;
+        running_sum[h] = 0.0f;
+#pragma unroll
+        for (int i = 0; i < LANE_DIMS; ++i) acc[h][i] = 0.0f;
+    }
+
+    for (int slot = (int)(split + warp * num_splits); slot < OUTPUT_WIDTH;
+         slot += (int)(num_splits * (unsigned int)SPA_WARPS)) {
+        const int token_idx = row_indices[slot];
+        if (token_idx < 0) continue;
+        const int page_id = row_bt[(unsigned int)token_idx / page_size];
+        if (page_id < 0) continue;
+        const unsigned int offset = (unsigned int)token_idx % page_size;
+        const unsigned long long elem_base =
+            (unsigned long long)(offset * num_kv_heads + kv_head) * 256ull;
+        const unsigned char* k_block =
+            k_pool + (unsigned long long)page_id * k_block_stride_bytes;
+        const unsigned char* v_block =
+            v_pool + (unsigned long long)page_id * v_block_stride_bytes;
+
+        // One K and one V load per token, in flight together.
+        float k_reg[LANE_DIMS];
+        float v_reg[LANE_DIMS];
+#pragma unroll
+        for (int i = 0; i < LANE_DIMS; ++i) {
+            const unsigned int d = lane + (unsigned int)(i * 32);
+            k_reg[i] = load_nvfp4(k_block, elem_base + d, data_section_bytes);
+            v_reg[i] = load_nvfp4(v_block, elem_base + d, data_section_bytes);
+        }
+
+#pragma unroll
+        for (int h = 0; h < GROUP; ++h) {
+            float score = 0.0f;
+#pragma unroll
+            for (int i = 0; i < LANE_DIMS; ++i) {
+                score += s_q[h][lane + (unsigned int)(i * 32)] * k_reg[i];
+            }
+            score = warp_sum(score);
+            const float total_score = __shfl_sync(0xffffffffu, score, 0) * softmax_scale;
+
+            const float next_max = fmaxf(running_max[h], total_score);
+            const float scale_old =
+                running_sum[h] == 0.0f ? 0.0f : expf(running_max[h] - next_max);
+            const float weight = expf(total_score - next_max);
+            running_sum[h] = running_sum[h] * scale_old + weight;
+            running_max[h] = next_max;
+#pragma unroll
+            for (int i = 0; i < LANE_DIMS; ++i) {
+                acc[h][i] = acc[h][i] * scale_old + weight * v_reg[i];
+            }
+        }
+    }
+
+    // Warp-level reduction, one head at a time through one 8 KiB buffer.
+    // Fully unrolled on purpose: a runtime head index would push acc[][] out of
+    // registers into local memory for the whole kernel.
+    __shared__ float s_acc[SPA_WARPS][256];
+    __shared__ float s_max[SPA_WARPS];
+    __shared__ float s_sum[SPA_WARPS];
+#pragma unroll
+    for (int h = 0; h < GROUP; ++h) {
+#pragma unroll
+        for (int i = 0; i < LANE_DIMS; ++i) {
+            s_acc[warp][lane + (unsigned int)(i * 32)] = acc[h][i];
+        }
+        if (lane == 0u) {
+            s_max[warp] = running_max[h];
+            s_sum[warp] = running_sum[h];
+        }
+        __syncthreads();
+
+        float m = -CUDART_INF_F;
+#pragma unroll
+        for (int w = 0; w < SPA_WARPS; ++w) {
+            if (s_sum[w] > 0.0f) {
+                m = fmaxf(m, s_max[w]);
+            }
+        }
+        float total_sum = 0.0f;
+        float total_acc = 0.0f;
+        if (m > -CUDART_INF_F) {
+#pragma unroll
+            for (int w = 0; w < SPA_WARPS; ++w) {
+                const float w_sum = s_sum[w];
+                if (w_sum > 0.0f) {
+                    const float scale = expf(s_max[w] - m);
+                    total_sum += w_sum * scale;
+                    total_acc += s_acc[w][tid] * scale;
+                }
+            }
+        }
+        const unsigned int part =
+            (row * num_query_heads + first_head + (unsigned int)h) * num_splits + split;
+        partial_output[(unsigned long long)part * 256ull + tid] = total_acc;
+        if (tid == 0u) {
+            partial_max[part] = m;
+            partial_sum[part] = total_sum;
+        }
+        // The next head overwrites the buffers read above.
+        __syncthreads();
+    }
+}
+
 // ===========================================================================
 // Cross-Sequence Batched QSA Verify Kernels (C2-C16, 0-ULP, 0 B spill)
 // ===========================================================================

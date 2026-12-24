@@ -327,6 +327,42 @@ pub(crate) fn attn_v2_enabled() -> bool {
     })
 }
 
+/// `ATLAS_QWEN4_QSA_NVFP4_GQA12=1` (default off): decode each selected NVFP4
+/// K/V vector once for the 12 query heads sharing its KV head. Bit-equal to the
+/// v2 partial kernel, which stays the route for every other head ratio and for
+/// masked (mixed dense + sparse) frames.
+pub(crate) fn nvfp4_gqa12_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("ATLAS_QWEN4_QSA_NVFP4_GQA12").is_ok_and(|v| v == "1"))
+}
+
+/// Whether a frame may take the grouped NVFP4 partial kernel.
+const fn nvfp4_gqa12_applies(
+    is_nvfp4: bool,
+    masked: bool,
+    num_query_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    kernel_loaded: bool,
+) -> bool {
+    is_nvfp4
+        && !masked
+        && kernel_loaded
+        && head_dim == 256
+        && num_kv_heads > 0
+        && num_query_heads == num_kv_heads.saturating_mul(12)
+}
+
+/// One receipt per process, at the first launch of the grouped kernel.
+fn log_nvfp4_gqa12_engaged(rows: usize) {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        tracing::info!(
+            "QSA_NVFP4_GQA12_ENGAGED selector=ATLAS_QWEN4_QSA_NVFP4_GQA12 first_rows={rows}"
+        );
+    });
+}
+
 pub(crate) fn select_par_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
@@ -1428,6 +1464,8 @@ pub struct Qwen4QsaIndexer {
     sparse_attention_bf16_partial_rows_gqa8: KernelHandle,
     sparse_attention_nvfp4_partial_rows: KernelHandle,
     sparse_attention_nvfp4_partial_rows_v2: KernelHandle,
+    /// GQA-12 grouped, bit-equal form of v2 (`ATLAS_QWEN4_QSA_NVFP4_GQA12`).
+    sparse_attention_nvfp4_partial_rows_gqa12: KernelHandle,
     sparse_attention_bf16_reduce_rows: KernelHandle,
     sparse_attention_bf16_reduce_gated_rows: KernelHandle,
     /// Cross-sequence batched multi-seq QSA verify kernels (`ATLAS_QWEN4_BATCHED_QSA_MULTI`).
@@ -1784,6 +1822,14 @@ impl Qwen4QsaIndexer {
             },
             sparse_attention_nvfp4_partial_rows_v2: if rows_on && attn_v2_enabled() {
                 try_verify_rows_kernel("qwen4_qsa_sparse_attention_nvfp4_partial_rows_v2")
+            } else {
+                KernelHandle(0)
+            },
+            sparse_attention_nvfp4_partial_rows_gqa12: if rows_on
+                && attn_v2_enabled()
+                && nvfp4_gqa12_enabled()
+            {
+                try_verify_rows_kernel("qwen4_qsa_sparse_attention_nvfp4_partial_rows_gqa12")
             } else {
                 KernelHandle(0)
             },
@@ -3635,6 +3681,17 @@ impl Qwen4QsaIndexer {
             && num_query_heads == num_kv_heads.saturating_mul(8)
             && self.sparse_attention_bf16_partial_rows_gqa8.0 != 0
             && !crate::layers::deterministic_batch::deterministic_batch_enabled();
+        let use_gqa12 = nvfp4_gqa12_applies(
+            kv_dtype == KvCacheDtype::Nvfp4,
+            false,
+            num_query_heads,
+            num_kv_heads,
+            head_dim,
+            self.sparse_attention_nvfp4_partial_rows_gqa12.0 != 0,
+        );
+        if use_gqa12 {
+            log_nvfp4_gqa12_engaged(num_rows);
+        }
         let (partial_kernel, selected_kernel) = match kv_dtype {
             KvCacheDtype::Bf16 if use_gqa8 => (
                 self.sparse_attention_bf16_partial_rows_gqa8,
@@ -3648,6 +3705,10 @@ impl Qwen4QsaIndexer {
                 self.sparse_attention_bf16_partial_rows,
                 SparseRowsKernel::Legacy,
             ),
+            KvCacheDtype::Nvfp4 if use_gqa12 => (
+                self.sparse_attention_nvfp4_partial_rows_gqa12,
+                SparseRowsKernel::V2,
+            ),
             KvCacheDtype::Nvfp4 if self.sparse_attention_nvfp4_partial_rows_v2.0 != 0 => (
                 self.sparse_attention_nvfp4_partial_rows_v2,
                 SparseRowsKernel::V2,
@@ -3658,7 +3719,7 @@ impl Qwen4QsaIndexer {
             ),
             _ => unreachable!("dtype checked above"),
         };
-        let grid_x = if use_gqa8 {
+        let grid_x = if use_gqa8 || use_gqa12 {
             num_kv_heads
         } else {
             num_query_heads
@@ -3984,6 +4045,17 @@ impl Qwen4QsaIndexer {
             && num_query_heads == num_kv_heads.saturating_mul(8)
             && self.sparse_attention_bf16_partial_rows_gqa8.0 != 0
             && !crate::layers::deterministic_batch::deterministic_batch_enabled();
+        let use_gqa12 = nvfp4_gqa12_applies(
+            kv_dtype == KvCacheDtype::Nvfp4,
+            row_mask.is_some(),
+            num_query_heads,
+            num_kv_heads,
+            head_dim,
+            self.sparse_attention_nvfp4_partial_rows_gqa12.0 != 0,
+        );
+        if use_gqa12 {
+            log_nvfp4_gqa12_engaged(num_rows);
+        }
         let (partial_kernel, partial_masked) = match (kv_dtype, row_mask.is_some()) {
             (KvCacheDtype::Bf16, true) => (self.sparse_attention_bf16_partial_rows_v2_masked, true),
             (KvCacheDtype::Nvfp4, true) => {
@@ -4001,6 +4073,9 @@ impl Qwen4QsaIndexer {
                 (self.sparse_attention_bf16_partial_rows_v2_masked, true)
             }
             (KvCacheDtype::Bf16, false) => (self.sparse_attention_bf16_partial_rows, false),
+            (KvCacheDtype::Nvfp4, false) if use_gqa12 => {
+                (self.sparse_attention_nvfp4_partial_rows_gqa12, false)
+            }
             (KvCacheDtype::Nvfp4, false) if self.sparse_attention_nvfp4_partial_rows_v2.0 != 0 => {
                 (self.sparse_attention_nvfp4_partial_rows_v2, false)
             }
@@ -4078,7 +4153,7 @@ impl Qwen4QsaIndexer {
                 .batch_partial_sum
                 .offset(row_parts * std::mem::size_of::<f32>());
 
-            let grid_x = if use_multi_gqa8 {
+            let grid_x = if use_multi_gqa8 || use_gqa12 {
                 num_kv_heads
             } else {
                 num_query_heads
@@ -4649,6 +4724,23 @@ mod verify_journal_lane_tests {
             );
         }
         assert!(journal_lane_offsets(8, 8, 2_304, 72, 4).is_err());
+    }
+}
+
+#[cfg(test)]
+mod nvfp4_gqa12_route_tests {
+    use super::nvfp4_gqa12_applies;
+
+    #[test]
+    fn grouped_kernel_only_takes_unmasked_nvfp4_12_to_1_frames() {
+        assert!(nvfp4_gqa12_applies(true, false, 24, 2, 256, true));
+        // Knob off or kernel absent from the PTX target.
+        assert!(!nvfp4_gqa12_applies(true, false, 24, 2, 256, false));
+        assert!(!nvfp4_gqa12_applies(false, false, 24, 2, 256, true));
+        assert!(!nvfp4_gqa12_applies(true, true, 24, 2, 256, true));
+        assert!(!nvfp4_gqa12_applies(true, false, 16, 2, 256, true));
+        assert!(!nvfp4_gqa12_applies(true, false, 24, 2, 128, true));
+        assert!(!nvfp4_gqa12_applies(true, false, 0, 0, 256, true));
     }
 }
 

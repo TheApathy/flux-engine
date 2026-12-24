@@ -662,3 +662,184 @@ fn tp2_sharded_flashinfer_gdn_bridge_matches_tp1_full_heads_on_gb10() {
         "TP=2 (8, 24) FlashInfer GDN final recurrent state must be byte-identical to TP=1 (16, 48)"
     );
 }
+
+/// The GQA-12 grouped NVFP4 partial kernel must write exactly the bytes v2
+/// writes: same accumulators, maxima and sums, for full, holed, short and empty
+/// selections, over the frame widths production uses. Prints both timings.
+#[test]
+#[ignore = "needs an idle GB10 and the qwen3.8-flash-next kernel target"]
+fn nvfp4_partial_rows_gqa12_is_bit_equal_to_v2_on_gb10() {
+    let _cuda_guard = crate::cuda_default_stream_test_lock();
+    let ptx = atlas_kernels::ptx_for_model("flash-next").expect("flash-next PTX target");
+    let gpu = AtlasCudaBackend::new(0, &ptx.modules).unwrap();
+    let stream = gpu.default_stream();
+
+    const NQ: usize = 24;
+    const NKV: usize = 2;
+    const DIM: usize = 256;
+    const SPLITS: usize = 8;
+    const WIDTH: usize = super::OUTPUT_WIDTH;
+    const PAGE: usize = 16;
+    const SEQ_LEN: usize = 16_384;
+    const MAX_ROWS: usize = 40;
+    let pages = SEQ_LEN / PAGE;
+    let data_bytes = PAGE * NKV * DIM / 2;
+    let stride = data_bytes + PAGE * NKV * DIM / 16;
+
+    // xorshift: every nibble (both signs, all magnitudes) and varied scales.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let mut next = move || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    let mut pool = |scale_base: u8| -> Vec<u8> {
+        (0..pages * stride)
+            .map(|i| {
+                let x = next();
+                if i % stride < data_bytes {
+                    (x >> 24) as u8
+                } else {
+                    scale_base + ((x >> 24) % 24) as u8
+                }
+            })
+            .collect()
+    };
+    let d_k = upload(&gpu, &pool(0x20));
+    let d_v = upload(&gpu, &pool(0x28));
+
+    let mut rng = 0x1234_5678_9abc_def1u64;
+    let mut rand = move || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let query: Vec<u8> = (0..MAX_ROWS * NQ * DIM)
+        .flat_map(|_| {
+            let x = ((rand() >> 20) % 2001) as f32 / 1000.0 - 1.0;
+            bf16::from_f32(x).to_bits().to_le_bytes()
+        })
+        .collect();
+    let d_q = upload(&gpu, &query);
+
+    // Row kinds: full selection, holes in the middle, short, empty.
+    let mut indices = vec![-1i32; MAX_ROWS * WIDTH];
+    for (r, row) in indices.chunks_exact_mut(WIDTH).enumerate() {
+        let live = match r % 8 {
+            6 => 37,
+            7 => 0,
+            _ => WIDTH - (r % 4),
+        };
+        for (slot, dst) in row.iter_mut().take(live).enumerate() {
+            let group = (rand() as usize) % (SEQ_LEN / 4);
+            *dst = if r % 8 == 5 && slot % 11 == 3 {
+                -1
+            } else {
+                (group * 4 + slot % 4) as i32
+            };
+        }
+    }
+    let i32_bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    let d_idx = upload(&gpu, &i32_bytes(&indices));
+    // Shuffled physical pages; row 4 has unmapped pages.
+    let table: Vec<i32> = (0..MAX_ROWS)
+        .flat_map(|r| {
+            (0..pages).map(move |p| {
+                if r == 4 && p % 13 == 5 {
+                    -1
+                } else {
+                    ((p * 377 + r * 31) % pages) as i32
+                }
+            })
+        })
+        .collect();
+    let d_bt = upload(&gpu, &i32_bytes(&table));
+
+    let parts = MAX_ROWS * NQ * SPLITS;
+    let out_bytes = parts * DIM * 4;
+    let poison = vec![0xA5u8; out_bytes];
+    let bufs: Vec<[DevicePtr; 3]> = (0..2)
+        .map(|_| {
+            [
+                gpu.alloc(out_bytes).unwrap(),
+                gpu.alloc(parts * 4).unwrap(),
+                gpu.alloc(parts * 4).unwrap(),
+            ]
+        })
+        .collect();
+    let v2 = gpu
+        .kernel(
+            "qwen4_qsa",
+            "qwen4_qsa_sparse_attention_nvfp4_partial_rows_v2",
+        )
+        .unwrap();
+    let grouped = gpu
+        .kernel(
+            "qwen4_qsa",
+            "qwen4_qsa_sparse_attention_nvfp4_partial_rows_gqa12",
+        )
+        .unwrap();
+    let launch = |kernel, grid_x: usize, rows: usize, out: &[DevicePtr; 3]| {
+        KernelLaunch::new(&gpu, kernel)
+            .grid([grid_x as u32, SPLITS as u32, rows as u32])
+            .block([DIM as u32, 1, 1])
+            .arg_ptr(d_q)
+            .arg_ptr(d_k)
+            .arg_ptr(d_v)
+            .arg_ptr(d_idx)
+            .arg_ptr(d_bt)
+            .arg_ptr(out[0])
+            .arg_ptr(out[1])
+            .arg_ptr(out[2])
+            .arg_u64(stride as u64)
+            .arg_u64(stride as u64)
+            .arg_u64(data_bytes as u64)
+            .arg_u32(PAGE as u32)
+            .arg_u32(NQ as u32)
+            .arg_u32(NKV as u32)
+            .arg_u32(DIM as u32)
+            .arg_f32(1.0 / (DIM as f32).sqrt())
+            .arg_u32(SPLITS as u32)
+            .arg_u32((NQ * DIM) as u32)
+            .arg_u32(pages as u32)
+            .launch(stream)
+            .unwrap();
+    };
+
+    for rows in [1usize, 5, 20, MAX_ROWS] {
+        for out in &bufs {
+            gpu.copy_h2d(&poison, out[0]).unwrap();
+            gpu.copy_h2d(&poison[..parts * 4], out[1]).unwrap();
+            gpu.copy_h2d(&poison[..parts * 4], out[2]).unwrap();
+        }
+        launch(v2, NQ, rows, &bufs[0]);
+        launch(grouped, NKV, rows, &bufs[1]);
+        for (which, len) in [(0, out_bytes), (1, parts * 4), (2, parts * 4)] {
+            let want = download(&gpu, bufs[0][which], len);
+            let got = download(&gpu, bufs[1][which], len);
+            let live = len / MAX_ROWS * rows;
+            assert!(want[..live] != poison[..live], "v2 wrote nothing");
+            let first_bad = want.iter().zip(&got).position(|(a, b)| a != b);
+            assert_eq!(first_bad, None, "rows={rows} buffer={which} differs");
+        }
+        let time_ms = |kernel, grid_x, out: &[DevicePtr; 3]| {
+            const REPS: usize = 50;
+            gpu.synchronize(stream).unwrap();
+            let start = std::time::Instant::now();
+            for _ in 0..REPS {
+                launch(kernel, grid_x, rows, out);
+            }
+            gpu.synchronize(stream).unwrap();
+            start.elapsed().as_secs_f64() * 1e3 / REPS as f64
+        };
+        let old_a = time_ms(v2, NQ, &bufs[0]);
+        let new_a = time_ms(grouped, NKV, &bufs[1]);
+        let new_b = time_ms(grouped, NKV, &bufs[1]);
+        let old_b = time_ms(v2, NQ, &bufs[0]);
+        println!(
+            "rows={rows} v2_ms={old_a:.3}/{old_b:.3} gqa12_ms={new_a:.3}/{new_b:.3} bit_equal=yes"
+        );
+    }
+}
