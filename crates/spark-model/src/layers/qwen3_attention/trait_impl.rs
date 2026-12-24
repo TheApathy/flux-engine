@@ -11,6 +11,7 @@ use crate::layer::{
 use crate::layers::FfnComponent;
 
 mod cross_seq_verify;
+pub(crate) use cross_seq_verify::batched_verify_graph_nvfp4_enabled;
 mod decode_inner;
 mod multi_seq;
 mod prefill_attn_prep_fused;

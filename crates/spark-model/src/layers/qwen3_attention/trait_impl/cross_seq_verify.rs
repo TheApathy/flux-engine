@@ -34,6 +34,90 @@ use crate::layers::ops;
 use crate::layers::qwen3_attention::Qwen4K5DeviceAttentionPlan;
 use crate::weight_map::QuantizedWeight;
 
+/// Environment selector opting NVFP4-KV Qwen4 models into cross-sequence
+/// batched-verify CUDA graph capture and flat `rows > 32` dense paged-decode
+/// launches. Default OFF (`false`) preserves exact pre-existing behavior.
+///
+/// Kernel route comparison (OFF vs ON, `C >= 2` batched verify):
+/// - `C = 1` single-sequence verify: untouched (`cross_seq_verify` not called).
+/// - `C >= 2`, all-sparse QSA (`seq_len >= 2048`, e.g. C4 18K):
+///   - OFF: eager Layer-0 + PLE + eager Layers-1.. (`qwen4_qsa` multi-seq NVFP4
+///     sparse partial/reduce, exact `u_rows` GEMM/MoE/SSM widths).
+///   - ON: captures the exact same Layer-0 prefix and Layers-1.. suffix kernels
+///     on the exact same `u_rows` (PLE stays outside both graphs); only
+///     `score_multi_seq_rows_v2` pads its grid to `next_power_of_two >= 64`
+///     (trailing CTAs return immediately).
+/// - `C >= 2`, all-dense / QSA dense-prefix (`seq_len + k <= 2048`), `rows <= 32`:
+///   - OFF: eager `reshape_and_cache_nvfp4(rows)` + single flat
+///     `paged_decode_attn_nvfp4(grid=[nq, rows, 1])` (`num_splits = 1` when
+///     `!splitk && !bitfp4_kv && nq*rows >= 48`) + `apply_cross_seq_sigmoid_gate(rows)`.
+///   - ON: captures the exact same kernels on the exact same `u_rows` into
+///     Layer-0 + suffix graphs.
+/// - `C >= 2`, all-dense / QSA dense-prefix (`seq_len + k <= 2048`), `rows > 32`
+///   (e.g. C8xK5 = 40 rows):
+///   - OFF: eager serial loop launching `paged_decode_attn_nvfp4(grid=[nq, k_s, 1])`
+///     + `apply_cross_seq_sigmoid_gate(k_s)` per sequence (`C` times/layer).
+///   - ON: single flat `paged_decode_attn_nvfp4(grid=[nq, rows, 1])` +
+///     `apply_cross_seq_sigmoid_gate(rows)` captured in the suffix graph (same
+///     per-`(q_head, row)` CTA math, zero `splitk_workspace` use, zero GEMM/MoE
+///     width change).
+pub(crate) const BATCHED_VERIFY_GRAPH_NVFP4_ENV: &str = "ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4";
+
+/// Parse `ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4`. Defaults to `false` (OFF);
+/// enables only on `"1"` or ASCII-case-insensitive `"true"`.
+#[inline]
+#[must_use]
+pub(crate) fn parse_batched_verify_graph_nvfp4_env(raw: Option<&str>) -> bool {
+    raw.map(str::trim)
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+}
+
+/// Process-wide selector for `ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4` (default OFF).
+pub(crate) fn batched_verify_graph_nvfp4_enabled() -> bool {
+    let read_live = || {
+        parse_batched_verify_graph_nvfp4_env(
+            std::env::var(BATCHED_VERIFY_GRAPH_NVFP4_ENV)
+                .ok()
+                .as_deref(),
+        )
+    };
+    if cfg!(test) {
+        return read_live();
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(read_live)
+}
+
+/// Whether all-dense cross-sequence verify may dispatch one flat
+/// `run_paged_decode_with_gate` launch over all `rows` instead of looping per
+/// sequence.
+///
+/// Default OFF (`nvfp4_flat_enabled == false`) preserves exact legacy
+/// `Bf16 || rows <= 32`. When enabled for NVFP4 without BitFP4 KV or
+/// aggressive split-K and with `num_q_heads * rows >= sm121::NUM_SMS`,
+/// `compute_num_splits` is guaranteed to return `1` on every GPU (single-CTA
+/// `paged_decode_attn_nvfp4`, zero `splitk_workspace` use, static-grid
+/// CUDA-graph safe even for `rows > 32`).
+#[inline]
+#[must_use]
+pub(crate) const fn cross_seq_dense_flat_paged_decode_eligible(
+    kv_dtype: KvCacheDtype,
+    rows: usize,
+    num_q_heads: u32,
+    nvfp4_flat_enabled: bool,
+    bitfp4_kv_active: bool,
+    splitk_enabled: bool,
+) -> bool {
+    if matches!(kv_dtype, KvCacheDtype::Bf16) || rows <= 32 {
+        return true;
+    }
+    nvfp4_flat_enabled
+        && matches!(kv_dtype, KvCacheDtype::Nvfp4)
+        && !bitfp4_kv_active
+        && !splitk_enabled
+        && num_q_heads.saturating_mul(rows as u32) >= atlas_core::device::sm121::NUM_SMS
+}
+
 #[inline]
 #[must_use]
 const fn attn_oproj_tc_dense_fp8_shape_valid(rows: usize, h: usize, attn_width: usize) -> bool {
@@ -1750,7 +1834,14 @@ impl Qwen3AttentionLayer {
                         stream,
                     )?;
                 }
-            } else if self.kv_dtype == KvCacheDtype::Bf16 || rows <= 32 {
+            } else if cross_seq_dense_flat_paged_decode_eligible(
+                self.kv_dtype,
+                rows,
+                nq,
+                batched_verify_graph_nvfp4_enabled(),
+                self.active_bitfp4_kv(hd, bs).is_some(),
+                super::super::decode::paged_decode_splitk_enabled(),
+            ) {
                 // Under CUDA graph capture, keep split-K grid selection independent
                 // of per-request host sequence lengths across bucket replays.
                 let max_seq_len_host = if ctx.graph_capture {
@@ -2948,6 +3039,122 @@ mod dynamic_sm_tests {
                     &ref_fp8,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn batched_verify_graph_nvfp4_env_defaults_off_and_flat_dense_guard_matches_contract() {
+        use super::{
+            cross_seq_dense_flat_paged_decode_eligible, parse_batched_verify_graph_nvfp4_env,
+        };
+        use spark_runtime::kv_cache::KvCacheDtype;
+
+        // Default OFF unless explicitly "1" or "true".
+        for raw in [
+            None,
+            Some(""),
+            Some("0"),
+            Some("false"),
+            Some("yes"),
+            Some("2"),
+        ] {
+            assert!(
+                !parse_batched_verify_graph_nvfp4_env(raw),
+                "expected OFF for {raw:?}"
+            );
+        }
+        for raw in [
+            Some("1"),
+            Some(" 1 "),
+            Some("true"),
+            Some("TRUE"),
+            Some(" True "),
+        ] {
+            assert!(
+                parse_batched_verify_graph_nvfp4_env(raw),
+                "expected ON for {raw:?}"
+            );
+        }
+
+        // Default OFF preserves exact legacy `Bf16 || rows <= 32`.
+        assert!(cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Bf16,
+            40,
+            24,
+            false,
+            false,
+            false
+        ));
+        assert!(cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            32,
+            24,
+            false,
+            false,
+            false
+        ));
+        assert!(!cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            40,
+            24,
+            false,
+            false,
+            false
+        ));
+
+        // Flag ON lifts C8 (rows=40) and C16 (rows=80) NVFP4 into one flat launch
+        // when BitFP4 KV and aggressive split-K are off and nq*rows >= NUM_SMS.
+        assert!(cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            40,
+            24,
+            true,
+            false,
+            false
+        ));
+        assert!(cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            80,
+            24,
+            true,
+            false,
+            false
+        ));
+
+        // Refuses BitFP4 KV, aggressive split-K, low CTA occupancy, and non-NVFP4 dtypes.
+        assert!(!cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            40,
+            24,
+            true,
+            true,
+            false
+        ));
+        assert!(!cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            40,
+            24,
+            true,
+            false,
+            true
+        ));
+        assert!(!cross_seq_dense_flat_paged_decode_eligible(
+            KvCacheDtype::Nvfp4,
+            40,
+            1,
+            true,
+            false,
+            false
+        ));
+        for other in [
+            KvCacheDtype::Fp8,
+            KvCacheDtype::Turbo4,
+            KvCacheDtype::Turbo3,
+        ] {
+            assert!(
+                !cross_seq_dense_flat_paged_decode_eligible(other, 40, 24, true, false, false),
+                "unexpected flat admission for {other:?}"
+            );
         }
     }
 }

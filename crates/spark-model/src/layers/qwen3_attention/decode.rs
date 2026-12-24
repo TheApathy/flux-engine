@@ -16,6 +16,7 @@ mod qsa_route;
 mod qwen4_k5_projection;
 pub(super) mod qwen4_native_qsa;
 mod run_paged_decode;
+pub(crate) use run_paged_decode::paged_decode_splitk_enabled;
 mod write_kv_cache;
 
 impl Qwen3AttentionLayer {

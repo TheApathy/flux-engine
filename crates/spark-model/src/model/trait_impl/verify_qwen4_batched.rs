@@ -165,6 +165,82 @@ fn parse_batched_verify_graph_env(raw: Option<&str>) -> bool {
     raw.map(str::trim) != Some("0")
 }
 
+/// Whether the KV cache configuration is CUDA-graph-safe for cross-sequence
+/// batched verify (`C >= 2`).
+///
+/// Default OFF (`nvfp4_graph_enabled == false`) preserves exact pre-existing
+/// `kv_dtype == Bf16` semantics. When `ATLAS_QWEN4_BATCHED_VERIFY_GRAPH_NVFP4=1`
+/// is set, `KvCacheDtype::Nvfp4` is also admitted when:
+/// - every per-layer KV dtype override (if any) is `Bf16` or `Nvfp4`,
+/// - subspace KV projection is inactive (`subspace_rank == 0`),
+/// - `ATLAS_BITFP4_KV` and `ATLAS_PAGED_DECODE_SPLITK` are both OFF, and
+/// - for every all-dense frame, `num_q_heads * u_rows >= NUM_SMS` so
+///   `compute_num_splits` is guaranteed to return `1` on both eager
+///   (`max_seq_len_host > 0`) and capture (`max_seq_len_host = 0`), dispatching
+///   one flat single-CTA `paged_decode_attn_nvfp4(grid=[nq, u_rows, 1])` launch
+///   (independent of per-sequence `k_s`, zero `splitk_workspace` use, identical
+///   CTA math).
+///
+/// For all-sparse QSA (`seq_len >= 2048`), both OFF and ON execute the exact
+/// same `qwen4_qsa` multi-seq NVFP4 kernels on the exact same `u_rows` (only
+/// `score_multi_seq_rows_v2` pads its grid to `next_power_of_two >= 64` under
+/// capture; PLE stays outside both Layer-0 prefix and Layer-1.. suffix graphs).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+#[must_use]
+fn batched_verify_kv_graph_eligible(
+    kv_dtype: spark_runtime::kv_cache::KvCacheDtype,
+    layer_dtypes: &[spark_runtime::kv_cache::KvCacheDtype],
+    subspace_rank: usize,
+    nvfp4_graph_enabled: bool,
+    bitfp4_kv_enabled: bool,
+    paged_decode_splitk_enabled: bool,
+    all_dense_attn: bool,
+    num_q_heads: u32,
+    u_rows: usize,
+) -> bool {
+    use spark_runtime::kv_cache::KvCacheDtype;
+    match kv_dtype {
+        KvCacheDtype::Bf16 => true,
+        KvCacheDtype::Nvfp4 if nvfp4_graph_enabled => {
+            let layers_ok = layer_dtypes
+                .iter()
+                .all(|&d| matches!(d, KvCacheDtype::Bf16 | KvCacheDtype::Nvfp4));
+            let dense_flat_ok = !all_dense_attn
+                || num_q_heads.saturating_mul(u_rows as u32) >= atlas_core::device::sm121::NUM_SMS;
+            layers_ok
+                && subspace_rank == 0
+                && !bitfp4_kv_enabled
+                && !paged_decode_splitk_enabled
+                && dense_flat_ok
+        }
+        _ => false,
+    }
+}
+
+static BATCHED_VERIFY_SUFFIX_CAPTURED: AtomicU64 = AtomicU64::new(0);
+static BATCHED_VERIFY_SUFFIX_REPLAYED: AtomicU64 = AtomicU64::new(0);
+static BATCHED_VERIFY_SUFFIX_EAGER: AtomicU64 = AtomicU64::new(0);
+static BATCHED_VERIFY_GRAPHS_EVICTED: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn log_batched_verify_graph_stats(event: &'static str, seqs: usize, rows: usize) {
+    let captured = BATCHED_VERIFY_SUFFIX_CAPTURED.load(Ordering::Relaxed);
+    let replayed = BATCHED_VERIFY_SUFFIX_REPLAYED.load(Ordering::Relaxed);
+    let eager = BATCHED_VERIFY_SUFFIX_EAGER.load(Ordering::Relaxed);
+    let evicted = BATCHED_VERIFY_GRAPHS_EVICTED.load(Ordering::Relaxed);
+    tracing::info!(
+        event,
+        seqs,
+        rows,
+        captured,
+        replayed,
+        eager,
+        evicted,
+        "QWEN4_BATCHED_VERIFY_GRAPH_STATS"
+    );
+}
+
 fn batched_verify_graph_enabled() -> bool {
     let read_live = || {
         parse_batched_verify_graph_env(
@@ -2185,6 +2261,7 @@ impl TransformerModel {
 
         let evicted_count = evicted_graphs.len();
         if evicted_count > 0 {
+            BATCHED_VERIFY_GRAPHS_EVICTED.fetch_add(evicted_count as u64, Ordering::Relaxed);
             self.gpu.synchronize(stream)?;
             for old_graph in evicted_graphs {
                 if let Err(err) = self.gpu.destroy_graph(old_graph) {
@@ -3444,7 +3521,17 @@ impl TransformerModel {
         };
         let qsa_all_sparse = qsa_all_sparse_info.is_some();
         let attn_graph_safe = all_dense_attn || qsa_all_sparse;
-        let kv_bf16 = kv_cache.config().dtype == spark_runtime::kv_cache::KvCacheDtype::Bf16;
+        let kv_graph_safe = batched_verify_kv_graph_eligible(
+            kv_cache.config().dtype,
+            &kv_cache.config().layer_dtypes,
+            kv_cache.subspace_rank(),
+            crate::layers::qwen3_attention::batched_verify_graph_nvfp4_enabled(),
+            crate::layers::bitfp4_kv_enabled(),
+            crate::layers::qwen3_attention::paged_decode_splitk_enabled(),
+            all_dense_attn,
+            self.config.num_attention_heads as u32,
+            u_rows,
+        );
         // K=1 slots do not stage KEEP_LATE ctrl_ptr; under compact_lazy_h + KEEP_LATE,
         // run eager so mixed K1/K>=2 frames flush pending KEEP_LATE rows cleanly.
         let keep_late_graph_safe = u_frame.min_k() >= 2
@@ -3458,7 +3545,7 @@ impl TransformerModel {
             && self.layers.len() > 1
             && u_frame.seqs() >= 2
             && attn_graph_safe
-            && kv_bf16
+            && kv_graph_safe
             && keep_late_graph_safe
             && (!u_frame.is_ragged() || all_suffix_ssm_staged)
             && crate::layers::qwen4_qsa::batched_qsa_multi_enabled()
@@ -3869,6 +3956,7 @@ impl TransformerModel {
         // with graceful eager fallback on any capture error.
         match suffix_graph_key {
             None => {
+                BATCHED_VERIFY_SUFFIX_EAGER.fetch_add(1, Ordering::Relaxed);
                 if let Some(tracker) = BATCHED_VERIFY_GRAPH_TRACKER.get()
                     && let Some(state) = tracker.lock().get_mut(&model_id)
                 {
@@ -3930,7 +4018,12 @@ impl TransformerModel {
                         }
                     }
                     self.gpu.launch_graph(graph, stream)?;
+                    let r = BATCHED_VERIFY_SUFFIX_REPLAYED.fetch_add(1, Ordering::Relaxed) + 1;
+                    if r == 1 || r.is_multiple_of(32) {
+                        log_batched_verify_graph_stats("replay", u_frame.seqs(), u_rows);
+                    }
                 } else if capture_poisoned || !cohort_warm || !capture_row_admitted {
+                    BATCHED_VERIFY_SUFFIX_EAGER.fetch_add(1, Ordering::Relaxed);
                     self.run_batched_verify_suffix(
                         ssm_layer_idx,
                         hidden,
@@ -3974,6 +4067,34 @@ impl TransformerModel {
                         self.gpu.as_ref(),
                         stream,
                     )?;
+                    {
+                        static CAPTURE_ROUTE_LOGGED: std::sync::Once = std::sync::Once::new();
+                        CAPTURE_ROUTE_LOGGED.call_once(|| {
+                            let moe_status_ready = crate::layers::moe::qwen4_moe_status::selected()
+                                && crate::layers::moe::qwen4_moe_status::is_capture_ready(
+                                    u_rows, false, false,
+                                );
+                            let fp8_narrow_prefers_cached =
+                                crate::layers::qwen4_fast_proj::coalesced_nvfp4_prefers_fp8_cached(
+                                    u_rows,
+                                    self.config.hidden_size,
+                                );
+                            let nvfp4_proj_mode =
+                                crate::layers::qwen4_fast_proj::nvfp4::mode_or_off();
+                            tracing::info!(
+                                seqs = u_frame.seqs(),
+                                rows = u_rows,
+                                kv_dtype = ?kv_cache.config().dtype,
+                                all_dense_attn,
+                                qsa_all_sparse,
+                                tc_scope_active,
+                                moe_status_ready,
+                                fp8_narrow_prefers_cached,
+                                nvfp4_proj_mode = ?nvfp4_proj_mode,
+                                "QWEN4_BATCHED_VERIFY_CAPTURE_ROUTE_PROOF"
+                            );
+                        });
+                    }
                     let capture_res: Result<GraphHandle> = (|| {
                         let capture = super::capture_guard::CaptureGuard::begin(
                             self.gpu.as_ref(),
@@ -4038,6 +4159,9 @@ impl TransformerModel {
                                 }
                             }
                             self.gpu.launch_graph(graph, stream)?;
+                            BATCHED_VERIFY_SUFFIX_CAPTURED.fetch_add(1, Ordering::Relaxed);
+                            BATCHED_VERIFY_SUFFIX_REPLAYED.fetch_add(1, Ordering::Relaxed);
+                            log_batched_verify_graph_stats("capture", u_frame.seqs(), u_rows);
                         }
                         Ok(_) => {
                             // Mock/no-graph backend executed the suffix inline during capture.
@@ -6093,5 +6217,162 @@ mod tests {
             true,
             [(true, 512, 8), (true, 1024, 8)],
         ));
+    }
+
+    #[test]
+    fn batched_verify_kv_graph_eligible_preserves_off_default_and_gates_nvfp4_safety() {
+        use super::batched_verify_kv_graph_eligible;
+        use spark_runtime::kv_cache::KvCacheDtype;
+
+        // Default OFF preserves exact legacy `kv_dtype == Bf16`.
+        assert!(batched_verify_kv_graph_eligible(
+            KvCacheDtype::Bf16,
+            &[],
+            0,
+            false,
+            false,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            false,
+            false,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Fp8,
+            &[],
+            0,
+            false,
+            false,
+            false,
+            true,
+            24,
+            20,
+        ));
+
+        // Flag ON: admits NVFP4 on both all-sparse C4 (rows=20) and dense C2/C4/C8 (rows=10/20/40).
+        assert!(batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            false,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[KvCacheDtype::Bf16, KvCacheDtype::Nvfp4],
+            0,
+            true,
+            false,
+            false,
+            true,
+            24,
+            40,
+        ));
+
+        // Flag ON still refuses unsafe NVFP4 configurations (BitFP4, split-K, subspace KV,
+        // mixed non-{Bf16,Nvfp4} layers, low-CTA dense rows > 32) and non-NVFP4 dtypes.
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            true,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            false,
+            true,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            32,
+            true,
+            false,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[KvCacheDtype::Nvfp4, KvCacheDtype::Fp8],
+            0,
+            true,
+            false,
+            false,
+            false,
+            24,
+            20,
+        ));
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            false,
+            false,
+            true,
+            1,
+            40,
+        ));
+        // Even for dense rows <= 32, low-head models where nq * rows < NUM_SMS are refused
+        // so capture (`max_seq_len_host=0`) cannot pick a different split count than eager.
+        assert!(!batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            false,
+            false,
+            true,
+            1,
+            20,
+        ));
+        assert!(batched_verify_kv_graph_eligible(
+            KvCacheDtype::Nvfp4,
+            &[],
+            0,
+            true,
+            false,
+            false,
+            true,
+            24,
+            4,
+        ));
+        for other in [
+            KvCacheDtype::Fp8,
+            KvCacheDtype::Turbo4,
+            KvCacheDtype::Turbo3,
+        ] {
+            assert!(
+                !batched_verify_kv_graph_eligible(other, &[], 0, true, false, false, true, 24, 20),
+                "unexpected NVFP4 graph admission for {other:?}"
+            );
+        }
     }
 }

@@ -18,7 +18,7 @@ use crate::layers::ops;
 
 /// Cached env-var lookup for `ATLAS_PAGED_DECODE_SPLITK`. Read once on first
 /// access; subsequent calls are a relaxed atomic load.
-fn paged_decode_splitk_enabled() -> bool {
+pub(crate) fn paged_decode_splitk_enabled() -> bool {
     use std::sync::atomic::{AtomicU8, Ordering};
     static STATE: AtomicU8 = AtomicU8::new(2); // 2 = uninit, 0 = off, 1 = on
     let s = STATE.load(Ordering::Relaxed);
