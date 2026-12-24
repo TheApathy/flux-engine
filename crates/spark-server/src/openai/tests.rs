@@ -608,3 +608,157 @@ fn incoming_message_preserves_reasoning_content_and_alias() {
             .unwrap();
     assert_eq!(b.reasoning_content.as_deref(), Some("aliased"));
 }
+
+#[test]
+fn incoming_message_accepts_both_reasoning_fields_and_round_trips() {
+    // 1. Both present and equal (the exact wire shape emitted by our own ChatMessage).
+    let both_eq: IncomingMessage = serde_json::from_str(
+        r#"{"role":"assistant","content":"OK","reasoning_content":"trace","reasoning":"trace"}"#,
+    )
+    .expect("both equal reasoning fields must parse");
+    assert_eq!(both_eq.reasoning_content.as_deref(), Some("trace"));
+
+    // 2. Both present and different: reasoning_content takes precedence.
+    let both_diff: IncomingMessage = serde_json::from_str(
+        r#"{"role":"assistant","content":"OK","reasoning_content":"primary","reasoning":"secondary"}"#,
+    )
+    .expect("both different reasoning fields must parse");
+    assert_eq!(both_diff.reasoning_content.as_deref(), Some("primary"));
+
+    // 3. reasoning_content null + reasoning present -> falls back to reasoning.
+    let null_primary: IncomingMessage = serde_json::from_str(
+        r#"{"role":"assistant","content":"OK","reasoning_content":null,"reasoning":"fallback"}"#,
+    )
+    .expect("null reasoning_content with reasoning value must parse");
+    assert_eq!(null_primary.reasoning_content.as_deref(), Some("fallback"));
+
+    // 4. reasoning_content present + reasoning null -> keeps reasoning_content.
+    let null_alias: IncomingMessage = serde_json::from_str(
+        r#"{"role":"assistant","content":"OK","reasoning_content":"primary","reasoning":null}"#,
+    )
+    .expect("reasoning_content value with null reasoning must parse");
+    assert_eq!(null_alias.reasoning_content.as_deref(), Some("primary"));
+
+    // 5. Both null / both absent -> None.
+    let both_null: IncomingMessage = serde_json::from_str(
+        r#"{"role":"assistant","content":"OK","reasoning_content":null,"reasoning":null}"#,
+    )
+    .expect("both null reasoning fields must parse");
+    assert_eq!(both_null.reasoning_content, None);
+
+    // 6. Tool-call assistant turn with content: null and both reasoning fields.
+    let tool_turn: IncomingMessage = serde_json::from_str(
+        r#"{
+            "role": "assistant",
+            "content": null,
+            "reasoning_content": "call lookup",
+            "reasoning": "call lookup",
+            "tool_calls": [{
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "lookup", "arguments": "{\"key\":\"abc\"}"}
+            }]
+        }"#,
+    )
+    .expect("tool-call turn with null content and dual reasoning must parse");
+    assert_eq!(tool_turn.content.text, "");
+    assert_eq!(tool_turn.reasoning_content.as_deref(), Some("call lookup"));
+    let tcs = tool_turn.tool_calls.as_ref().expect("tool_calls present");
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0].function.name, "lookup");
+
+    // 7. Full round-trip: serialize our own ChatMessage (text turn & tool-call turn)
+    //    and parse back both as IncomingMessage and inside a multi-turn ChatCompletionRequest.
+    let emitted_text = ChatMessage {
+        role: "assistant".to_string(),
+        reasoning_content: Some("remember code".to_string()),
+        reasoning: Some("remember code".to_string()),
+        content: Some("OK".to_string()),
+        tool_calls: None,
+        annotations: None,
+        refusal: None,
+    };
+    let emitted_text_val = serde_json::to_value(&emitted_text).unwrap();
+    let parsed_text: IncomingMessage = serde_json::from_value(emitted_text_val.clone())
+        .expect("serialized ChatMessage (text) must round-trip into IncomingMessage");
+    assert_eq!(parsed_text.content.text, "OK");
+    assert_eq!(
+        parsed_text.reasoning_content.as_deref(),
+        Some("remember code")
+    );
+
+    let req_chat: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test",
+        "messages": [
+            {"role": "user", "content": "Remember abc. Reply only OK."},
+            emitted_text_val,
+            {"role": "user", "content": "Repeat only the code."}
+        ]
+    }))
+    .expect("turn-2 chat request carrying verbatim assistant ChatMessage must parse");
+    assert_eq!(req_chat.messages.len(), 3);
+    assert_eq!(
+        req_chat.messages[1].reasoning_content.as_deref(),
+        Some("remember code")
+    );
+
+    let emitted_tool = ChatMessage {
+        role: "assistant".to_string(),
+        reasoning_content: Some("need lookup".to_string()),
+        reasoning: Some("need lookup".to_string()),
+        content: None,
+        tool_calls: Some(vec![crate::tool_parser::ToolCall {
+            id: "call_42".to_string(),
+            call_type: "function".to_string(),
+            function: crate::tool_parser::FunctionCall {
+                name: "lookup".to_string(),
+                arguments: r#"{"key":"abc"}"#.to_string(),
+            },
+        }]),
+        annotations: None,
+        refusal: None,
+    };
+    let emitted_tool_val = serde_json::to_value(&emitted_tool).unwrap();
+    let req_tool: ChatCompletionRequest = serde_json::from_value(serde_json::json!({
+        "model": "test",
+        "messages": [
+            {"role": "user", "content": "Use lookup"},
+            emitted_tool_val,
+            {"role": "tool", "tool_call_id": "call_42", "content": "result_val"}
+        ]
+    }))
+    .expect("turn-2 tool request carrying verbatim assistant ChatMessage must parse");
+    assert_eq!(req_tool.messages.len(), 3);
+    assert_eq!(req_tool.messages[1].content.text, "");
+    assert_eq!(
+        req_tool.messages[1].reasoning_content.as_deref(),
+        Some("need lookup")
+    );
+    assert_eq!(
+        req_tool.messages[1].tool_calls.as_ref().map(Vec::len),
+        Some(1)
+    );
+
+    // 8. Streaming chunk assembly round-trip: ChatCompletionChunk::reasoning_chunk emits
+    //    both delta.reasoning_content and delta.reasoning; an assembled assistant message
+    //    preserving both fields must parse cleanly.
+    let chunk_val = serde_json::to_value(ChatCompletionChunk::reasoning_chunk(
+        "test",
+        "chatcmpl-1",
+        "streamed thought".to_string(),
+    ))
+    .unwrap();
+    let delta = &chunk_val["choices"][0]["delta"];
+    let assembled = serde_json::json!({
+        "role": "assistant",
+        "content": "answer",
+        "reasoning_content": delta["reasoning_content"],
+        "reasoning": delta["reasoning"],
+    });
+    let parsed_stream: IncomingMessage = serde_json::from_value(assembled)
+        .expect("assembled streaming assistant message with dual reasoning must parse");
+    assert_eq!(
+        parsed_stream.reasoning_content.as_deref(),
+        Some("streamed thought")
+    );
+}

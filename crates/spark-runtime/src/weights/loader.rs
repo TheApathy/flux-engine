@@ -261,12 +261,7 @@ fn ensure_regular_shard(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn combined_admission_bytes(
-    weight_bytes: usize,
-    multiplier: f64,
-    construction_bytes: usize,
-    reserve_bytes: usize,
-) -> Result<(usize, usize)> {
+fn scale_weight_bytes_ceil(weight_bytes: usize, multiplier: f64) -> Result<usize> {
     if !multiplier.is_finite() || multiplier < 1.0 {
         bail!("OOM pre-flight: invalid peak-memory multiplier {multiplier}");
     }
@@ -290,9 +285,50 @@ pub(crate) fn combined_admission_bytes(
             .checked_mul(factor)
             .context("OOM pre-flight: weight peak estimate overflows u128")?
     };
-    let scaled =
-        usize::try_from(scaled).context("OOM pre-flight: weight peak estimate overflows usize")?;
+    usize::try_from(scaled).context("OOM pre-flight: weight peak estimate overflows usize")
+}
+
+pub(crate) fn combined_admission_bytes(
+    weight_bytes: usize,
+    multiplier: f64,
+    construction_bytes: usize,
+    reserve_bytes: usize,
+) -> Result<(usize, usize)> {
+    let scaled = scale_weight_bytes_ceil(weight_bytes, multiplier)?;
     let peak = scaled
+        .checked_add(construction_bytes)
+        .context("OOM pre-flight: retained construction estimate overflows usize")?;
+    let required = peak
+        .checked_add(reserve_bytes)
+        .context("OOM pre-flight: peak plus safety reserve overflows usize")?;
+    Ok((peak, required))
+}
+
+/// Split pre-flight OOM admission for checkpoints whose routed expert payload is
+/// consolidated into bounded grouped backings while the remaining tensors keep
+/// per-tensor device allocations.
+///
+/// Applies `grouped_multiplier` solely to `grouped_payload_bytes`, keeps
+/// `ungrouped_multiplier` on `total_weight_bytes - grouped_payload_bytes`, and
+/// adds `construction_bytes` (including exact grouped guard/alignment overhead)
+/// and `reserve_bytes`.
+pub(crate) fn combined_grouped_admission_bytes(
+    total_weight_bytes: usize,
+    ungrouped_multiplier: f64,
+    grouped_payload_bytes: usize,
+    grouped_multiplier: f64,
+    construction_bytes: usize,
+    reserve_bytes: usize,
+) -> Result<(usize, usize)> {
+    let ungrouped_bytes = total_weight_bytes
+        .checked_sub(grouped_payload_bytes)
+        .context("OOM pre-flight: grouped routed payload exceeds total weight bytes")?;
+    let grouped_scaled = scale_weight_bytes_ceil(grouped_payload_bytes, grouped_multiplier)?;
+    let ungrouped_scaled = scale_weight_bytes_ceil(ungrouped_bytes, ungrouped_multiplier)?;
+    let store_peak = grouped_scaled
+        .checked_add(ungrouped_scaled)
+        .context("OOM pre-flight: grouped plus ungrouped weight peak overflows usize")?;
+    let peak = store_peak
         .checked_add(construction_bytes)
         .context("OOM pre-flight: retained construction estimate overflows usize")?;
     let required = peak

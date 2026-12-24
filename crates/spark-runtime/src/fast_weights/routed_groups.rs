@@ -127,6 +127,7 @@ pub(super) struct RoutedBackingLoad {
     registry: Option<RoutedGroupRegistry>,
     copied_count: usize,
     payload_bytes: usize,
+    geometry: RoutedTargetGeometry,
 }
 
 fn is_canonical_decimal(s: &str) -> bool {
@@ -239,6 +240,42 @@ fn parse_member(meta: &TensorMeta) -> Result<Option<ParsedRoutedMember>> {
 impl RoutedBackingLoad {
     pub(super) fn overhead_bytes(&self) -> usize {
         self.groups.iter().map(|group| group.bytes).sum::<usize>() - self.payload_bytes
+    }
+
+    pub(super) fn payload_bytes(&self) -> usize {
+        self.payload_bytes
+    }
+
+    pub(super) fn is_flash_next_48x512(&self) -> bool {
+        self.geometry == RoutedTargetGeometry::FlashNext48x512
+    }
+
+    #[cfg(test)]
+    pub(super) fn stub_for_admission_test(
+        flash_next_48x512: bool,
+        payload_bytes: usize,
+        overhead_bytes: usize,
+    ) -> Self {
+        let geometry = if flash_next_48x512 {
+            RoutedTargetGeometry::FlashNext48x512
+        } else {
+            RoutedTargetGeometry::Qwen435b40x256
+        };
+        Self {
+            groups: vec![PlanGroup {
+                shard: PathBuf::from("synthetic.safetensors"),
+                layer_prefix: format!("{PREFIX}0"),
+                projection: RoutedProjection::Gate,
+                bytes: payload_bytes + overhead_bytes,
+                views: Vec::new(),
+                base: None,
+            }],
+            by_name: HashMap::new(),
+            registry: Some(RoutedGroupRegistry::default()),
+            copied_count: 0,
+            payload_bytes,
+            geometry,
+        }
     }
 
     /// Build a routed-group plan directly from already-parsed, already-filtered
@@ -403,6 +440,7 @@ impl RoutedBackingLoad {
             registry: Some(RoutedGroupRegistry::default()),
             copied_count: 0,
             payload_bytes: geometry.payload_bytes(),
+            geometry,
         })
     }
 

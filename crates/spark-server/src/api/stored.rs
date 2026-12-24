@@ -75,8 +75,8 @@ pub(super) fn extract_assistant_incoming_message(
         .to_string();
     let reasoning_content = msg
         .get("reasoning_content")
-        .or_else(|| msg.get("reasoning"))
-        .and_then(|v| v.as_str())
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| msg.get("reasoning").and_then(serde_json::Value::as_str))
         .map(str::to_string);
     let tool_calls = msg.get("tool_calls").and_then(|tc| {
         serde_json::from_value::<Vec<tool_parser::IncomingToolCall>>(tc.clone()).ok()
@@ -325,5 +325,46 @@ mod input_item_pagination_tests {
         assert_eq!(desc_mid.len(), 2);
         assert_eq!(desc_mid[0]["id"], "item_2");
         assert_eq!(desc_mid[1]["id"], "item_1");
+    }
+
+    #[test]
+    fn extract_assistant_incoming_message_handles_dual_and_null_reasoning() {
+        use super::extract_assistant_incoming_message;
+
+        let both_eq = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":"r1","reasoning":"r1"}}]});
+        assert_eq!(
+            extract_assistant_incoming_message(&both_eq)
+                .unwrap()
+                .reasoning_content
+                .as_deref(),
+            Some("r1")
+        );
+
+        let both_diff = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":"primary","reasoning":"secondary"}}]});
+        assert_eq!(
+            extract_assistant_incoming_message(&both_diff)
+                .unwrap()
+                .reasoning_content
+                .as_deref(),
+            Some("primary")
+        );
+
+        let null_primary = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"ok","reasoning_content":null,"reasoning":"fallback"}}]});
+        assert_eq!(
+            extract_assistant_incoming_message(&null_primary)
+                .unwrap()
+                .reasoning_content
+                .as_deref(),
+            Some("fallback")
+        );
+
+        let only_alias = serde_json::json!({"choices":[{"message":{"role":"assistant","content":"ok","reasoning":"only_r"}}]});
+        assert_eq!(
+            extract_assistant_incoming_message(&only_alias)
+                .unwrap()
+                .reasoning_content
+                .as_deref(),
+            Some("only_r")
+        );
     }
 }

@@ -579,4 +579,67 @@ mod tests {
             "unexpected error: {err:#}"
         );
     }
+
+    #[test]
+    fn combine_inject_saved_mxfp4_gatepre_uses_khidden_derived_bounds() {
+        const HC_GATEPRE: &str = include_str!(
+            "../../../../../kernels/gb10/qwen3.8-flash-next/nvfp4/detail/hc_combine/hc_gatepre.cuh"
+        );
+        let impl_start = HC_GATEPRE
+            .find("combine_inject_saved_mxfp4_gatepre_impl(")
+            .expect("combine_inject_saved_mxfp4_gatepre_impl missing");
+        let plain_entry = HC_GATEPRE
+            .find("qwen4_hc_combine_inject_saved_mxfp4_gatepre(")
+            .expect("plain entrypoint missing");
+        let shfp8_entry = HC_GATEPRE
+            .find("qwen4_hc_combine_inject_saved_mxfp4_shfp8_gatepre(")
+            .expect("shfp8 entrypoint missing");
+
+        let impl_body = &HC_GATEPRE[impl_start..plain_entry];
+        let compact_impl: String = impl_body.chars().filter(|c| !c.is_whitespace()).collect();
+
+        assert!(
+            !compact_impl.contains("for(intu=0;u<5;++u)"),
+            "hardcoded Flash-Next pass count `u < 5` corrupts kHidden=2048 (35B)"
+        );
+        assert!(
+            !compact_impl.contains("if(dlane<10)"),
+            "hardcoded Flash-Next L2 discard count `dlane < 10` overruns kHidden=2048 (35B)"
+        );
+        assert!(
+            compact_impl.contains("static_assert(kHidden%512==0,"),
+            "missing static_assert for kHidden % 512 == 0"
+        );
+        assert!(
+            compact_impl.contains("static_assert((kHidden/2)%128==0,"),
+            "missing static_assert for (kHidden / 2) % 128 == 0"
+        );
+        assert!(
+            compact_impl.contains("constexprintkHiddenPasses=kHidden/512;")
+                && compact_impl.contains("for(intu=0;u<kHiddenPasses;++u)"),
+            "combine_inject_saved_mxfp4_gatepre_impl must loop over kHidden / 512 passes"
+        );
+        assert!(
+            compact_impl.contains("constexprintkSlotDiscardLines=(kHidden/2)/128;")
+                && compact_impl.contains("if(dlane<kSlotDiscardLines)"),
+            "combine_inject_saved_mxfp4_gatepre_impl must discard (kHidden / 2) / 128 lines"
+        );
+
+        let plain_body: String = HC_GATEPRE[plain_entry..shfp8_entry]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        let shfp8_body: String = HC_GATEPRE[shfp8_entry..]
+            .chars()
+            .filter(|c| !c.is_whitespace())
+            .collect();
+        assert!(
+            plain_body.contains("combine_inject_saved_mxfp4_gatepre_impl<false>("),
+            "plain variant must delegate to combine_inject_saved_mxfp4_gatepre_impl<false>"
+        );
+        assert!(
+            shfp8_body.contains("combine_inject_saved_mxfp4_gatepre_impl<true>("),
+            "shfp8 variant must delegate to combine_inject_saved_mxfp4_gatepre_impl<true>"
+        );
+    }
 }

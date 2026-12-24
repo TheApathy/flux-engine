@@ -8,22 +8,54 @@ mod parsed_content;
 mod responses_input;
 
 #[derive(Debug, Deserialize, Clone)]
+#[serde(from = "IncomingMessageWire")]
 pub struct IncomingMessage {
     pub role: String,
-    #[serde(default, deserialize_with = "deserialize_message_content")]
     pub content: ParsedContent,
     /// Reasoning trace from a previous assistant message (for `preserve_thinking: true`).
-    #[serde(default, alias = "reasoning")]
+    /// Accepts both `reasoning_content` and `reasoning` (including when both are
+    /// present on a verbatim assistant turn echoed back by a client); `reasoning_content`
+    /// wins when non-null, otherwise falls back to `reasoning`.
     pub reasoning_content: Option<String>,
     /// Tool calls from a previous assistant message (multi-turn tool conversations).
-    #[serde(default)]
     pub tool_calls: Option<Vec<crate::tool_parser::IncomingToolCall>>,
     /// ID of the tool call this message is responding to (role="tool").
-    #[serde(default)]
     pub tool_call_id: Option<String>,
     /// Function name for tool response messages.
-    #[serde(default)]
     pub name: Option<String>,
+}
+
+/// Wire representation for `IncomingMessage` that accepts both `reasoning_content`
+/// and `reasoning` in the same JSON object without triggering serde's duplicate-field
+/// error (our own `ChatMessage` emits both fields for client compatibility).
+#[derive(Debug, Deserialize)]
+struct IncomingMessageWire {
+    role: String,
+    #[serde(default, deserialize_with = "deserialize_message_content")]
+    content: ParsedContent,
+    #[serde(default)]
+    reasoning_content: Option<String>,
+    #[serde(default)]
+    reasoning: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<crate::tool_parser::IncomingToolCall>>,
+    #[serde(default)]
+    tool_call_id: Option<String>,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+impl From<IncomingMessageWire> for IncomingMessage {
+    fn from(wire: IncomingMessageWire) -> Self {
+        Self {
+            role: wire.role,
+            content: wire.content,
+            reasoning_content: wire.reasoning_content.or(wire.reasoning),
+            tool_calls: wire.tool_calls,
+            tool_call_id: wire.tool_call_id,
+            name: wire.name,
+        }
+    }
 }
 
 /// Content extracted from a message — text and any base64-encoded images.

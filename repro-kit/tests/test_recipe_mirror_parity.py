@@ -10,6 +10,7 @@ container different policies under the same mode name.
 
 from pathlib import Path
 import re
+import tomllib
 import unittest
 
 NATIVE_QWEN4_MAX_CONTEXT = 262_144
@@ -33,6 +34,31 @@ OVERLAY_ENV_BASES = {
     "8x-spark-cluster.env": "flux-nextgen-max-prefill-decode.env",
     "nvidia-blackwell-sm120.env": "flux-nextgen-max-prefill-decode.env",
     "nvidia-hopper-sm90.env": "flux-nextgen-max-prefill-decode.env",
+}
+
+# Explicit allow-list for recipes that intentionally keep ATLAS_QWEN4_PREFILL_NATIVE=1
+# (or TOML [precision] prefill_dense="native") together with
+# ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=1 (so hyper-connection prefill stays in 4-bit).
+# Every entry must name its concrete reason and must match an existing recipe.
+PREFILL_NATIVE_HC_FUSED_PREP_ALLOWLIST = {
+    "qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml": (
+        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
+        "PREP=0 is tracked for v1.3.8"
+    ),
+    "repro-kit/recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env": (
+        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
+        "PREP=0 is tracked for v1.3.8"
+    ),
+    "recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env": (
+        "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; "
+        "PREP=0 is tracked for v1.3.8"
+    ),
+    "repro-kit/recipes/qwen38-flash-next-native-dense.toml": (
+        "v1.3.7 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for v1.3.8"
+    ),
+    "recipes/qwen38-flash-next-native-dense.toml": (
+        "v1.3.7 leaves schema-1 native-dense.toml unchanged; HC_FUSED_PREP=0 is tracked for v1.3.8"
+    ),
 }
 
 
@@ -91,6 +117,20 @@ def parse_env_max_context(path):
             val = int(m.group(1))
             max_ctx = val if max_ctx is None else max(max_ctx, val)
     return max_ctx
+
+
+def parse_toml_recipe_env(path):
+    doc = tomllib.loads(path.read_text(encoding="utf-8"))
+    env_map = {}
+    for section_name in ("numerics_env", "route_env", "env"):
+        sec = doc.get(section_name)
+        if isinstance(sec, dict):
+            for k, v in sec.items():
+                env_map[str(k)] = str(v)
+    precision = doc.get("precision")
+    if isinstance(precision, dict) and str(precision.get("prefill_dense", "")).strip().lower() == "native":
+        env_map.setdefault("ATLAS_QWEN4_PREFILL_NATIVE", "1")
+    return env_map
 
 
 def assert_qwen4_yarn_core16_prereqs(test_case, label, env_map, max_context):
@@ -228,6 +268,17 @@ def assert_qwen4_prefill_preconditions(test_case, label, env_map):
                 f"{label}: ATLAS_QWEN4_K5_HYBRID=1 + ATLAS_QWEN4_HYBRID_ALL_K=1 requires {req}=1 "
                 f"(otherwise qwen4_compact_ssm_eligible() silently falls back to compact_h=false)",
             )
+    if (
+        env_map.get("ATLAS_QWEN4_PREFILL_NATIVE") == "1"
+        and env_map.get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP") == "1"
+    ):
+        reason = PREFILL_NATIVE_HC_FUSED_PREP_ALLOWLIST.get(label)
+        test_case.assertTrue(
+            bool(reason),
+            f"{label}: ATLAS_QWEN4_PREFILL_NATIVE=1 with ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=1 "
+            f"silently keeps hyper-connection prefill weights in 4-bit NVFP4 instead of BF16; "
+            f"set ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=0 or explicitly allow-list with a reason",
+        )
 
 
 class RecipeMirrorParityTests(unittest.TestCase):
@@ -305,7 +356,7 @@ class RecipeMirrorParityTests(unittest.TestCase):
             (
                 "flux-qwen38-flash-next-mtp-nvfp4kv.env",
                 "qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local.yaml",
-                {"ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB": "6"},
+                {},
             ),
         )
         for env_name, yaml_name, allowed_extra in pairs:
@@ -322,6 +373,94 @@ class RecipeMirrorParityTests(unittest.TestCase):
         sw_env = parse_env_file(CANONICAL / "flux-qwen4-35b-same-weights-int8-dspark16.env")
         self.assertEqual(sw_yaml, sw_env)
         self.assertEqual(len(sw_env), 227)
+
+    def test_every_toml_recipe_and_mirror_satisfies_prefill_native_hc_rule(self):
+        for tree_label, tree_root in (("repro-kit/recipes", CANONICAL), ("recipes", MIRROR)):
+            toml_files = sorted(tree_root.glob("*.toml"))
+            self.assertTrue(toml_files, f"no .toml recipes found in {tree_label}")
+            for path in toml_files:
+                label = f"{tree_label}/{path.name}"
+                env_map = parse_toml_recipe_env(path)
+                with self.subTest(recipe=label):
+                    assert_qwen4_prefill_preconditions(self, label, env_map)
+
+    def test_prefill_native_hc_allowlist_is_exact_and_rejects_unlisted(self):
+        builtin_dir = KIT.parent / "crates" / "spark-server" / "src" / "recipe" / "builtin"
+        observed_allowlisted = set()
+        if builtin_dir.is_dir():
+            for path in sorted(builtin_dir.glob("*.yaml")):
+                env_map = parse_yaml_atlas_env(path)
+                if (
+                    env_map.get("ATLAS_QWEN4_PREFILL_NATIVE") == "1"
+                    and env_map.get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP") == "1"
+                ):
+                    observed_allowlisted.add(path.name)
+        for tree_label, tree_root in (("repro-kit/recipes", CANONICAL), ("recipes", MIRROR)):
+            for path in sorted(tree_root.glob("*.env")):
+                base_name = OVERLAY_ENV_BASES.get(path.name)
+                if base_name is not None:
+                    env_map = parse_env_file(tree_root / base_name)
+                    env_map.update(parse_env_file(path))
+                    label = f"{tree_label}/{path.name} (layered on {base_name})"
+                else:
+                    env_map = parse_env_file(path)
+                    label = f"{tree_label}/{path.name}"
+                if (
+                    env_map.get("ATLAS_QWEN4_PREFILL_NATIVE") == "1"
+                    and env_map.get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP") == "1"
+                ):
+                    observed_allowlisted.add(label)
+            for path in sorted(tree_root.glob("*.toml")):
+                env_map = parse_toml_recipe_env(path)
+                if (
+                    env_map.get("ATLAS_QWEN4_PREFILL_NATIVE") == "1"
+                    and env_map.get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP") == "1"
+                ):
+                    observed_allowlisted.add(f"{tree_label}/{path.name}")
+
+        expected_keys = set(PREFILL_NATIVE_HC_FUSED_PREP_ALLOWLIST.keys())
+        if not builtin_dir.is_dir():
+            expected_keys = {k for k in expected_keys if not k.endswith(".yaml")}
+        self.assertEqual(
+            observed_allowlisted,
+            expected_keys,
+            "PREFILL_NATIVE_HC_FUSED_PREP_ALLOWLIST must match exactly the recipes with NATIVE=1 + HC_FUSED_PREP=1",
+        )
+        with self.assertRaises(AssertionError):
+            assert_qwen4_prefill_preconditions(
+                self,
+                "synthetic-unlisted-recipe.yaml",
+                {
+                    "ATLAS_QWEN4_PREFILL_NATIVE": "1",
+                    "ATLAS_QWEN4_PREFILL_HC_FUSED_PREP": "1",
+                },
+            )
+
+    def test_qwen4_35b_qtip_dspark16_enables_native_prefill_with_bf16_hc(self):
+        builtin_dir = KIT.parent / "crates" / "spark-server" / "src" / "recipe" / "builtin"
+        targets = [
+            ("repro-kit/recipes/flux-qwen4-35b-qtip-dspark16.env", parse_env_file(CANONICAL / "flux-qwen4-35b-qtip-dspark16.env")),
+            ("recipes/flux-qwen4-35b-qtip-dspark16.env", parse_env_file(MIRROR / "flux-qwen4-35b-qtip-dspark16.env")),
+        ]
+        if builtin_dir.is_dir():
+            targets.append(
+                (
+                    "qwen4-35b-a3b-qtip-dspark16-local.yaml",
+                    parse_yaml_atlas_env(builtin_dir / "qwen4-35b-a3b-qtip-dspark16-local.yaml"),
+                )
+            )
+        for label, env_map in targets:
+            with self.subTest(recipe=label):
+                self.assertEqual(
+                    env_map.get("ATLAS_QWEN4_PREFILL_NATIVE"),
+                    "1",
+                    f"{label}: Qwen4-35B QTIP recipe must enable ATLAS_QWEN4_PREFILL_NATIVE=1",
+                )
+                self.assertEqual(
+                    env_map.get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP"),
+                    "0",
+                    f"{label}: Qwen4-35B QTIP recipe must set ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=0 so HC prefill uses BF16",
+                )
 
 
 if __name__ == "__main__":

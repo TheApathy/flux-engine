@@ -575,6 +575,105 @@ mod tests {
     }
 
     #[test]
+    fn qwen38_flash_next_qad5500_recipe_matches_env_mirror_and_strict_12g_floor() {
+        let all = recipes();
+        let id = "qwen3.8/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local";
+        let recipe = all
+            .iter()
+            .find(|r| r.id == id)
+            .expect("Qwen3.8-Flash-Next QAD5500 built-in");
+        assert_eq!(recipe.model, "Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid");
+
+        let args = recipe
+            .serve_args(&Default::default())
+            .expect("valid QAD5500 argv");
+        assert_eq!(args.kernel_target.as_deref(), Some("qwen3.8-flash-next"));
+        assert_eq!(args.oom_guard_mb, 12_288);
+        assert_eq!(args.max_seq_len, 270_336);
+        assert_eq!(args.kv_pool_tokens, Some(270_336));
+        assert_eq!(args.max_batch_size, 8);
+        assert_eq!(args.ssm_cache_slots, 8);
+        assert!(args.qwen4_qsa);
+        assert!(args.speculative);
+        assert_eq!(args.num_drafts, 4);
+        assert_eq!(args.mtp_vocab, 0);
+
+        let profile = crate::main_modules::model_profile::profile_for_recipe(recipe)
+            .expect("valid built-in profile")
+            .expect("exact QAD5500 profile");
+        assert_eq!(
+            profile.env.get("ATLAS_MEM_FLOOR_MIB").map(String::as_str),
+            Some("12288")
+        );
+        assert_eq!(
+            profile.env.get("FLUX_MEM_FLOOR_MIB").map(String::as_str),
+            Some("12288")
+        );
+        for forbidden in [
+            "ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE",
+            "FLUX_MEMAVAILABLE_FLOOR_OVERRIDE",
+            "ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE_RESERVE_GB",
+        ] {
+            assert!(
+                !profile.env.contains_key(forbidden),
+                "published QAD5500 recipe must not set {forbidden}"
+            );
+        }
+        for (key, expected) in [
+            ("ATLAS_QWEN4_PREFILL_NATIVE", "1"),
+            ("ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE", "0"),
+            ("ATLAS_QWEN4_PREFILL_MHC_GATEPRE", "1"),
+            (
+                "ATLAS_QWEN4_PREFILL_MHC_FUSED",
+                "inject,cross,combine,nostage,upmix,injgemm,postpre",
+            ),
+            ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "0"),
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+            ("ATLAS_QWEN4_RELEASE_BF16_QKVZ", "1"),
+            ("ATLAS_FAST_LOAD_ROUTED_GROUPS", "1"),
+            ("ATLAS_FAST_LOAD_ROUTED_GROUPS_EAGER", "1"),
+            ("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "fp8"),
+            ("ATLAS_QWEN4_TEXT_ONLY", "0"),
+            ("ATLAS_QWEN4_K5_BATCH_ATTN_QKV", "1"),
+            ("ATLAS_MARCONI_EXACT", "1"),
+            ("ATLAS_MARCONI_EXACT_ONLY", "1"),
+        ] {
+            assert_eq!(
+                profile.env.get(key).map(String::as_str),
+                Some(expected),
+                "QAD5500 built-in YAML mismatch on {key}"
+            );
+        }
+
+        // Strict key-for-key, value-for-value parity with recipes/*.env mirror.
+        let env_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env");
+        let raw = std::fs::read_to_string(&env_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", env_path.display()));
+        let mut env_mirror = std::collections::BTreeMap::new();
+        for (idx, line) in raw.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let (k, v) = trimmed
+                .split_once('=')
+                .unwrap_or_else(|| panic!("{}:{} missing '='", env_path.display(), idx + 1));
+            let prev = env_mirror.insert(k.trim().to_string(), v.trim().to_string());
+            assert!(
+                prev.is_none(),
+                "duplicate key {k} in {}",
+                env_path.display()
+            );
+        }
+        assert_eq!(
+            env_mirror, profile.env,
+            "recipes/flux-qwen38-flash-next-mtp-nvfp4kv.env must match built-in YAML 1-to-1"
+        );
+    }
+
+    #[test]
     fn glm53_fq4_dflash2_ngram_recipe_parses_with_hybrid_profile() {
         let all = recipes();
         let fq4 = all
@@ -1129,5 +1228,66 @@ mod tests {
         .expect("valid profiles")
         .expect("existing default directory match");
         assert_eq!(by_dir.recipe_id, "qwen4/qwen4-35b-a3b-qtip-dspark16-local");
+    }
+
+    #[test]
+    fn every_builtin_recipe_with_prefill_native_avoids_fused_4bit_hc_prep_unless_allowlisted() {
+        const ALLOWLIST: &[(&str, &str)] = &[(
+            "qwen3.8/qwen3.8-flash-next-qad5500-mtp-nvfp4kv-local",
+            "v1.3.7 keeps Flash-Next QAD5500 HC prefill in 4-bit to match all measured v1.3.7 runs; PREP=0 is tracked for v1.3.8",
+        )];
+
+        let mut seen_allowlisted = std::collections::BTreeSet::new();
+        let mut saw_qtip_dspark16 = false;
+
+        for r in recipes() {
+            let Some(profile) = crate::main_modules::model_profile::profile_for_recipe(&r)
+                .expect("valid built-in profile")
+            else {
+                continue;
+            };
+            let env = &profile.env;
+            let prefill_native = env.get("ATLAS_QWEN4_PREFILL_NATIVE").map(String::as_str);
+            let hc_fused_prep = env
+                .get("ATLAS_QWEN4_PREFILL_HC_FUSED_PREP")
+                .map(String::as_str);
+
+            if prefill_native == Some("1") && hc_fused_prep == Some("1") {
+                let entry = ALLOWLIST.iter().find(|(id, _)| *id == r.id);
+                assert!(
+                    entry.is_some_and(|(_, reason)| !reason.is_empty()),
+                    "built-in recipe '{}' sets ATLAS_QWEN4_PREFILL_NATIVE=1 together with \
+                     ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=1 (silently keeping HC prefill in 4-bit); \
+                     set ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=0 or explicitly allow-list with a reason",
+                    r.id
+                );
+                seen_allowlisted.insert(r.id.clone());
+            }
+
+            if r.id == "qwen4/qwen4-35b-a3b-qtip-dspark16-local" {
+                saw_qtip_dspark16 = true;
+                assert_eq!(
+                    prefill_native,
+                    Some("1"),
+                    "qwen4-35b-a3b-qtip-dspark16-local must set ATLAS_QWEN4_PREFILL_NATIVE=1"
+                );
+                assert_eq!(
+                    hc_fused_prep,
+                    Some("0"),
+                    "qwen4-35b-a3b-qtip-dspark16-local must set ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=0"
+                );
+            }
+        }
+
+        assert!(
+            saw_qtip_dspark16,
+            "missing qwen4/qwen4-35b-a3b-qtip-dspark16-local"
+        );
+        let expected_allowlisted: std::collections::BTreeSet<String> =
+            ALLOWLIST.iter().map(|(id, _)| (*id).to_string()).collect();
+        assert_eq!(
+            seen_allowlisted, expected_allowlisted,
+            "PREFILL_NATIVE + HC_FUSED_PREP allow-list must stay exact with no stale entries"
+        );
     }
 }

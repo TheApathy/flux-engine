@@ -1,5 +1,40 @@
 # Built-in recipe: Qwen3.8-Flash-Next QAD5500-Hybrid with native MTP (K=5/K=7 grafting,
-# batched K5 adaptive verify), 16K wide prefill, NVFP4 KV cache, and exact leaf replay.
+# batched K5 adaptive verify), 16K wide prefill, NVFP4 KV cache, strict 12 GiB
+# UMA memory floor (no floor override), and exact leaf replay.
+#
+# Precision note:
+#   Prompt reading uses the checkpoint's FP8/BF16 weights, except the
+#   hyper-connection weights, which are read in 4-bit
+#   (`ATLAS_QWEN4_PREFILL_NATIVE=1`, `ATLAS_QWEN4_PREFILL_HC_FUSED_PREP=1`,
+#   FP8 weight cache off).
+#
+# Memory note (strict 12,288 MiB floor, no floor override):
+#   v1.3.6 used a 6,144 MiB floor with ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1;
+#   v1.3.7 enforces a strict 12,288 MiB floor with no override, so a machine
+#   that could start the v1.3.6 recipe with little free memory may now be
+#   refused (use the busy-machine setting below).
+#   At full 270,336-token context (`--max-seq-len 270336 --kv-pool-tokens 270336`
+#   with 16,384-wide prefill): two runs with ~109,300 MiB free at start, lowest
+#   free 17,531 MiB; refused at Step-5 KV sizing at 105,252 MiB MemAvailable
+#   (budget held ~84,416 tokens).
+#   Busy-machine fallback (tested once with ~104,100 MiB free at start, 8 slots,
+#   lowest free 16,882 MiB; cold prefill cost in that one run: -2.2% at 8K,
+#   -5.3% at 32K; with less free memory the server may refuse to start):
+#     --max-seq-len 65536 --kv-pool-tokens 65536 --max-prefill-tokens 8192
+#     ATLAS_QWEN4_PREFILL_WIDE=8192
+#
+# Vision note:
+#   ATLAS_QWEN4_TEXT_ONLY=0 keeps the vision encoder resident (856 MiB). Image
+#   requests are refused above 262,144 context (static YaRN at 270,336 is
+#   text-only). Images were tested at 65,536 context with the busy-machine
+#   setting above (`--max-seq-len 65536 --kv-pool-tokens 65536
+#   --max-prefill-tokens 8192` + `ATLAS_QWEN4_PREFILL_WIDE=8192`) and were not
+#   tested between 65,536 and 262,144.
+#
+# Known limitation:
+#   With the default speed settings, repeating a question at temperature 0 can
+#   give different text. In our one test the reasoning text differed and the
+#   final answer was the same.
 recipe_version: "2"
 model: Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid
 runtime: atlas
@@ -12,10 +47,15 @@ metadata:
   kv_dtype: nvfp4
   description: |
     Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid on 1x DGX Spark (GB10, sm_121a) with 16K wide
-    prefill, NVMe-streamed PLE, resident FP8 projection cache, FP8 target LM-head, shared
-    270,336-token NVFP4 KV pool (270,336 max context), native MTP speculation (--speculative
-    --num-drafts 4, K=5/K=7 grafting, cross-sequence batched K5 adaptive verify), FP16 GDN
-    recurrent state for concurrent cohorts, and exact leaf-logits Marconi prefix replay.
+    prefill, NVMe-streamed PLE, prompt reading using the checkpoint's FP8/BF16 weights except
+    the hyper-connection weights, which are read in 4-bit (FP8 weight cache off),
+    FP8 target LM-head (1-bit refine off, BF16 LM-head released), vision encoder resident
+    (image requests are refused above 262,144 context — static YaRN at 270,336 is
+    text-only — tested at 65,536 with the 8,192-wide busy-machine setting, not tested
+    between 65,536 and 262,144), shared 270,336-token NVFP4 KV pool (270,336 max context), native MTP
+    speculation (--speculative --num-drafts 4, cross-sequence batched K5 adaptive verify),
+    FP16 GDN recurrent state for concurrent cohorts, strict 12,288 MiB UMA memory floor,
+    and exact leaf-logits Marconi prefix replay.
 defaults:
   port: 8888
   host: 127.0.0.1
@@ -29,7 +69,7 @@ defaults:
   decode_gap_target_ms: 1450
   max_batch_size: 8
   max_num_seqs: 8
-  oom_guard_mb: 6144
+  oom_guard_mb: 12288
   request_timeout: 1800
   swap_space_gb: 0
   disable_simhash_watchdog: true
@@ -44,108 +84,184 @@ defaults:
 atlas:
   model_type: qwen4_exp
   resident_gb: 84
-  headroom_gb: 8
+  headroom_gb: 12
   run_alone: true
   env:
-    FLUX_MEM_FLOOR_MIB: "6144"
-    ATLAS_MEM_FLOOR_MIB: "6144"
-    ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE: "1"
+    FLUX_MEM_FLOOR_MIB: "12288"
+    ATLAS_MEM_FLOOR_MIB: "12288"
+    ATLAS_ALLOC_SEQ_ASYNC: "1"
+    ATLAS_BOUNDED_HOST_COPY: "1"
+    ATLAS_CUBLASLT_CACHE: "1"
+    ATLAS_CUBLAS_TUNED: "0"
+    ATLAS_CUDA_PDL: "1"
+    ATLAS_CUDA_WFET_SYNC: "1"
+    ATLAS_DFLASH_ASYNC: "0"
+    ATLAS_DFLASH_SPEC_CYCLE_V2: "1"
+    ATLAS_FAST_LOAD_DIRECT_IO_TENSOR_CAP: "20000"
+    ATLAS_FAST_LOAD_ROUTED_GROUPS: "1"
+    ATLAS_FAST_LOAD_ROUTED_GROUPS_EAGER: "1"
+    ATLAS_HISTORY_DRAFTS: "1"
+    ATLAS_LM_HEAD_INT8_BLOCK32: "0"
     ATLAS_MARCONI_EXACT: "1"
     ATLAS_MARCONI_EXACT_ONLY: "1"
+    ATLAS_MOE_SCALE_TS4E: "0"
+    ATLAS_MOE_T_LANES: "1"
+    ATLAS_MOE_T_LANES_DOWN_T8: "1"
+    ATLAS_MOE_T_LANES_ROWS_DOWN_T8: "1"
+    ATLAS_MTP_LASTK_DEFER: "1"
+    ATLAS_MTP_THINK_SPEC: "1"
+    ATLAS_PLE_CACHE_MB: "0"
+    ATLAS_PLE_FAST_PLAN: "1"
+    ATLAS_PLE_HALF_PAGE: "1"
+    ATLAS_PLE_READ_AFFINITY: "big"
+    ATLAS_PLE_READ_RINGS: "4"
+    ATLAS_PLE_SECTOR_READ: "1"
+    ATLAS_PREFILL_KV_ZERO_COALESCE: "1"
+    ATLAS_PREFILL_LEAN_FINALIZE: "1"
+    ATLAS_QWEN4_BATCHED_ADAPTIVE_K: "1"
+    ATLAS_QWEN4_BATCHED_K5: "1"
+    ATLAS_QWEN4_BATCHED_K5_GDN_MULTI: "1"
+    ATLAS_QWEN4_BATCHED_VERIFY_COALESCED_NVFP4: "1"
+    ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE: "1"
+    ATLAS_QWEN4_BOUNDED_TRANSPOSE_OWNERS: "0"
+    ATLAS_QWEN4_C1_TC_VERIFY: "1"
+    ATLAS_QWEN4_FP8_PAD128: "1"
+    ATLAS_QWEN4_GDN_COMMIT_NO_MIRROR: "1"
     ATLAS_QWEN4_GDN_H_FP16: "1"
-    ATLAS_QWEN4_TARGET_LMHEAD_MODE: "fp8"
-    ATLAS_LM_HEAD_INT8_BLOCK32: "0"
-    ATLAS_QWEN4_PREFILL_WIDE: "16384"
-    ATLAS_QWEN4_PREFILL_MULTI_CHUNK: "1"
+    ATLAS_QWEN4_GDN_VERIFY_FUSED: "1"
+    ATLAS_QWEN4_HC_DUAL_ROWS: "1"
+    ATLAS_QWEN4_HC_GEMV_V2: "1"
+    ATLAS_QWEN4_HC_TAIL_ROWS: "1"
+    ATLAS_QWEN4_HYBRID_ALL_K: "1"
     ATLAS_QWEN4_K16_EXACT: "1"
-    ATLAS_QWEN4_PREFILL_HC_EXACT: "1"
-    ATLAS_QWEN4_PREFILL_SSM_EXACT: "1"
+    ATLAS_QWEN4_K4_HYBRID: "1"
+    ATLAS_QWEN4_K5_BATCH_ATTN_QKV: "1"
+    ATLAS_QWEN4_K5_BATCH_CONV: "1"
+    # Enables batched K5 SSM/GDN verify + compact lazy-H SSM pool (not
+    # bit-identical to the unbatched path).
+    ATLAS_QWEN4_K5_BATCH_GDN: "1"
+    ATLAS_QWEN4_K5_BATCH_HYPER: "1"
+    ATLAS_QWEN4_K5_BATCH_SSM: "1"
+    ATLAS_QWEN4_K5_HYBRID: "1"
+    ATLAS_QWEN4_K5_NATIVE_MOE: "1"
+    ATLAS_QWEN4_LMHEAD_1BIT_REFINE: "0"
+    ATLAS_QWEN4_MOE_DEDUP: "1"
+    ATLAS_QWEN4_MOE_DOWN_ACT: "1"
+    ATLAS_QWEN4_MTP_BATCH_REPLAY: "1"
+    ATLAS_QWEN4_MTP_CHAIN: "1"
+    ATLAS_QWEN4_MTP_CONF: "0.6"
+    ATLAS_QWEN4_MTP_CONF_EARLY: "1"
+    ATLAS_QWEN4_MTP_KEEP_LAST_ROW: "1"
+    ATLAS_QWEN4_MTP_KV_ONLY_REPLAY: "1"
+    ATLAS_QWEN4_MTP_LASTK_SKIP_INTERMEDIATE: "1"
+    ATLAS_QWEN4_MTP_UNIFIED_T: "1"
+    ATLAS_QWEN4_MTP_VOCAB_PRUNE: "0"
+    FLUX_QWEN4_MTP_VOCAB_PRUNE: "0"
+    ATLAS_QWEN4_PLE_EARLY_ISSUE: "1"
+    ATLAS_QWEN4_PLE_IO_QUEUE_DEPTH: "256"
+    ATLAS_QWEN4_PLE_IO_TIMEOUT_MS: "30000"
+    ATLAS_QWEN4_PLE_PREFILL_ASYNC: "1"
+    ATLAS_QWEN4_PLE_PREFILL_BATCH: "1"
+    ATLAS_QWEN4_PLE_PREFILL_COMBINE: "1"
+    ATLAS_QWEN4_PLE_PREFILL_FUSED: "1"
+    ATLAS_QWEN4_PLE_PREFILL_PIPELINE: "1"
+    ATLAS_QWEN4_PLE_PREFILL_STREAM: "3"
+    ATLAS_QWEN4_PLE_VERIFY_BATCH: "1"
+    ATLAS_QWEN4_PLE_WARM_READ: "2"
     ATLAS_QWEN4_PREFILL_ATTN_CORE16: "1"
+    ATLAS_QWEN4_PREFILL_ATTN_CORE32: "0"
     ATLAS_QWEN4_PREFILL_ATTN_DEVICE16: "1"
+    ATLAS_QWEN4_PREFILL_ATTN_FI: "0"
+    ATLAS_QWEN4_PREFILL_ATTN_FLASH: "1"
     ATLAS_QWEN4_PREFILL_ATTN_FULLROW: "1"
-    ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED: "1"
     ATLAS_QWEN4_PREFILL_ATTN_GQA: "1"
     ATLAS_QWEN4_PREFILL_ATTN_HC16: "1"
     ATLAS_QWEN4_PREFILL_ATTN_O16: "1"
+    ATLAS_QWEN4_PREFILL_ATTN_PREP_FUSED: "1"
     ATLAS_QWEN4_PREFILL_ATTN_QKV16: "1"
     ATLAS_QWEN4_PREFILL_BA_GEMM: "1"
     ATLAS_QWEN4_PREFILL_CONV_PARALLEL: "1"
     ATLAS_QWEN4_PREFILL_EMBED_BATCH: "1"
-    ATLAS_QWEN4_PREFILL_MOE_BATCH: "1"
-    ATLAS_QWEN4_PREFILL_MOE_COMPACT: "1"
-    ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32: "1"
-    ATLAS_QWEN4_PREFILL_MOE_COMPACT_T: "1"
-    ATLAS_UNIFIED_MOE_LAYOUT: "1"
-    ATLAS_MOE_T_LANES: "1"
-    ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2: "8"
-    ATLAS_QWEN4_PREFILL_MOE_W4A8: "1"
-    ATLAS_QWEN4_PREFILL_MOE_W4A8_K64: "1"
-    ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE: "7"
-    ATLAS_QWEN4_PREFILL_MOE_V28Q: "2"
-    ATLAS_QWEN4_PREFILL_SHARED_W4A8: "1"
-    ATLAS_QWEN4_PREFILL_SHARED_W4A8_PRETRANSCODE: "1"
     ATLAS_QWEN4_PREFILL_FAST_PROJ: "all"
     ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8: "ssm,attn"
     ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SCALE: "tensor"
     ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_SHARED_ACT: "1"
-    ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE: "1"
-    ATLAS_QWEN4_PREFILL_ATTN_FLASH: "1"
-    ATLAS_QWEN4_PREFILL_ATTN_FI: "0"
+    ATLAS_QWEN4_PREFILL_FAST_PROJ_FP8_WEIGHT_CACHE: "0"
+    ATLAS_QWEN4_PREFILL_FP8_ACT_AMAX_FUSED: "1"
+    ATLAS_QWEN4_PREFILL_GDN_CONV_V2: "1"
+    ATLAS_QWEN4_PREFILL_GDN_CONV_V3: "1"
     ATLAS_QWEN4_PREFILL_GDN_FI: "2"
     ATLAS_QWEN4_PREFILL_GDN_LAZYFINAL: "4"
     ATLAS_QWEN4_PREFILL_GDN_NORM_FP8: "2"
     ATLAS_QWEN4_PREFILL_GDN_NORM_FP8_V2: "1"
-    ATLAS_QWEN4_PREFILL_QSA: "1"
-    ATLAS_QWEN4_PREFILL_QSA_V2: "1"
-    ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM: "1"
-    ATLAS_QWEN4_PREFILL_QSA_TILE: "1"
-    ATLAS_QWEN4_PREFILL_QSA_PIPE: "1"
-    ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK: "1"
-    ATLAS_QWEN4_QSA_ATTN_V2: "1"
-    ATLAS_QWEN4_QSA_SCORE_V2: "1"
-    ATLAS_QWEN4_QSA_SELECT_PAR: "1"
-    ATLAS_QWEN4_HC_GEMV_V2: "1"
+    ATLAS_QWEN4_PREFILL_HC_EXACT: "1"
     ATLAS_QWEN4_PREFILL_HC_FUSED: "2"
     ATLAS_QWEN4_PREFILL_HC_FUSED_PREP: "1"
-    ATLAS_QWEN4_PREFILL_MHC_ROOF: "t128"
+    ATLAS_QWEN4_PREFILL_LAST_LAYER_CROP: "1"
+    ATLAS_QWEN4_PREFILL_MHC_FUSED: "inject,cross,combine,nostage,upmix,injgemm,postpre"
     ATLAS_QWEN4_PREFILL_MHC_GATEPRE: "1"
+    ATLAS_QWEN4_PREFILL_MHC_ROOF: "t128"
+    ATLAS_QWEN4_PREFILL_MOE_BATCH: "1"
+    ATLAS_QWEN4_PREFILL_MOE_COMPACT: "1"
+    ATLAS_QWEN4_PREFILL_MOE_COMPACT_K32: "1"
+    ATLAS_QWEN4_PREFILL_MOE_COMPACT_T: "1"
+    ATLAS_QWEN4_PREFILL_MOE_COMPACT_V2: "8"
+    ATLAS_QWEN4_PREFILL_MOE_FUSED_SORT_PLAN: "1"
+    ATLAS_QWEN4_PREFILL_MOE_PLAN_ORDER: "inter"
     ATLAS_QWEN4_PREFILL_MOE_SLOT_BF16_FUSED: "1"
     ATLAS_QWEN4_PREFILL_MOE_SLOT_MXFP8: "1"
-    ATLAS_QWEN4_PREFILL_MHC_FUSED: "inject,cross,combine,nostage,upmix,injgemm"
-    ATLAS_QWEN4_PREFILL_LAST_LAYER_CROP: "1"
-    ATLAS_QWEN4_PLE_PREFILL_BATCH: "1"
-    ATLAS_QWEN4_PLE_PREFILL_COMBINE: "1"
-    ATLAS_QWEN4_PLE_PREFILL_STREAM: "3"
-    ATLAS_QWEN4_PLE_PREFILL_ASYNC: "1"
-    ATLAS_QWEN4_PLE_PREFILL_FUSED: "1"
-    ATLAS_QWEN4_PLE_PREFILL_PIPELINE: "1"
-    ATLAS_PLE_READ_RINGS: "4"
-    ATLAS_PLE_SECTOR_READ: "1"
-    ATLAS_PLE_HALF_PAGE: "1"
-    ATLAS_PLE_CACHE_MB: "0"
+    ATLAS_QWEN4_PREFILL_MOE_SORT_PLAN_FUSED: "1"
+    ATLAS_QWEN4_PREFILL_MOE_STATUS_ASYNC: "1"
+    ATLAS_QWEN4_PREFILL_MOE_TOPK_WARP: "1"
+    ATLAS_QWEN4_PREFILL_MOE_V28Q: "2"
+    ATLAS_QWEN4_PREFILL_MOE_W4A8: "1"
+    ATLAS_QWEN4_PREFILL_MOE_W4A8_K64: "1"
+    ATLAS_QWEN4_PREFILL_MOE_W4A8_WIDE: "7"
+    ATLAS_QWEN4_PREFILL_MOE_XQ_REUSE: "1"
+    ATLAS_QWEN4_PREFILL_MULTI_CHUNK: "1"
+    ATLAS_QWEN4_PREFILL_NATIVE: "1"
+    ATLAS_QWEN4_PREFILL_OPROJ_AMAX_FUSED: "1"
+    ATLAS_QWEN4_PREFILL_QSA: "1"
+    ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK: "1"
+    ATLAS_QWEN4_PREFILL_QSA_KEY_GEMM: "1"
+    ATLAS_QWEN4_PREFILL_QSA_PIPE: "1"
+    ATLAS_QWEN4_PREFILL_QSA_PLAN_FUSED: "1"
+    ATLAS_QWEN4_PREFILL_QSA_PREP_FUSED: "1"
+    ATLAS_QWEN4_PREFILL_QSA_TILE: "1"
+    ATLAS_QWEN4_PREFILL_QSA_V2: "1"
+    ATLAS_QWEN4_PREFILL_ROUTER_GEMM_PIPE: "1"
+    ATLAS_QWEN4_PREFILL_ROUTER_PIPE: "1"
+    ATLAS_QWEN4_PREFILL_SHARED_W4A8: "1"
+    ATLAS_QWEN4_PREFILL_SHARED_W4A8_PRETRANSCODE: "1"
+    ATLAS_QWEN4_PREFILL_SSM_EXACT: "1"
+    ATLAS_QWEN4_PREFILL_SSM_GRID32: "1"
+    ATLAS_QWEN4_PREFILL_WIDE: "16384"
+    ATLAS_QWEN4_QSA_ATTN_V2: "1"
+    ATLAS_QWEN4_QSA_FUSED_GATE: "1"
+    ATLAS_QWEN4_QSA_GRAPH_SAFE: "1"
+    ATLAS_QWEN4_QSA_SCORE_V2: "1"
+    ATLAS_QWEN4_QSA_SELECT_PAR: "1"
+    ATLAS_QWEN4_QSA_SELECT_V3: "1"
+    ATLAS_QWEN4_QSA_SUCCESSOR_COFETCH: "0"
+    ATLAS_QWEN4_QSA_VERIFY_ROWS: "1"
+    ATLAS_QWEN4_RELEASE_BF16_QKVZ: "1"
+    ATLAS_QWEN4_RELEASE_SPEC_UNUSED: "1"
+    ATLAS_QWEN4_RELEASE_UNUSED: "1"
+    ATLAS_QWEN4_SEQSTATE: "1"
+    ATLAS_QWEN4_TARGET_LMHEAD_MODE: "fp8"
+    ATLAS_QWEN4_TEXT_ONLY: "0"
+    ATLAS_QWEN4_VERIFY_FAST_HOST: "1"
+    ATLAS_QWEN4_VERIFY_GNORM_ROWS: "1"
     ATLAS_QWEN4_VERIFY_GRAPH: "1"
-    ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS: "1"
-    ATLAS_QWEN4_C1_TC_VERIFY: "1"
-    ATLAS_QWEN4_BATCHED_VERIFY_COALESCED_NVFP4: "1"
-    ATLAS_QWEN4_BATCHED_VERIFY_TC_DENSE: "1"
-    ATLAS_QWEN4_BATCHED_K5: "1"
-    ATLAS_QWEN4_BATCHED_ADAPTIVE_K: "1"
-    ATLAS_QWEN4_BATCHED_K5_GDN_MULTI: "1"
     ATLAS_QWEN4_VERIFY_OPROJ_ROWS: "1"
-    ATLAS_QWEN4_MTP_VOCAB_PRUNE: "0"
-    FLUX_QWEN4_MTP_VOCAB_PRUNE: "0"
-    ATLAS_QWEN4_HYBRID_ALL_K: "1"
-    ATLAS_QWEN4_K5_HYBRID: "1"
-    # Enables batched K5 SSM/GDN verify + compact lazy-H SSM pool; deterministic
-    # at T=0, but not bit-identical to the unbatched path.
-    ATLAS_QWEN4_K5_BATCH_GDN: "1"
-    ATLAS_QWEN4_K5_BATCH_SSM: "1"
-    ATLAS_QWEN4_K5_NATIVE_MOE: "1"
-    ATLAS_QWEN4_MTP_CHAIN: "1"
-    ATLAS_MTP_THINK_SPEC: "1"
-    ATLAS_MTP_LASTK_DEFER: "1"
-    ATLAS_HISTORY_DRAFTS: "1"
-    ATLAS_CUDA_PDL: "1"
-    ATLAS_CUDA_WFET_SYNC: "1"
-    ATLAS_BOUNDED_HOST_COPY: "1"
-    ATLAS_PREFILL_LEAN_FINALIZE: "1"
+    ATLAS_SAMPLER_DEVICE_TOPK: "auto"
+    ATLAS_SPEC_VERIFY: "gumbel"
+    ATLAS_SSM_DUMMY_STATE_ONLY: "1"
+    ATLAS_SSM_GDN_LAZY: "1"
+    ATLAS_UNIFIED_MOE_LAYOUT: "1"
+    ATLAS_VERIFY_ARGMAX_ROWS: "1"
+    ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS: "1"
+    ATLAS_W4A16_EXACT_ROWPAR: "1"
+    ATLAS_W4A16_EXACT_SW4: "1"
+    ATLAS_W4A16_EXACT_SWK: "1"
+    ATLAS_W4A16_GEMV_RT2: "1"

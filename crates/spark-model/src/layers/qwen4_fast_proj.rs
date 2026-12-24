@@ -6821,4 +6821,43 @@ mod tests {
             "failed cold fill must not free allocation while work may still be in flight: {ops:?}"
         );
     }
+
+    #[test]
+    fn fp8_act_and_ba_gates_mma_refuses_non_2560_and_traps_on_35b() {
+        const FAST_PROJ_RS: &str = include_str!("qwen4_fast_proj.rs");
+        const FP8_PROJ_CU: &str =
+            include_str!("../../../../kernels/gb10/qwen3.8-flash-next/nvfp4/qwen4_fp8_proj.cu");
+        const FP8_PROJ_35B_CU: &str =
+            include_str!("../../../../kernels/gb10/qwen4-35b-a3b/nvfp4/qwen4_fp8_proj.cu");
+
+        // Rust caller must check `k != 2_560 || ba_gates_dim != 96` before requesting the kernel.
+        let fn_start = FAST_PROJ_RS
+            .find("pub(crate) fn fp8_qkvz_and_ba_gates_fused_ex(")
+            .expect("fp8_qkvz_and_ba_gates_fused_ex missing");
+        let fn_body = &FAST_PROJ_RS[fn_start..fn_start + 3500];
+        let guard_pos = fn_body
+            .find("if k != 2_560 || ba_gates_dim != 96")
+            .expect("missing k != 2_560 guard before qwen4_fp8_act_and_ba_gates_mma");
+        let launch_pos = fn_body
+            .find("fp8_act_and_ba_gates_kernel(gpu)")
+            .expect("missing fp8_act_and_ba_gates_kernel call");
+        assert!(
+            guard_pos < launch_pos,
+            "k != 2_560 guard must precede fp8_act_and_ba_gates_kernel launch"
+        );
+
+        // 35B wrapper must define QWEN4_MHC_35B and the 2560-fixed kernel must __trap() under it.
+        assert!(
+            FP8_PROJ_35B_CU.contains("#define QWEN4_MHC_35B 1"),
+            "35B qwen4_fp8_proj.cu wrapper must define QWEN4_MHC_35B"
+        );
+        let k_start = FP8_PROJ_CU
+            .find("qwen4_fp8_act_and_ba_gates_mma(")
+            .expect("qwen4_fp8_act_and_ba_gates_mma missing");
+        let k_head = &FP8_PROJ_CU[k_start..k_start + 800];
+        assert!(
+            k_head.contains("#ifdef QWEN4_MHC_35B") && k_head.contains("__trap();"),
+            "qwen4_fp8_act_and_ba_gates_mma must guard non-2560 35B build with __trap()"
+        );
+    }
 }

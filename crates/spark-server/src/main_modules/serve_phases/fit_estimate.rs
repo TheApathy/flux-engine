@@ -137,6 +137,10 @@ pub(crate) struct FitFacts {
     /// `qwen4_construction_transient_bytes` (routed slab, MTP layer, NVFP4 head).
     pub(crate) qwen4_transient_bytes: usize,
     pub(crate) lm_head_elems: usize,
+    /// True when `factory/build.rs` releases Qwen4's checkpoint BF16 `lm_head.weight`
+    /// (`-bf16` credit). False whenever `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1`,
+    /// `ATLAS_QWEN4_TARGET_LMHEAD_MODE=bf16`, or the active release flag is off.
+    pub(crate) qwen4_releases_bf16_lm_head: bool,
     /// SSM pool + snapshot + PLE history from the preflight.
     pub(crate) pools_bytes: usize,
     pub(crate) arena_bytes: usize,
@@ -200,19 +204,130 @@ fn construction_term(f: &FitFacts) -> Option<FitTerm> {
     Some(term("construction", bytes, TermSource::Measured))
 }
 
-/// Qwen4 frees the checkpoint BF16 head (its NVFP4 copy is in the transient);
-/// dense keeps a BF16 dequant plus the re-quantized NVFP4 head; GLM-5.3 and
-/// DeepSeek-V4.1 keep their head inside the resident checkpoint store.
+/// Qwen4 frees the checkpoint BF16 head only when the release path actually
+/// drops it (not under `ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1`, target BF16 mode, or
+/// disabled release flags); dense keeps a BF16 dequant plus the re-quantized
+/// NVFP4 head; GLM-5.3 and DeepSeek-V4.1 keep their head inside the resident
+/// checkpoint store.
 fn lm_head_term(f: &FitFacts) -> Option<FitTerm> {
     let bf16 = signed(f.lm_head_elems.saturating_mul(2));
     let bytes = match f.family {
-        Family::Qwen4 => -bf16,
+        Family::Qwen4 => {
+            if f.qwen4_releases_bf16_lm_head {
+                -bf16
+            } else {
+                return None;
+            }
+        }
         Family::Glm53Fq4 | Family::DeepSeekV41 => return None,
         Family::HybridDense | Family::Other => {
             bf16.saturating_add(signed(f.lm_head_elems.saturating_mul(9) / 16))
         }
     };
     Some(term("lm-head", bytes, TermSource::Modelled))
+}
+
+/// Pure, fail-closed predicate mirroring `factory/build.rs` +
+/// `qwen4_release_mode.rs`: returns `true` only when Qwen4 construction is
+/// guaranteed to release the checkpoint's BF16 `lm_head.weight` alias before
+/// Step-5 KV sizing.
+///
+/// Over-crediting is the unsafe direction, so any condition not knowable at
+/// fit-estimation time (notably DFlash's drafter/donor/kernel/DSpine/debug-dump
+/// matrix in `can_release_qwen4_dflash_bf16_lm_head`) fails closed (`false`).
+#[must_use]
+pub(crate) fn qwen4_releases_bf16_lm_head_with<F>(
+    config: &ModelConfig,
+    use_speculative: bool,
+    has_dflash: bool,
+    has_native_mtp: bool,
+    get_env: F,
+) -> bool
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if !config.is_qwen4_exp()
+        || config.tie_word_embeddings
+        || config.skip_lm_head_quantization()
+        || has_dflash
+    {
+        return false;
+    }
+    // `release_unused_qwen4_bf16_lm_head` keeps BF16 whenever 1-bit refine is on.
+    if get_env("ATLAS_QWEN4_LMHEAD_1BIT_REFINE")
+        .or_else(|| get_env("FLUX_QWEN4_LMHEAD_1BIT_REFINE"))
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "on" | "ON" | "yes"))
+    {
+        return false;
+    }
+    // `ATLAS_QWEN4_LMHEAD_BF16=1` (or the `ATLAS_QWEN4_DENSE_NATIVE=1` umbrella
+    // unless overridden by `ATLAS_QWEN4_LMHEAD_BF16=0`) skips NVFP4 quantization
+    // and pins the BF16 `lm_head.weight` alias. Malformed values fail closed.
+    let lmhead_bf16_control = match get_env("ATLAS_QWEN4_LMHEAD_BF16")
+        .or_else(|| get_env("FLUX_QWEN4_LMHEAD_BF16"))
+        .as_deref()
+        .map(str::trim)
+    {
+        Some("0") => false,
+        Some("1") => true,
+        Some(_) => return false,
+        None => match get_env("ATLAS_QWEN4_DENSE_NATIVE")
+            .or_else(|| get_env("FLUX_QWEN4_DENSE_NATIVE"))
+            .as_deref()
+            .map(str::trim)
+        {
+            None | Some("0") => false,
+            Some(_) => true,
+        },
+    };
+    if lmhead_bf16_control {
+        return false;
+    }
+    // Target BF16 LM-head mode retains BF16 `lm_head.weight`.
+    let target_bf16 = {
+        let mut decided = None;
+        for name in [
+            "ATLAS_QWEN4_TARGET_LMHEAD_MODE",
+            "FLUX_QWEN4_TARGET_LMHEAD_MODE",
+        ] {
+            if let Some(raw) = get_env(name) {
+                match raw.trim().to_ascii_lowercase().as_str() {
+                    "fp8" | "e4m3" | "fp8_e4m3" | "nvfp4" | "fp4" | "w4a16" => {
+                        decided = Some(false);
+                        break;
+                    }
+                    "bf16" | "fp16" | "exact" => {
+                        decided = Some(true);
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        decided.unwrap_or_else(|| {
+            for name in [
+                "ATLAS_QWEN4_TARGET_LMHEAD_BF16",
+                "FLUX_QWEN4_TARGET_LMHEAD_BF16",
+            ] {
+                if let Some(raw) = get_env(name) {
+                    match raw.trim() {
+                        "1" | "true" | "TRUE" | "on" | "ON" => return true,
+                        "0" | "false" | "FALSE" | "off" | "OFF" => return false,
+                        _ => {}
+                    }
+                }
+            }
+            false
+        })
+    };
+    if target_bf16 {
+        return false;
+    }
+    if use_speculative {
+        has_native_mtp && get_env("ATLAS_QWEN4_RELEASE_SPEC_UNUSED").as_deref() == Some("1")
+    } else {
+        get_env("ATLAS_QWEN4_RELEASE_UNUSED").as_deref() == Some("1")
+    }
 }
 
 fn family_constants(f: &FitFacts) -> Vec<FitTerm> {
@@ -859,6 +974,7 @@ pub(crate) fn run_preload(
             construction_modelled_bytes: 0,
             qwen4_transient_bytes: 0,
             lm_head_elems: 0,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 0,
             arena_bytes: arena_bytes.saturating_add(walk_scratch_bytes),
             kv_bytes: 0,
@@ -875,6 +991,7 @@ pub(crate) fn run_preload(
             construction_modelled_bytes: 0,
             qwen4_transient_bytes: 0,
             lm_head_elems: 0,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: breakdown.dsv41_seq_state_bytes,
             arena_bytes: buffer_arena_bytes,
             kv_bytes: 0,
@@ -929,6 +1046,13 @@ pub(crate) fn run_preload(
                 super::speculative_draft_count(args).is_some(),
             )?,
             lm_head_elems: config.vocab_size.saturating_mul(config.hidden_size),
+            qwen4_releases_bf16_lm_head: qwen4_releases_bf16_lm_head_with(
+                config,
+                super::speculative_draft_count(args).is_some(),
+                args.dflash,
+                resident.mtp > 0,
+                |k| std::env::var(k).ok(),
+            ),
             pools_bytes: breakdown.model_state_pools_bytes(),
             arena_bytes: buffer_arena_bytes,
             kv_bytes: super::preflight::kv_cache_projected_bytes(
@@ -989,6 +1113,7 @@ mod discrete_tests {
             construction_modelled_bytes: GIB,
             qwen4_transient_bytes: 0,
             lm_head_elems: 151_936 * 2_048,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 512 * MIB,
             arena_bytes: GIB,
             kv_bytes: 2 * GIB,
@@ -1016,6 +1141,7 @@ mod discrete_tests {
             construction_modelled_bytes: 3 * GIB,
             qwen4_transient_bytes: 0,
             lm_head_elems: 248_320 * 5_120,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 2 * GIB,
             arena_bytes: 2 * GIB,
             kv_bytes: 2 * GIB,
@@ -1038,6 +1164,7 @@ mod discrete_tests {
             construction_modelled_bytes: 4 * GIB,
             qwen4_transient_bytes: 0,
             lm_head_elems: 248_320 * 5_120,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 3 * GIB,
             arena_bytes: 3 * GIB,
             kv_bytes: 4 * GIB,
@@ -1057,6 +1184,7 @@ mod discrete_tests {
             construction_modelled_bytes: 4 * GIB,
             qwen4_transient_bytes: 3 * GIB,
             lm_head_elems: 248_320 * 2_560,
+            qwen4_releases_bf16_lm_head: true,
             pools_bytes: 2 * GIB,
             arena_bytes: 3 * GIB,
             kv_bytes: 3 * GIB,
@@ -1130,6 +1258,7 @@ mod discrete_tests {
             construction_modelled_bytes: 4 * GIB,
             qwen4_transient_bytes: 1_700 * MIB,
             lm_head_elems: 248_320 * 2_560,
+            qwen4_releases_bf16_lm_head: true,
             pools_bytes: 600 * MIB,
             arena_bytes: 1_800 * MIB,
             kv_bytes: projected_1x,
@@ -1174,6 +1303,7 @@ mod discrete_tests {
             construction_modelled_bytes: 20 * GIB,
             qwen4_transient_bytes: 0,
             lm_head_elems: 154_880 * 4_096,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 0,
             arena_bytes: 5 * GIB,
             kv_bytes: 0,
@@ -1213,6 +1343,7 @@ mod discrete_tests {
             construction_modelled_bytes: 20 * GIB,
             qwen4_transient_bytes: 0,
             lm_head_elems: 129_280 * 5_120,
+            qwen4_releases_bf16_lm_head: false,
             pools_bytes: 564 * MIB,
             arena_bytes: 3 * GIB,
             kv_bytes: 0,

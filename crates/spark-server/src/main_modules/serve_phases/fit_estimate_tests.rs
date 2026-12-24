@@ -24,6 +24,7 @@ fn fn_facts() -> FitFacts {
         construction_modelled_bytes: gib(1.0),
         qwen4_transient_bytes: gib(2.83),
         lm_head_elems: 248_320 * 2_560,
+        qwen4_releases_bf16_lm_head: true,
         pools_bytes: gib(1.92),
         arena_bytes: gib(3.48),
         kv_bytes: gib(3.15),
@@ -43,6 +44,7 @@ fn q27_facts() -> FitFacts {
         construction_modelled_bytes: gib(38.50),
         qwen4_transient_bytes: 0,
         lm_head_elems: 248_320 * 5_120,
+        qwen4_releases_bf16_lm_head: false,
         pools_bytes: gib(5.08),
         arena_bytes: gib(2.98),
         kv_bytes: gib(2.25),
@@ -163,6 +165,209 @@ fn qwen4_credits_the_released_bf16_lm_head() {
         "FN releases the BF16 head: {}",
         credit.bytes
     );
+
+    // When Qwen4 retains the BF16 head (e.g., ATLAS_QWEN4_LMHEAD_1BIT_REFINE=1,
+    // target BF16 mode, or release flag off), no -bf16 credit may be applied.
+    let retained = FitFacts {
+        qwen4_releases_bf16_lm_head: false,
+        ..fn_facts()
+    };
+    let est_retained = estimate(&retained, 0, 0);
+    assert!(
+        est_retained.term("lm-head").is_none(),
+        "retained Qwen4 BF16 head must omit the negative lm-head credit"
+    );
+    let expected_delta = fn_facts().lm_head_elems * 2;
+    assert_eq!(
+        est_retained.need_bytes() - est.need_bytes(),
+        expected_delta,
+        "UMA need_bytes must rise by exact BF16 lm_head bytes when retained"
+    );
+
+    let disc_released = estimate_discrete(&fn_facts(), 96 * 1024 * MIB_U, 96 * 1024 * MIB_U);
+    let disc_retained = estimate_discrete(&retained, 96 * 1024 * MIB_U, 96 * 1024 * MIB_U);
+    assert_eq!(
+        disc_retained.need_bytes() - disc_released.need_bytes(),
+        expected_delta,
+        "discrete need_bytes must rise by exact BF16 lm_head bytes when retained"
+    );
+}
+
+#[test]
+fn qwen4_bf16_lm_head_release_predicate_matches_runtime_gates() {
+    let mut cfg = ModelConfig::qwen3_next_80b_nvfp4();
+    cfg.model_type = "qwen4_exp".to_string();
+    cfg.num_experts = 512;
+
+    let env = |pairs: &[(&str, &str)]| {
+        let map: std::collections::HashMap<String, String> = pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+            .collect();
+        move |k: &str| map.get(k).cloned()
+    };
+
+    // Speculative Flash-Next with native MTP, RELEASE_SPEC_UNUSED=1, and 1BIT_REFINE=0 releases BF16.
+    assert!(qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "0"),
+            ("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "fp8"),
+        ]),
+    ));
+
+    // Speculative without native MTP weights fails closed (no NativeMtp release).
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        false,
+        env(&[("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1")]),
+    ));
+
+    // DFlash (both speculative and non-speculative) fails closed rather than over-crediting.
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        true,
+        true,
+        env(&[("ATLAS_QWEN4_RELEASE_UNUSED", "1")]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        true,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+        ]),
+    ));
+
+    // 1BIT_REFINE=1 retains BF16 even when RELEASE_SPEC_UNUSED=1.
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "1"),
+        ]),
+    ));
+
+    // ATLAS_QWEN4_LMHEAD_BF16=1 and ATLAS_QWEN4_DENSE_NATIVE=1 umbrella pin BF16.
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+            ("ATLAS_QWEN4_LMHEAD_BF16", "1"),
+        ]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+            ("ATLAS_QWEN4_DENSE_NATIVE", "1"),
+        ]),
+    ));
+    // Explicit ATLAS_QWEN4_LMHEAD_BF16=0 overrides the umbrella.
+    assert!(qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+            ("ATLAS_QWEN4_DENSE_NATIVE", "1"),
+            ("ATLAS_QWEN4_LMHEAD_BF16", "0"),
+        ]),
+    ));
+
+    // RELEASE_SPEC_UNUSED=0 or absent keeps BF16.
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "0")]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[])
+    ));
+
+    // Target BF16 mode (explicit or legacy) keeps BF16.
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_TARGET_LMHEAD_MODE", "bf16"),
+        ]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        true,
+        false,
+        true,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_SPEC_UNUSED", "1"),
+            ("ATLAS_QWEN4_TARGET_LMHEAD_BF16", "1"),
+        ]),
+    ));
+
+    // Tied embeddings never release lm_head.weight.
+    let mut tied = cfg.clone();
+    tied.tie_word_embeddings = true;
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &tied,
+        false,
+        false,
+        true,
+        env(&[("ATLAS_QWEN4_RELEASE_UNUSED", "1")]),
+    ));
+
+    // Plain (non-speculative) follows ATLAS_QWEN4_RELEASE_UNUSED=1.
+    assert!(qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        false,
+        env(&[("ATLAS_QWEN4_RELEASE_UNUSED", "1")]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        false,
+        env(&[("ATLAS_QWEN4_RELEASE_UNUSED", "0")]),
+    ));
+    assert!(!qwen4_releases_bf16_lm_head_with(
+        &cfg,
+        false,
+        false,
+        false,
+        env(&[
+            ("ATLAS_QWEN4_RELEASE_UNUSED", "1"),
+            ("ATLAS_QWEN4_LMHEAD_1BIT_REFINE", "1"),
+        ]),
+    ));
 }
 
 #[test]
@@ -212,6 +417,7 @@ fn lean_fn_facts() -> FitFacts {
         construction_modelled_bytes: 4_186 * MIB_U,
         qwen4_transient_bytes: 1_691 * MIB_U,
         lm_head_elems: 1_212 * MIB_U / 2,
+        qwen4_releases_bf16_lm_head: true,
         pools_bytes: 574 * MIB_U,
         arena_bytes: 3_519 * MIB_U,
         kv_bytes: 384 * MIB_U,

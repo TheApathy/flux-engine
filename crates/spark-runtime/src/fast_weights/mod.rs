@@ -80,6 +80,13 @@ pub struct FastSafetensorsLoader {
     /// base before the first shard read. OFF by default; requires
     /// [`Self::grouped_routed_originals`].
     pub grouped_routed_originals_eager: bool,
+    /// Optional measured resident-over-requested multiplier for Flash-Next
+    /// (`48×512`) grouped routed NVFP4 payload bytes when
+    /// [`Self::grouped_routed_originals`] is enabled. `None` (default) applies
+    /// [`Self::peak_memory_multiplier`] uniformly to every weight byte.
+    /// Ungrouped bytes, ungrouped loads, FP8, EP>1, and 35B (`40×256`) grouped
+    /// loads always retain `peak_memory_multiplier`.
+    pub grouped_routed_payload_multiplier: Option<f64>,
 }
 
 /// Default tensor-count cap for per-shard `O_DIRECT`.
@@ -98,6 +105,69 @@ const ALLOC_AHEAD_ENV: &str = "ATLAS_FAST_LOAD_ALLOC_AHEAD";
 
 fn alloc_ahead_enabled() -> bool {
     std::env::var(ALLOC_AHEAD_ENV).ok().as_deref() == Some("1")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct FastLoadAdmission {
+    peak: usize,
+    required: usize,
+    grouped_split: Option<(usize, f64)>,
+}
+
+/// Resolve pre-flight `(peak, required)` bytes and whether Flash-Next grouped
+/// split admission `(grouped_payload_bytes, grouped_multiplier)` engaged.
+///
+/// Validates `grouped_routed_payload_multiplier` unconditionally (fail closed)
+/// and applies it ONLY when `routed_load` is a canonical Flash-Next `48×512`
+/// grouped plan; ungrouped loads and 35B (`40×256`) grouped plans retain
+/// `ungrouped_mult` across every weight byte.
+fn resolve_fast_load_admission(
+    estimated: usize,
+    ungrouped_mult: f64,
+    grouped_routed_payload_multiplier: Option<f64>,
+    routed_load: Option<&RoutedBackingLoad>,
+    construction: usize,
+    oom_reserve_bytes: usize,
+) -> Result<FastLoadAdmission> {
+    if let Some(grouped_mult) = grouped_routed_payload_multiplier
+        && (!grouped_mult.is_finite() || grouped_mult < 1.0)
+    {
+        bail!("OOM pre-flight: invalid grouped-routed payload multiplier {grouped_mult}");
+    }
+    let grouped_overhead = routed_load.map_or(0, RoutedBackingLoad::overhead_bytes);
+    let total_construction = construction
+        .checked_add(grouped_overhead)
+        .context("fast-load construction + grouped overhead overflow")?;
+    let flash_next_grouped = routed_load
+        .filter(|load| load.is_flash_next_48x512())
+        .and_then(|load| grouped_routed_payload_multiplier.map(|gm| (load.payload_bytes(), gm)));
+    if let Some((grouped_payload, grouped_mult)) = flash_next_grouped {
+        let (peak, required) = crate::weights::loader::combined_grouped_admission_bytes(
+            estimated,
+            ungrouped_mult,
+            grouped_payload,
+            grouped_mult,
+            total_construction,
+            oom_reserve_bytes,
+        )?;
+        Ok(FastLoadAdmission {
+            peak,
+            required,
+            grouped_split: Some((grouped_payload, grouped_mult)),
+        })
+    } else {
+        let (peak, required) = crate::weights::loader::combined_admission_bytes(
+            estimated,
+            ungrouped_mult,
+            total_construction,
+            oom_reserve_bytes,
+        )?;
+        Ok(FastLoadAdmission {
+            peak,
+            required,
+            grouped_split: None,
+        })
+    }
 }
 
 fn effective_direct_io_tensor_cap(
@@ -427,6 +497,7 @@ impl FastSafetensorsLoader {
             extra_skip: None,
             grouped_routed_originals: false,
             grouped_routed_originals_eager: false,
+            grouped_routed_payload_multiplier: None,
         }
     }
 
@@ -443,6 +514,7 @@ impl FastSafetensorsLoader {
             extra_skip: None,
             grouped_routed_originals: false,
             grouped_routed_originals_eager: false,
+            grouped_routed_payload_multiplier: None,
         }
     }
 
@@ -607,32 +679,76 @@ impl WeightLoader for FastSafetensorsLoader {
             let grouped_overhead = routed_load
                 .as_ref()
                 .map_or(0, RoutedBackingLoad::overhead_bytes);
-            let total_construction = construction
-                .checked_add(grouped_overhead)
-                .context("fast-load construction + grouped overhead overflow")?;
-            let (peak, required) = crate::weights::loader::combined_admission_bytes(
+            let FastLoadAdmission {
+                peak,
+                required,
+                grouped_split,
+            } = resolve_fast_load_admission(
                 estimated,
                 mult,
-                total_construction,
+                self.grouped_routed_payload_multiplier,
+                routed_load.as_ref(),
+                construction,
                 oom_reserve_bytes,
             )?;
             let free = gpu.free_memory()?;
             let gib = |b: usize| b as f64 / (1024.0 * 1024.0 * 1024.0);
-            tracing::info!(
-                "Fast-load pre-flight: {:.2} GB on-disk, {:.1}x overhead \
-                 + {:.2} GB model-construction + {:.2} GB grouped-routed overhead \
-                 = {:.2} GB peak, {:.2} GB free, {:.1} GB reserve (FP8: {})",
-                gib(estimated),
-                mult,
-                gib(construction),
-                gib(grouped_overhead),
-                gib(peak),
-                gib(free),
-                gib(oom_reserve_bytes),
-                has_fp8,
-            );
+            if let Some((grouped_payload, grouped_mult)) = grouped_split {
+                let ungrouped_bytes = estimated.saturating_sub(grouped_payload);
+                tracing::info!(
+                    "Fast-load pre-flight: {:.2} GB on-disk ({:.2} GB grouped × {:.2}x \
+                     + {:.2} GB ungrouped × {:.3}x) \
+                     + {:.2} GB model-construction + {:.2} GB grouped-routed overhead \
+                     = {:.2} GB peak, {:.2} GB free, {:.1} GB reserve (FP8: {})",
+                    gib(estimated),
+                    gib(grouped_payload),
+                    grouped_mult,
+                    gib(ungrouped_bytes),
+                    mult,
+                    gib(construction),
+                    gib(grouped_overhead),
+                    gib(peak),
+                    gib(free),
+                    gib(oom_reserve_bytes),
+                    has_fp8,
+                );
+            } else {
+                tracing::info!(
+                    "Fast-load pre-flight: {:.2} GB on-disk, {:.1}x overhead \
+                     + {:.2} GB model-construction + {:.2} GB grouped-routed overhead \
+                     = {:.2} GB peak, {:.2} GB free, {:.1} GB reserve (FP8: {})",
+                    gib(estimated),
+                    mult,
+                    gib(construction),
+                    gib(grouped_overhead),
+                    gib(peak),
+                    gib(free),
+                    gib(oom_reserve_bytes),
+                    has_fp8,
+                );
+            }
             crate::progress::preflight(gib(estimated), gib(free));
             if required > free {
+                if let Some((grouped_payload, grouped_mult)) = grouped_split {
+                    let ungrouped_bytes = estimated.saturating_sub(grouped_payload);
+                    bail!(
+                        "OOM pre-flight: peak {:.2} GB ({:.2} GB grouped × {:.2}x \
+                         + {:.2} GB ungrouped × {:.3}x \
+                         + {:.2} GB retained model-construction buffers \
+                         + {:.2} GB grouped-routed overhead) \
+                         + {:.2} GB reserve exceeds {:.2} GB free. \
+                         Use a smaller quantization or add more GPUs for EP.",
+                        gib(peak),
+                        gib(grouped_payload),
+                        grouped_mult,
+                        gib(ungrouped_bytes),
+                        mult,
+                        gib(construction),
+                        gib(grouped_overhead),
+                        gib(oom_reserve_bytes),
+                        gib(free),
+                    );
+                }
                 bail!(
                     "OOM pre-flight: peak {:.2} GB ({:.2} GB weights × {:.1}x \
                      + {:.2} GB retained model-construction buffers \
@@ -1858,5 +1974,106 @@ mod tests {
         assert_eq!(store.len(), 2);
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn fast_loader_rejects_invalid_grouped_routed_payload_multiplier() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "spark-fast-grouped-mult-{}-{unique}",
+            std::process::id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        write_test_shard(&dir, "model.safetensors", &[("a", 64)]);
+
+        let gpu = crate::gpu::mock::MockGpuBackend::new();
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.5] {
+            let mut loader = FastSafetensorsLoader::new();
+            loader.try_direct_io = false;
+            loader.peak_memory_multiplier = Some(1.165);
+            loader.grouped_routed_payload_multiplier = Some(bad);
+            assert!(
+                loader.load(&dir, &gpu, 0).is_err(),
+                "invalid grouped_routed_payload_multiplier {bad} must be rejected"
+            );
+        }
+        assert_eq!(gpu.alloc_count(), 0);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn resolve_fast_load_admission_splits_only_flash_next_48x512_grouped_payload() {
+        const FN_PAYLOAD: usize = 67_947_724_800;
+        const FN_RESIDENT: usize = 77_493_858_300;
+        const FN_OVERHEAD: usize = 1_152 * 256;
+        const CONSTRUCTION: usize = 4_391_604_224;
+        const RESERVE: usize = 12 * 1024 * 1024 * 1024;
+        const MEASURED_MAX_STORE_BYTES: usize = 80_487 * 1024 * 1024;
+
+        let fn_load = RoutedBackingLoad::stub_for_admission_test(true, FN_PAYLOAD, FN_OVERHEAD);
+        let fn_store =
+            resolve_fast_load_admission(FN_RESIDENT, 1.165, Some(1.10), Some(&fn_load), 0, 0)
+                .unwrap();
+        assert_eq!(fn_store.grouped_split, Some((FN_PAYLOAD, 1.10)));
+        assert!(
+            fn_store.peak >= MEASURED_MAX_STORE_BYTES,
+            "Flash-Next grouped store estimate ({} MiB) must be >= 80,487 MiB",
+            fn_store.peak / (1024 * 1024),
+        );
+
+        let fn_full = resolve_fast_load_admission(
+            FN_RESIDENT,
+            1.165,
+            Some(1.10),
+            Some(&fn_load),
+            CONSTRUCTION,
+            RESERVE,
+        )
+        .unwrap();
+        let ungrouped = resolve_fast_load_admission(
+            FN_RESIDENT,
+            1.165,
+            Some(1.10),
+            None,
+            CONSTRUCTION,
+            RESERVE,
+        )
+        .unwrap();
+        assert_eq!(ungrouped.grouped_split, None);
+        assert!(fn_full.peak < ungrouped.peak);
+        assert!(fn_full.required < ungrouped.required);
+
+        // 35B (40x256) grouped plan must NOT use the Flash-Next 1.10 multiplier.
+        const Q35B_PAYLOAD: usize = 18_119_393_280;
+        const Q35B_RESIDENT: usize = 21_500_000_000;
+        const Q35B_OVERHEAD: usize = 480 * 256;
+        let q35b_load =
+            RoutedBackingLoad::stub_for_admission_test(false, Q35B_PAYLOAD, Q35B_OVERHEAD);
+        let q35b = resolve_fast_load_admission(
+            Q35B_RESIDENT,
+            1.165,
+            Some(1.10),
+            Some(&q35b_load),
+            CONSTRUCTION,
+            RESERVE,
+        )
+        .unwrap();
+        assert_eq!(q35b.grouped_split, None);
+        let (expected_q35b_peak, expected_q35b_req) =
+            crate::weights::loader::combined_admission_bytes(
+                Q35B_RESIDENT,
+                1.165,
+                CONSTRUCTION + Q35B_OVERHEAD,
+                RESERVE,
+            )
+            .unwrap();
+        assert_eq!(
+            (q35b.peak, q35b.required),
+            (expected_q35b_peak, expected_q35b_req)
+        );
     }
 }

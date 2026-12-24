@@ -120,6 +120,8 @@ fn complete_fixture_has_bounded_phase_scoped_groups_and_exact_payload_and_guards
     assert_eq!(plan.by_name.len(), 147_456);
     assert_eq!(plan.groups.len(), 1152);
     assert_eq!(plan.overhead_bytes(), 1152 * 256);
+    assert_eq!(plan.payload_bytes(), PAYLOAD_BYTES);
+    assert!(plan.is_flash_next_48x512());
     assert_eq!(
         plan.groups.iter().map(|g| g.bytes).sum::<usize>(),
         PAYLOAD_BYTES + 1152 * 256
@@ -626,6 +628,7 @@ fn tiny_load(count: usize) -> RoutedBackingLoad {
         registry: Some(RoutedGroupRegistry::default()),
         copied_count: 0,
         payload_bytes: PAYLOAD_BYTES,
+        geometry: RoutedTargetGeometry::FlashNext48x512,
     }
 }
 
@@ -916,7 +919,8 @@ fn qwen4_35b_40x256_inventory_plans_and_rejects_mixed_geometry() -> Result<()> {
         build_q35b(),
     )])?;
     assert_eq!(load.by_name.len(), QWEN4_35B_COMPONENTS);
-    assert_eq!(load.payload_bytes, QWEN4_35B_PAYLOAD_BYTES);
+    assert_eq!(load.payload_bytes(), QWEN4_35B_PAYLOAD_BYTES);
+    assert!(!load.is_flash_next_48x512());
 
     let mut mixed = build_q35b();
     mixed[0] = tensor(0, 0, RoutedProjection::Gate, false);

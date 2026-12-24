@@ -514,6 +514,20 @@ extern "C" __global__ void __launch_bounds__(256, 3) qwen4_fp8_act_and_ba_gates_
     unsigned int rows,
     unsigned int vheads_per_group,
     unsigned int planar) {
+#ifdef QWEN4_MHC_35B
+    (void)x;
+    (void)amax_bits;
+    (void)a8_out;
+    (void)scale_out;
+    (void)ba_weight;
+    (void)A_log;
+    (void)dt_bias;
+    (void)gates_out;
+    (void)rows;
+    (void)vheads_per_group;
+    (void)planar;
+    __trap();
+#else
     __shared__ union {
         struct {
             uint4 a[64][8];
@@ -854,4 +868,5 @@ extern "C" __global__ void __launch_bounds__(256, 3) qwen4_fp8_act_and_ba_gates_
         }
         if (pass == 0) __syncthreads();
     }
+#endif
 }

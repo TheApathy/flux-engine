@@ -21,6 +21,51 @@ use crate::cli;
 /// zero-copy store that neither loader implements.
 pub(crate) const NVFP4_PER_TENSOR_ALLOC_MULTIPLIER: f64 = 1.165;
 
+/// Measured resident-over-requested ratio for Flash-Next (`48×512`) grouped
+/// routed NVFP4 payload bytes (`ATLAS_FAST_LOAD_ROUTED_GROUPS=1`).
+///
+/// Consolidating the 147,456 routed weight/scale tensors into `<= 64 MiB`
+/// shard/layer/projection backings eliminates per-tensor allocator rounding
+/// across the 63.28 GiB routed payload. Measured across 269 GB10 grouped
+/// Flash-Next loads (`73,940 MiB` requested): median `mem_available_delta /
+/// requested` is `1.0644` and max is `1.0885` (`80,487 MiB`). Ungrouped bytes,
+/// ungrouped loads, FP8, EP>1, and 35B (`40×256`) retain
+/// [`NVFP4_PER_TENSOR_ALLOC_MULTIPLIER`] (`1.165`).
+pub(crate) const NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER: f64 = 1.10;
+
+/// Returns the calibrated grouped-payload pre-flight multiplier only for
+/// canonical TP1/EP1 Flash-Next (`48×512`) NVFP4 grouped loads. Ungrouped
+/// loads, FP8, mixed-precision fallbacks, EP/TP>1, and Qwen4-35B (`40×256`)
+/// return `None` so they retain their existing uniform multiplier.
+pub(crate) fn grouped_routed_payload_multiplier(
+    config: &ModelConfig,
+    quant_mult: Option<f64>,
+    grouped_routed_originals: bool,
+    ep_rank: usize,
+    ep_size: usize,
+) -> Option<f64> {
+    let is_flash_next_48x512 = config.is_qwen4_exp()
+        && config.num_hidden_layers == 48
+        && config.num_experts == 512
+        && config.hidden_size == 2560
+        && config.moe_intermediate_size == 640;
+    let is_nvfp4_per_tensor = quant_mult == Some(NVFP4_PER_TENSOR_ALLOC_MULTIPLIER);
+    if grouped_routed_originals
+        && is_flash_next_48x512
+        && is_nvfp4_per_tensor
+        && ep_rank == 0
+        && ep_size == 1
+        && config.ep_rank == 0
+        && config.ep_world_size == 1
+        && config.tp_rank == 0
+        && config.tp_world_size == 1
+    {
+        Some(NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER)
+    } else {
+        None
+    }
+}
+
 pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
     if config.model_type == "minimax_m2" {
         return Some(1.02);
@@ -66,7 +111,10 @@ pub(crate) fn quant_multiplier(config: &ModelConfig) -> Option<f64> {
 
 #[cfg(test)]
 mod quant_multiplier_tests {
-    use super::{NVFP4_PER_TENSOR_ALLOC_MULTIPLIER, quant_multiplier};
+    use super::{
+        NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER, NVFP4_PER_TENSOR_ALLOC_MULTIPLIER,
+        grouped_routed_payload_multiplier, quant_multiplier,
+    };
     use atlas_core::config::{
         ModelConfig, ModelOptQuantizationGroup, ModelOptWeightFormat, QuantizationConfig,
     };
@@ -170,6 +218,89 @@ mod quant_multiplier_tests {
         let measured = 90_290_393_088f64 / 77_531_021_560f64;
         assert!((NVFP4_PER_TENSOR_ALLOC_MULTIPLIER - measured).abs() < 0.001);
         const { assert!(NVFP4_PER_TENSOR_ALLOC_MULTIPLIER > 1.02) };
+    }
+
+    fn flash_next_nvfp4_config() -> ModelConfig {
+        let mut config = ModelConfig::qwen3_next_80b_nvfp4();
+        config.model_type = "qwen4_exp".to_string();
+        config.num_hidden_layers = 48;
+        config.num_experts = 512;
+        config.hidden_size = 2560;
+        config.moe_intermediate_size = 640;
+        config.quantization_config = Some(QuantizationConfig {
+            quant_method: "modelopt".to_string(),
+            quant_algo: "NVFP4".to_string(),
+            format: String::new(),
+            ignore_modules: vec![],
+            config_groups: vec![],
+        });
+        config
+    }
+
+    #[test]
+    fn grouped_routed_multiplier_applies_only_to_flash_next_48x512_nvfp4_ep1() {
+        let fn_cfg = flash_next_nvfp4_config();
+        let mult = quant_multiplier(&fn_cfg);
+        assert_eq!(mult, Some(NVFP4_PER_TENSOR_ALLOC_MULTIPLIER));
+        assert_eq!(
+            grouped_routed_payload_multiplier(&fn_cfg, mult, true, 0, 1),
+            Some(NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER)
+        );
+        // Ungrouped stays on 1.165.
+        assert_eq!(
+            grouped_routed_payload_multiplier(&fn_cfg, mult, false, 0, 1),
+            None
+        );
+        // FP8 and unknown/heuristic multipliers stay unchanged.
+        assert_eq!(
+            grouped_routed_payload_multiplier(&fn_cfg, Some(1.05), true, 0, 1),
+            None
+        );
+        assert_eq!(
+            grouped_routed_payload_multiplier(&fn_cfg, None, true, 0, 1),
+            None
+        );
+        // EP > 1 and TP > 1 stay unchanged.
+        assert_eq!(
+            grouped_routed_payload_multiplier(&fn_cfg, mult, true, 0, 2),
+            None
+        );
+        let mut tp2 = fn_cfg.clone();
+        tp2.tp_world_size = 2;
+        assert_eq!(
+            grouped_routed_payload_multiplier(&tp2, mult, true, 0, 1),
+            None
+        );
+        // Qwen4-35B (40x256) grouped loads stay on 1.165 until calibrated separately.
+        let mut q35b = fn_cfg;
+        q35b.num_hidden_layers = 40;
+        q35b.num_experts = 256;
+        q35b.hidden_size = 2048;
+        q35b.moe_intermediate_size = 512;
+        assert_eq!(
+            grouped_routed_payload_multiplier(&q35b, mult, true, 0, 1),
+            None
+        );
+    }
+
+    /// Measured across 269 GB10 grouped Flash-Next loads (73,940 MiB requested):
+    /// max resident delta = 80,487 MiB (1.0885x). Verify the split store estimate
+    /// (`1.10` grouped payload + `1.165` ungrouped) stays above 80,487 MiB.
+    #[test]
+    fn grouped_routed_multiplier_covers_measured_flash_next_max_store_delta() {
+        const { assert!(NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER >= 1.0885) };
+        const { assert!(NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER < NVFP4_PER_TENSOR_ALLOC_MULTIPLIER) };
+        let grouped_payload = 67_947_724_800f64;
+        let resident_total = 77_493_858_300f64;
+        let ungrouped = resident_total - grouped_payload;
+        let predicted_store = grouped_payload * NVFP4_GROUPED_ROUTED_PAYLOAD_MULTIPLIER
+            + ungrouped * NVFP4_PER_TENSOR_ALLOC_MULTIPLIER;
+        let measured_max = 80_487.0 * 1024.0 * 1024.0;
+        assert!(
+            predicted_store >= measured_max,
+            "predicted store ({:.1} MiB) must be >= 80,487 MiB",
+            predicted_store / (1024.0 * 1024.0),
+        );
     }
 }
 
@@ -1145,6 +1276,13 @@ pub(crate) fn load_weight_store(
                 serving_skip_with_options(config, text_only, skip_unused_mtp, skip_dsv41_mtp);
             loader.grouped_routed_originals = grouped_routed_originals;
             loader.grouped_routed_originals_eager = grouped_routed_originals_eager;
+            loader.grouped_routed_payload_multiplier = grouped_routed_payload_multiplier(
+                config,
+                mult,
+                grouped_routed_originals,
+                ep_rank,
+                ep_size,
+            );
             loader
                 .load(model_dir, gpu, oom_reserve_bytes)
                 .context("Failed to load model weights (fast loader)")?

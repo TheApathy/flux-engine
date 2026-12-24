@@ -656,9 +656,16 @@ __device__ __forceinline__ void combine_inject_saved_mxfp4_gatepre_impl(
                         ? reinterpret_cast<const uint32_t*>(slot_scales + sk * kMxScalesPerRow)[lane]
                         : 0u;
     }
+    static_assert(kHidden % 512 == 0,
+                  "combine_inject_saved_mxfp4_gatepre requires kHidden divisible by 512");
+    static_assert((kHidden / 2) % 128 == 0,
+                  "combine_inject_saved_mxfp4_gatepre requires packed MXFP4 slot row divisible by 128B");
+    static_assert((kHidden / 512) * 4 == (kMxScalesPerRow / 4),
+                  "combine_inject_saved_mxfp4_gatepre word_lane coverage must match kMxScalesPerRow");
     const int byte_shift = ((lane >> 1) & 3) * 8;
+    constexpr int kHiddenPasses = kHidden / 512;
 #pragma unroll 1
-    for (int u = 0; u < 5; ++u) {
+    for (int u = 0; u < kHiddenPasses; ++u) {
         const int h0 = (u * 32 + lane) * 16;
         const int word_lane = u * 4 + (lane >> 3);
         Vec8 sh0, sh1;
@@ -754,10 +761,11 @@ __device__ __forceinline__ void combine_inject_saved_mxfp4_gatepre_impl(
         __syncwarp();
         int dlane;
         asm volatile("mov.u32 %0, %%laneid;\n" : "=r"(dlane));
+        constexpr int kSlotDiscardLines = (kHidden / 2) / 128;
 #pragma unroll
         for (int k = 0; k < kTopk; ++k) {
             const size_t sk = static_cast<size_t>(static_cast<uint32_t>(__shfl_sync(0xffffffffu, my_perm, k)));
-            if (dlane < 10) {
+            if (dlane < kSlotDiscardLines) {
                 const unsigned char* p = expert_output + sk * (kHidden / 2) + static_cast<size_t>(dlane) * 128;
                 asm volatile("discard.global.L2 [%0], 128;\n" :: "l"(p) : "memory");
             }

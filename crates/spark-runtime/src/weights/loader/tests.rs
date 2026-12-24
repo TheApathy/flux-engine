@@ -256,6 +256,77 @@ fn combined_accounting_does_not_round_large_integer_byte_counts_down() {
 }
 
 #[test]
+fn combined_grouped_accounting_rejects_invalid_inputs_and_matches_ungrouped_at_zero() {
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -1.0, 0.0, 0.5] {
+        assert!(combined_grouped_admission_bytes(100, bad, 40, 1.10, 0, 0).is_err());
+        assert!(combined_grouped_admission_bytes(100, 1.165, 40, bad, 0, 0).is_err());
+    }
+    assert!(combined_grouped_admission_bytes(100, 1.165, 101, 1.10, 0, 0).is_err());
+    assert!(combined_grouped_admission_bytes(usize::MAX, 2.0, 1, 1.10, 0, 0).is_err());
+    assert!(combined_grouped_admission_bytes(100, 1.165, 50, 1.10, usize::MAX, 0).is_err());
+    assert!(combined_grouped_admission_bytes(100, 1.165, 50, 1.10, 0, usize::MAX).is_err());
+    assert_eq!(
+        combined_grouped_admission_bytes(1_000, 1.165, 0, 1.10, 7, 11).unwrap(),
+        combined_admission_bytes(1_000, 1.165, 7, 11).unwrap()
+    );
+}
+
+#[test]
+#[cfg(target_pointer_width = "64")]
+fn flash_next_grouped_store_prediction_covers_measured_max_resident_delta() {
+    // Flash-Next QAD5500 canonical routed NVFP4 payload (48 layers x 512 experts x 3 proj x {w, s}).
+    const FLASH_NEXT_ROUTED_PAYLOAD: usize = 67_947_724_800;
+    // Measured Flash-Next QAD5500 resident disk store (~72.17 GiB) and worst-case
+    // observed GB10 grouped store delta across 269 loads (80,487 MiB).
+    const QAD5500_RESIDENT_BYTES: usize = 77_493_858_300;
+    const MEASURED_MAX_GROUPED_STORE_BYTES: usize = 80_487 * 1024 * 1024;
+    const MIN_GROUPED_OVERHEAD_BYTES: usize = 1_152 * 256;
+    const CONSTRUCTION_BYTES: usize = 4_391_604_224; // ~4.09 GiB
+    const RESERVE_BYTES: usize = 12 * 1024 * 1024 * 1024;
+
+    let (store_peak, _) = combined_grouped_admission_bytes(
+        QAD5500_RESIDENT_BYTES,
+        1.165,
+        FLASH_NEXT_ROUTED_PAYLOAD,
+        1.10,
+        MIN_GROUPED_OVERHEAD_BYTES,
+        0,
+    )
+    .unwrap();
+    assert!(
+        store_peak >= MEASURED_MAX_GROUPED_STORE_BYTES,
+        "grouped store prediction ({store_peak} B = {} MiB) must cover measured max ({} MiB)",
+        store_peak / (1024 * 1024),
+        MEASURED_MAX_GROUPED_STORE_BYTES / (1024 * 1024),
+    );
+
+    let (ungrouped_peak, ungrouped_req) = combined_admission_bytes(
+        QAD5500_RESIDENT_BYTES,
+        1.165,
+        CONSTRUCTION_BYTES + MIN_GROUPED_OVERHEAD_BYTES,
+        RESERVE_BYTES,
+    )
+    .unwrap();
+    let (grouped_peak, grouped_req) = combined_grouped_admission_bytes(
+        QAD5500_RESIDENT_BYTES,
+        1.165,
+        FLASH_NEXT_ROUTED_PAYLOAD,
+        1.10,
+        CONSTRUCTION_BYTES + MIN_GROUPED_OVERHEAD_BYTES,
+        RESERVE_BYTES,
+    )
+    .unwrap();
+    // 67,947,724,800 * (1.165 - 1.10) = 4,416,602,112 B (~4,212 MiB) lower peak & admission.
+    let saved = ungrouped_peak.checked_sub(grouped_peak).unwrap();
+    assert_eq!(ungrouped_req - grouped_req, saved);
+    assert!(
+        (4_200 * 1024 * 1024..=4_220 * 1024 * 1024).contains(&saved),
+        "unexpected preflight savings: {saved} B ({} MiB)",
+        saved / (1024 * 1024),
+    );
+}
+
+#[test]
 fn header_estimation_rejects_shape_and_byte_overflow() {
     assert!(estimated_tensor_bytes(&[usize::MAX, 2], safetensors::Dtype::U8).is_err());
     assert!(estimated_tensor_bytes(&[usize::MAX], safetensors::Dtype::BF16).is_err());

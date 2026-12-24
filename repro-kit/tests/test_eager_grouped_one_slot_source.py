@@ -65,12 +65,12 @@ class EagerCompositionSourceTests(unittest.TestCase):
 
     def test_production_donor_bytes_and_accepted_one_slot_copier_are_exact(self):
         pins = {
-            # Re-pinned after v1.8-v2.0 zero-copy O_DIRECT ring loader, pipelined bounce copier,
-            # and full-stack formal hardening (extra_weights admission, scalar slab cap, path validation).
-            'crates/spark-runtime/src/fast_weights/mod.rs': 'de8963470e064e5fcd2fe26284bd2464a5075828402c6e1ae1cff41f77ed6e59',
-            'crates/spark-runtime/src/fast_weights/routed_groups.rs': 'e25f2f5b7232419438dd9b29dd91d35d01aadf985c884262307fd50055edb95f',
+            # Re-pinned after v1.3.7 Flash-Next grouped routed-MoE preflight multiplier
+            # and BF16 release-credit startup accounting.
+            'crates/spark-runtime/src/fast_weights/mod.rs': 'b9f3690e717502a29a85460f17602c5dd967f15617ee82ce981f9a04a3e65d10',
+            'crates/spark-runtime/src/fast_weights/routed_groups.rs': '4339d1badd16cb66df527c4d5ce94d1d61a955e6eb13ac0e30636936b015eb93',
             'crates/spark-runtime/src/weights/routed_backing.rs': '89b62f7e6faa8a61929802c0d6c4b5999568645f759e685badc2d39596e210f2',
-            'crates/spark-server/src/main_modules/serve_phases/weights.rs': 'ed73119812a295831cd9dc2127e372d7245b7df7c88819fb350002e860fdecbc',
+            'crates/spark-server/src/main_modules/serve_phases/weights.rs': '0514372187a3115c123aeed30beee9aa9d10395bdd0ea951c881e6dbd32ba14c',
             'crates/spark-runtime/src/fast_weights/bounce_copy.rs': 'ae301b91c303a9d5c55ff4b92e131dea24b343450185583ee0bbeab5094916db',
             'crates/spark-runtime/src/fast_weights/bounce_copy_tests.rs': '5c0889e2547e86a0359aacf62f768f98616ee9fdcb37e77e12b9e257025ee462',
         }
