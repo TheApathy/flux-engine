@@ -206,24 +206,36 @@ impl SparsePlan {
     // Test-only since the fused-select change routes every caller through `for_chunk` (deny(dead_code) otherwise).
     #[cfg(test)]
     pub fn new(rows: usize, start: usize) -> Result<Self> {
-        Self::with_score_budget(rows, start, SCORE_SCRATCH_BYTES, false)
+        Self::with_score_budget(rows, start, SCORE_SCRATCH_BYTES, false, false)
     }
 
     /// The V2 plan: score batches sized for L2.
     #[cfg(test)]
     pub fn v2(rows: usize, start: usize) -> Result<Self> {
-        Self::with_score_budget(rows, start, V2_SCORE_SCRATCH_BYTES, false)
+        Self::with_score_budget(rows, start, V2_SCORE_SCRATCH_BYTES, false, false)
     }
 
     /// The plan a chunk runs with: V1 or V2 score batches, plus the group-maxima
     /// region when the fused select is on (same batches, same other offsets).
     pub fn for_chunk(rows: usize, start: usize, v2: bool, fused: bool) -> Result<Self> {
+        let tight_mask_words =
+            fused_topk::tight_mask_words_selected().map_err(anyhow::Error::msg)?;
+        Self::for_chunk_with_tight_mask(rows, start, v2, fused, tight_mask_words)
+    }
+
+    pub(super) fn for_chunk_with_tight_mask(
+        rows: usize,
+        start: usize,
+        v2: bool,
+        fused: bool,
+        tight_mask_words: bool,
+    ) -> Result<Self> {
         let budget = if v2 {
             V2_SCORE_SCRATCH_BYTES
         } else {
             SCORE_SCRATCH_BYTES
         };
-        Self::with_score_budget(rows, start, budget, fused)
+        Self::with_score_budget(rows, start, budget, fused, tight_mask_words)
     }
 
     fn with_score_budget(
@@ -231,13 +243,26 @@ impl SparsePlan {
         start: usize,
         score_bytes: usize,
         fused: bool,
+        tight_mask_words: bool,
     ) -> Result<Self> {
         ensure!(rows > 0, "{SELECTOR}: empty chunk");
         let end = start.checked_add(rows).context("chunk end overflows")?;
         ensure!(end <= u32::MAX as usize / 2, "{SELECTOR}: context too long");
         let blocks = end / COMPRESS_RATIO;
         let ld = blocks.next_multiple_of(64);
-        let mask_words = (blocks + 1).div_ceil(32);
+        let mask_words = fused_topk::mask_words_for_end(end, tight_mask_words);
+        if tight_mask_words {
+            let legacy_mask_words = fused_topk::mask_words_for_end(end, false);
+            if mask_words < legacy_mask_words {
+                static LOGGED_TIGHT: OnceLock<()> = OnceLock::new();
+                LOGGED_TIGHT.get_or_init(|| {
+                    tracing::info!(
+                        "QSA_TIGHT_MASK_WORDS_ENGAGED selector={} end={end} blocks={blocks} mask_words={mask_words} legacy_mask_words={legacy_mask_words}",
+                        fused_topk::TIGHT_MASK_WORDS_SELECTOR,
+                    );
+                });
+            }
+        }
         let sparse_row0 = (DENSE_LAST_POS + 1).saturating_sub(start).min(rows);
         let tiles = rows.div_ceil(TILE_ROWS);
         let align = |x: usize| x.next_multiple_of(256);
@@ -819,7 +844,7 @@ pub(super) fn reserve_bytes(
         .chain((max_seq_len >= first_sparse_end).then_some(max_seq_len));
     for end in ends {
         let rows = max_rows.min(end);
-        let plan = SparsePlan::for_chunk(rows, end - rows, v2, fused)?;
+        let plan = SparsePlan::for_chunk_with_tight_mask(rows, end - rows, v2, fused, false)?;
         bytes = bytes.max(plan.bytes);
     }
     Ok(bytes)

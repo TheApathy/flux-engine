@@ -21,6 +21,12 @@ use std::sync::OnceLock;
 
 pub const SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK";
 pub const FUSED_RADIX_ALIAS: &str = "ATLAS_QWEN4_QSA_FUSED_RADIX";
+/// Opt-in tight QSA block-bitmask word count (`end.div_ceil(4).div_ceil(32)`
+/// instead of `(end / 4 + 1).div_ceil(32)`), eliminating the dead sentinel word
+/// when `end % 128 == 0` so `end = 262,144` (`blocks = 65,536`) uses `2,048`
+/// words and stays inside [`COMPACT_MAX_MASK_WORDS`]. Default OFF until GPU
+/// bit-parity is verified.
+pub const TIGHT_MASK_WORDS_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_TIGHT_MASK_WORDS";
 /// Optional: the smallest n_p (complete blocks of a batch's first row) that
 /// takes the fused path. Below it the candidates are a large share of the row.
 pub const MIN_BLOCKS_SELECTOR: &str = "ATLAS_QWEN4_PREFILL_QSA_FUSED_TOPK_MIN_BLOCKS";
@@ -66,6 +72,44 @@ pub fn parse_selected_for(value: Option<&str>, var_name: &str) -> Result<bool, S
 
 pub fn parse_selected(value: Option<&str>) -> Result<bool, String> {
     parse_selected_for(value, SELECTOR)
+}
+
+pub fn parse_tight_mask_words(value: Option<&str>) -> Result<bool, String> {
+    parse_selected_for(value, TIGHT_MASK_WORDS_SELECTOR)
+}
+
+/// Whether `ATLAS_QWEN4_PREFILL_QSA_TIGHT_MASK_WORDS=1` (strict, default off,
+/// read once per process).
+pub fn tight_mask_words_selected() -> Result<bool, String> {
+    static S: OnceLock<Result<bool, String>> = OnceLock::new();
+    S.get_or_init(|| {
+        parse_tight_mask_words(std::env::var(TIGHT_MASK_WORDS_SELECTOR).ok().as_deref())
+    })
+    .clone()
+}
+
+/// Number of 32-bit bitmask words required for a chunk ending at `end` tokens
+/// (`end = start + rows`).
+///
+/// With `tight == false` (legacy default), uses `(end / 4 + 1).div_ceil(32)`,
+/// which appends one unused sentinel word whenever `end % 128 == 0`.
+/// With `tight == true`, uses `end.div_ceil(4).div_ceil(32)`: for every row
+/// `p < end`, every complete block `b < (p + 1) / 4` and every open tail block
+/// `(p + 1) / 4` (only present when `(p + 1) % 4 != 0`) lies strictly below
+/// `end.div_ceil(4)`, so `end = 262,144` (`blocks = 65,536`) needs exactly
+/// `2,048` words and remains inside [`COMPACT_MAX_MASK_WORDS`].
+#[must_use]
+pub const fn mask_words_for_end(end: usize, tight: bool) -> usize {
+    if tight {
+        if end == 0 {
+            1
+        } else {
+            end.div_ceil(COMPRESS_RATIO).div_ceil(32)
+        }
+    } else {
+        let blocks = end / COMPRESS_RATIO;
+        (blocks + 1).div_ceil(32)
+    }
 }
 
 pub fn parse_min_blocks(value: Option<&str>) -> Result<usize, String> {
@@ -654,5 +698,197 @@ mod tests {
             assert!(!fell_back);
             assert_eq!(fused, reference_select(&keys, n / 32 + 1));
         }
+    }
+
+    #[test]
+    fn tight_mask_words_selector_is_strict() {
+        assert_eq!(parse_tight_mask_words(None), Ok(false));
+        assert_eq!(parse_tight_mask_words(Some("0")), Ok(false));
+        assert_eq!(parse_tight_mask_words(Some("1")), Ok(true));
+        for bad in ["", "true", "on", "2", " 1"] {
+            let err = parse_tight_mask_words(Some(bad)).unwrap_err();
+            assert!(err.contains(TIGHT_MASK_WORDS_SELECTOR), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn tight_mask_words_unlocks_262144_compact_geometry_and_covers_all_blocks() {
+        // Default OFF keeps the legacy sentinel word (2,049 at end=262,144).
+        assert_eq!(mask_words_for_end(262_143, false), 2_048);
+        assert_eq!(mask_words_for_end(262_144, false), 2_049);
+        assert!(launch_geometry_compact(65_536, mask_words_for_end(262_144, false)).is_none());
+
+        // Tight ON keeps 2,048 words at both 65,535 blocks (end=262,143) and
+        // 65,536 blocks (end=262,144), unlocking the 2-CTA/SM compact geometry.
+        assert_eq!(mask_words_for_end(262_143, true), 2_048);
+        assert_eq!(mask_words_for_end(262_144, true), 2_048);
+        let g = launch_geometry_compact(65_536, mask_words_for_end(262_144, true))
+            .expect("tight 262,144 geometry must fit compact path");
+        assert_eq!((g.a_words, g.cap_groups, g.dyn_smem), (8192, 1024, 36_864));
+        assert!(g.dyn_smem <= TWO_CTA_DYN_SMEM);
+
+        // Past 262,144 (e.g. pos=262,144 has open tail block 65,536), tight
+        // mask_words grows to 2,049 and compact selection still refuses it.
+        assert_eq!(mask_words_for_end(262_145, true), 2_049);
+        assert!(launch_geometry_compact(65_536, mask_words_for_end(262_145, true)).is_none());
+
+        // Every complete block and every open tail block ((p+1)%4 != 0) across
+        // all small and boundary endpoints must sit strictly inside tight_mw*32
+        // and inside the plan kernels' `min(mask_words, ((last_pos+1)/4)/32 + 1)`.
+        let ends = (1usize..=512)
+            .chain(2_046..=2_056)
+            .chain(16_380..=16_388)
+            .chain(131_068..=131_076)
+            .chain(262_136..=262_152)
+            .chain(270_332..=270_340);
+        for end in ends {
+            let legacy_mw = mask_words_for_end(end, false);
+            let tight_mw = mask_words_for_end(end, true);
+            assert!(tight_mw <= legacy_mw, "end={end}: {tight_mw} > {legacy_mw}");
+            let last_pos = end - 1;
+            let plan_words = tight_mw.min(((last_pos + 1) / COMPRESS_RATIO) / 32 + 1);
+            assert_eq!(plan_words, tight_mw, "end={end}");
+            // Check the last 8 positions of the chunk (covers all residues mod 4).
+            for p in end.saturating_sub(8)..end {
+                let n_complete = (p + 1) / COMPRESS_RATIO;
+                if n_complete > 0 {
+                    let max_complete_blk = n_complete - 1;
+                    assert!(
+                        max_complete_blk < tight_mw * 32,
+                        "end={end} p={p} max_complete_blk={max_complete_blk}"
+                    );
+                }
+                if !(p + 1).is_multiple_of(COMPRESS_RATIO) {
+                    let tail_blk = (p + 1) / COMPRESS_RATIO;
+                    assert!(
+                        tail_blk < tight_mw * 32,
+                        "end={end} p={p} tail_blk={tail_blk}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn compact_and_legacy_select_match_at_65535_and_65536_blocks_including_ties() {
+        let mut rng = Rng(0x262_144);
+        let kinds = [
+            Kind::Continuous,
+            Kind::FewValues,
+            Kind::AllEqual,
+            Kind::MostlyZero,
+            Kind::Replicated,
+            Kind::RecencyBiased,
+        ];
+        let mut exercised_compact = 0usize;
+        let mut exercised_fallback = 0usize;
+
+        for n in [65_535usize, 65_536usize] {
+            let tight_mw = mask_words_for_end(n * COMPRESS_RATIO, true);
+            assert_eq!(tight_mw, COMPACT_MAX_MASK_WORDS, "n={n}");
+            let legacy_mw = (n + 1).div_ceil(32);
+            let g = launch_geometry_compact(n.next_multiple_of(64), tight_mw)
+                .expect("compact geometry at 65,535/65,536 blocks");
+            let ng = n.div_ceil(GROUP);
+            assert!(ng <= g.a_words, "n={n}: ng={ng} > a_words={}", g.a_words);
+            // Verify `or_group_bytes` word index `g >> 2` stays in `smask[0..2048)`.
+            assert!((ng - 1) >> 2 < COMPACT_MAX_MASK_WORDS, "n={n}");
+
+            // Build explicit tie-heavy boundary rows in addition to the 6 distributions:
+            // (a) 500 strictly-greater winners + 100 exact ties straddling group boundaries
+            //     and extending to the final blocks `n-2` and `n-1`;
+            // (b) single tie value spanning the final 16 blocks so lower-block tie-break
+            //     must pick the exact lowest block indices and include block `n-1` only if needed;
+            // (c) top-512 explicitly includes the very last block `n-1` (bit 31 of word 2047
+            //     when n=65,536!).
+            let mut extra_rows: Vec<(&str, Vec<u32>)> = Vec::new();
+
+            let mut boundary_ties = vec![score_key(0.25); n];
+            for i in 0..500 {
+                boundary_ties[i * 120 + 3] = score_key(4.0 + (i as f32) * 0.01);
+            }
+            for i in 0..100 {
+                let idx = (n - 200) + i * 2;
+                if idx < n {
+                    boundary_ties[idx] = score_key(2.0);
+                }
+            }
+            boundary_ties[n - 1] = score_key(2.0);
+            extra_rows.push(("boundary_ties", boundary_ties));
+
+            let mut group_straddle_ties = vec![score_key(0.125); n];
+            for i in 0..510 {
+                group_straddle_ties[i * 100 + 7] = score_key(3.0);
+            }
+            // 24 ties across 4 consecutive 8-block groups near the very end of the row
+            // (514 candidate groups <= 1,024; tie-break picks the lowest 2 of the 24).
+            for idx in (n - 24)..n {
+                group_straddle_ties[idx] = score_key(1.75);
+            }
+            extra_rows.push(("group_straddle_ties", group_straddle_ties));
+
+            let mut last_block_winner = vec![score_key(0.5); n];
+            for i in 0..511 {
+                last_block_winner[i * 128] = score_key(5.0 + (i as f32) * 0.001);
+            }
+            last_block_winner[n - 1] = score_key(10.0);
+            extra_rows.push(("last_block_winner", last_block_winner));
+
+            for kind in kinds {
+                let keys = row(&mut rng, kind, n);
+                let (compact_mask, fell_back) = fused_select(&keys, tight_mw, g.cap_groups);
+                let legacy_mask = old_select(&keys, legacy_mw);
+                let ref_mask = reference_select(&keys, tight_mw);
+
+                assert_eq!(compact_mask, ref_mask, "{kind:?} n={n}");
+                assert_eq!(compact_mask, legacy_mask[..tight_mw], "{kind:?} n={n}");
+                if legacy_mw > tight_mw {
+                    assert_eq!(
+                        legacy_mask[tight_mw], 0,
+                        "{kind:?} n={n}: sentinel word must be 0"
+                    );
+                }
+                assert_eq!(
+                    compact_mask.iter().map(|w| w.count_ones()).sum::<u32>(),
+                    BLOCK_TOPK as u32
+                );
+                if fell_back {
+                    exercised_fallback += 1;
+                } else {
+                    exercised_compact += 1;
+                }
+            }
+
+            for (label, keys) in extra_rows {
+                let (compact_mask, fell_back) = fused_select(&keys, tight_mw, g.cap_groups);
+                let legacy_mask = old_select(&keys, legacy_mw);
+                let ref_mask = reference_select(&keys, tight_mw);
+
+                assert!(
+                    !fell_back,
+                    "{label} n={n} should stay on compact fused path (cap_groups={})",
+                    g.cap_groups
+                );
+                assert_eq!(compact_mask, ref_mask, "{label} n={n}");
+                assert_eq!(compact_mask, legacy_mask[..tight_mw], "{label} n={n}");
+                if legacy_mw > tight_mw {
+                    assert_eq!(
+                        legacy_mask[tight_mw], 0,
+                        "{label} n={n}: sentinel word must be 0"
+                    );
+                }
+                if label == "last_block_winner" {
+                    let b = n - 1;
+                    assert_ne!(
+                        compact_mask[b / 32] & (1u32 << (b % 32)),
+                        0,
+                        "n={n}: final block {b} must be selected in word {}",
+                        b / 32
+                    );
+                }
+                exercised_compact += 1;
+            }
+        }
+        assert!(exercised_compact >= 10 && exercised_fallback >= 2);
     }
 }

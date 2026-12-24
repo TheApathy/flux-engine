@@ -285,3 +285,91 @@ fn fused_topk_reserve_is_memory_neutral_at_the_serve_geometry() {
         }
     }
 }
+
+#[test]
+fn tight_mask_words_plan_unlocks_262k_chunk15_without_growing_reserve() {
+    let legacy = SparsePlan::for_chunk_with_tight_mask(16_384, 245_760, true, true, false).unwrap();
+    let tight = SparsePlan::for_chunk_with_tight_mask(16_384, 245_760, true, true, true).unwrap();
+
+    assert_eq!(
+        (legacy.blocks, legacy.ld, legacy.mask_words),
+        (65_536, 65_536, 2_049)
+    );
+    assert!(fused_topk::launch_geometry_compact(legacy.ld, legacy.mask_words).is_none());
+
+    assert_eq!(
+        (tight.blocks, tight.ld, tight.mask_words),
+        (65_536, 65_536, 2_048)
+    );
+    let g = fused_topk::launch_geometry_compact(tight.ld, tight.mask_words)
+        .expect("chunk 15 at 262,144 must fit compact fused geometry when tight is ON");
+    assert_eq!((g.a_words, g.cap_groups, g.dyn_smem), (8192, 1024, 36_864));
+
+    let offs = [
+        tight.iq_off,
+        tight.mask_off,
+        tight.entry_off,
+        tight.count_off,
+        tight.score_off,
+        tight.gmax_off,
+        tight.bytes,
+    ];
+    assert!(offs.windows(2).all(|w| w[0] < w[1]));
+    assert!(offs.iter().all(|o| o.is_multiple_of(256)));
+    let reserve = reserve_bytes(16_384, 262_144, true, true).unwrap();
+    assert!(tight.bytes <= legacy.bytes && legacy.bytes <= reserve);
+
+    // Adjacent endpoints: 262,143 keeps 2,048 words; 262,145 grows to 2,049 to cover tail block 65,536.
+    let p_262143 =
+        SparsePlan::for_chunk_with_tight_mask(16_383, 245_760, true, true, true).unwrap();
+    assert_eq!(p_262143.mask_words, 2_048);
+    assert!(fused_topk::launch_geometry_compact(p_262143.ld, p_262143.mask_words).is_some());
+
+    let p_262145 =
+        SparsePlan::for_chunk_with_tight_mask(16_384, 245_761, true, true, true).unwrap();
+    assert_eq!(p_262145.mask_words, 2_049);
+    assert!(fused_topk::launch_geometry_compact(p_262145.ld, p_262145.mask_words).is_none());
+
+    // Model the plan kernel's union loop on the final tile of chunk 15 (rows 262,134..262,143):
+    // tight mask_words (2,048) must emit the exact same block union as legacy (2,049).
+    let tile_plan_union =
+        |mask_words: usize, row_masks: &[Vec<u32>], first_pos: usize| -> Vec<usize> {
+            let last_pos = first_pos + row_masks.len() - 1;
+            let words = mask_words.min(((last_pos + 1) / COMPRESS_RATIO) / 32 + 1);
+            let mut out = Vec::new();
+            for w in 0..words {
+                let mut uni = 0u32;
+                for (i, m) in row_masks.iter().enumerate() {
+                    uni |= m[w];
+                    let p1 = first_pos + i + 1;
+                    let tb = p1 / COMPRESS_RATIO;
+                    if !p1.is_multiple_of(COMPRESS_RATIO) && (tb >> 5) == w {
+                        uni |= 1u32 << (tb & 31);
+                    }
+                }
+                let mut bits = uni;
+                while bits != 0 {
+                    let j = bits.trailing_zeros() as usize;
+                    bits &= bits - 1;
+                    out.push(w * 32 + j);
+                }
+            }
+            out
+        };
+
+    let tile_first_pos = 262_134usize;
+    let tile_len = 10usize; // positions 262,134..=262,143 (end = 262,144)
+    let mut legacy_tile_masks = vec![vec![0u32; 2_049]; tile_len];
+    let mut tight_tile_masks = vec![vec![0u32; 2_048]; tile_len];
+    for i in 0..tile_len {
+        let n_complete = (tile_first_pos + i + 1) / COMPRESS_RATIO;
+        for blk in [0usize, 1, 2, 3, 4096, 65_530, n_complete - 1] {
+            legacy_tile_masks[i][blk / 32] |= 1u32 << (blk % 32);
+            tight_tile_masks[i][blk / 32] |= 1u32 << (blk % 32);
+        }
+    }
+    let u_legacy = tile_plan_union(2_049, &legacy_tile_masks, tile_first_pos);
+    let u_tight = tile_plan_union(2_048, &tight_tile_masks, tile_first_pos);
+    assert_eq!(u_tight, u_legacy);
+    assert!(u_tight.contains(&65_535));
+}
