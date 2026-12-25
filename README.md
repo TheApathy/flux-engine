@@ -578,6 +578,7 @@ Every model below runs on NVIDIA GB10 (`sm_121a`) with hand-tuned
 | **Qwen3.8-Flash-Next** | **Qwen3.8-Flash-Next-NVFP4** | `JMNI-Labs/Qwen3.8-Flash-Next-NVFP4-QAD5500-Hybrid` / `Blackfrost-AI/CYBER-FROST-3.8-NVFP4-V2` / `nvidia/Qwen3.8-Flash-Next-NVFP4` *(+ `ple-offload/`)* | 125B+51B PLE / 6B | 36 GDN + 12 QSA + 512+1 MoE top-10 + 4-stream mHC + built-in `K=5` MTP |
 | **Qwen3.8** | **Qwen3.8-27B-NVFP4** | `nvidia/Qwen3.8-27B-NVFP4` *(+ `z-lab/Qwen3.8-27B-DFlash2`)* | 27B dense | 48 GDN + 16 GQA, dense FFN, MRoPE, `DFlash` / `DFlash2` speculative decode |
 | **DeepSeek-V4.1** | **DeepSeek-V4.1-Flash-Next** | `deepseek-ai/DeepSeek-V4.1-Flash-Next` (`deepseek_v41`) | 284B CB3 MoE / MLA | Multi-Head Latent Attention (`head_dim=512`, `qk_rope_head_dim=64`, `q_lora_rank=1280`, MQA `kv_heads=1`) + 384-expert CB3 MoE + Engram + DSpark |
+| **DeepSeek-V4.1** | **DeepSeek-V4.1-Flash-1214** (as published) | `deepseek-ai/DeepSeek-V4.1-Flash-1214` (`deepseek_v41`) | 284B FP4/FP8 MoE / MLA | Same architecture, served from DeepSeek's own shards: 384 of 384 experts per layer, cached in memory and read from NVMe + DSpark |
 | **GLM-5.3** | **GLM-5.3-Flash EXL3 2.05 bpw** | `GLM-5.3-Flash` (`glm5.3-flash`) | 320B / 18B | KDA linear attention + NoPE DSA + 4-stream mHC + routed MoE; target-only (no speculation) |
 | **Gemma-4** | **Gemma-4-26B-A4B / 31B** | `bg-digitalservices/Gemma-4-26B-A4B-it-NVFP4A16` / `nvidia/Gemma-4-31B-IT-NVFP4` | 26B / 4B & 31B dense | Alternating sliding + full GQA attention, GeGLU MoE / dense FFN |
 | **Qwen3.6** | **Qwen3.6-35B-A3B** | `Qwen/Qwen3.6-35B-A3B-FP8` | 35B / 3B | GDN + GQA attention + 256-expert MoE + MTP, MRoPE |
@@ -622,6 +623,7 @@ Measured end-to-end through the HTTP API on a single NVIDIA GB10 (`sm_121a`,
 | **MiniMax-M2.7** | NVFP4 (`229B` / `10B` active) | — | **28** | 256-expert sigmoid-routed MoE + MTP |
 | **Nemotron-Super-120B** | NVFP4 (`120B` / `12B` active) | — | **24** | Mamba-2 + GQA attention + MoE |
 | **DeepSeek-V4.1** | CB3 MoE + MLA (`deepseek_v41`) | **1,980 – 2,010** (`8K–16K`) | **14.8** plain / **19.0 – 30.8** (`DSpark`) | MLA (`head_dim=512`, `qk_rope_head_dim=64`, `q_lora_rank=1280`) + CB3 MoE |
+| **DeepSeek-V4.1 (published shards)** | FP4 MoE + MLA (`deepseek_v41`) | **~745** (`34.5K`) / **~800** (`59K`) | **9.5 – 15.1** (`DSpark`) | All 384 experts per layer at released precision on 1× DGX Spark; memory + NVMe |
 | **GLM-5.3-Flash** | EXL3 2.05 bpw, target-only | **928** @ 2K / **694** @ 8K | **14.2–14.6** (`8.6` @ 32K) | KDA + DSA + mHC MoE; no speculation |
 
 #### Discrete Blackwell (`SM120` — `1× NVIDIA RTX PRO 6000 Blackwell Workstation Edition`, `600 W`, `96 GB GDDR7`)

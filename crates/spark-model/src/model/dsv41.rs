@@ -161,6 +161,29 @@ fn build_lanes(
         });
     }
 
+    if crate::weight_loader::deepseek_v41::native_index::serves_native_experts(model_dir) {
+        use crate::weight_loader::deepseek_v41::native_moe::NativeRoutedMoe;
+        let routers = (0..config.num_hidden_layers)
+            .map(|l| RouterF32::load_bf16_only(store, l, config.hidden_size, gpu))
+            .collect::<Result<Vec<_>>>()?;
+        let moe = NativeRoutedMoe::load(
+            shared.clone(),
+            config,
+            model_dir,
+            &routers,
+            MOE_SWIGLU_LIMIT,
+            MOE_ROUTE_SCALE,
+            max_chunk.max(BATCH_VERIFY_MAX_T).max(128),
+            max_batch_size,
+        )?;
+        return Ok(V41Lanes {
+            hook: Box::new(core.clone()),
+            core: Box::new(core),
+            moe: Box::new(moe),
+            graph_compatible: false,
+        });
+    }
+
     let pack_dir = model_dir.join("k154-cb3");
     let manifest = std::fs::read_to_string(pack_dir.join("manifest.json")).with_context(|| {
         format!(
@@ -597,6 +620,9 @@ impl Dsv41Model {
                 backbone_shared_lut,
             )?
         };
+        if lanes.moe.wants_whole_prompt() {
+            fwd.short_chunk = fwd.max_chunk;
+        }
         // Whole-step CUDA graphs for Decode/Verify passes, segmented around the engram gathers
         // (measured full model: -3.21 ms/step, bit-identical to eager over 63 steps; see
         // V41Forward::step_graphed).
@@ -611,7 +637,7 @@ impl Dsv41Model {
             );
         } else if !lanes.graph_compatible {
             tracing::info!(
-                "DeepSeek-V4.1: tiered UMA + NVMe FluxQuant-4 expert arena active — decode running in eager mode"
+                "DeepSeek-V4.1: experts tiered between memory and NVMe — decode running in eager mode"
             );
         }
         let mode = match std::env::var("ATLAS_DSV41_PREFILL").ok().as_deref() {
@@ -1135,6 +1161,9 @@ impl Model for Dsv41Model {
                         ));
                     }
                     let (policy, last) = entry.adapt.as_mut().expect("just set");
+                    if let Some(costs) = l.moe.step_costs() {
+                        policy.use_measured(costs);
+                    }
                     *last = policy.choose();
                     *last
                 }

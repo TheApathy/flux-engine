@@ -31,6 +31,7 @@ Pinned `.env`, `.argv`, `.toml`, and `.json` profiles bundled inside `ghcr.io/th
 | [`flux-qwen38-27b-dflash2.env`](flux-qwen38-27b-dflash2.env) | `qwen3.8-27b` | Dense Qwen3.8-27B NVFP4 + DFlash2 profile (`--kv-high-precision-layers 8`). |
 | [`flux-glm53-exl3.env`](flux-glm53-exl3.env) | `glm5.3-flash` | GLM-5.3-Flash EXL3 target-only profile. |
 | [`flux-dsv41-k124.env`](flux-dsv41-k124.env) | `deepseek-v4.1` | DeepSeek-V4.1 NVFP4/MLA profile (`--max-seq-len 65536`). |
+| [`flux-dsv41-1214-single-spark.env`](flux-dsv41-1214-single-spark.env) | `deepseek-v4.1` | DeepSeek-V4.1-Flash-1214 as published: 384 of 384 experts, memory plus NVMe, DSpark (`--max-seq-len 65536`). |
 | [`flux-gemma4-31b.env`](flux-gemma4-31b.env) | `gemma-4-31b` | Gemma-4-31B-IT NVFP4 single-call prefill profile. |
 | [`2x-spark-tp2-disagg.env`](2x-spark-tp2-disagg.env) | `2x-spark` (`TP=2` / `1P+1D` / `DP=2`) | `2× DGX Spark` 200GbE ConnectX-7 RoCEv2 profile supporting `TP=2` `(8, 24)` GDN + batched verify, `1P+1D` disaggregation, and sticky `flux-router`. |
 | [`3x-spark-pp3-disagg.env`](3x-spark-pp3-disagg.env) | `3x-spark` (`PP=3` / `1P+2D` / `DP=3`) | `3× DGX Spark` `PP=3` `16`-layer (`4`-hybrid-block) pipeline ring + `1P+2D` disaggregated serving with `flux-router`. |

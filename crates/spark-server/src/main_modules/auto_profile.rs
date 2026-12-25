@@ -169,6 +169,48 @@ const DEEPSEEK_V41_BLACKWELL_DEFAULTS: &[(&str, &str)] = &[
     ("ATLAS_DSV41_E811_HEADROOM_GIB", "4.5"),
 ];
 
+/// Defaults for the PUBLISHED DeepSeek-V4.1-Flash checkpoint served from memory plus NVMe
+/// ([`spark_model::weight_loader::deepseek_v41::native_arena`]): every weight at its released
+/// precision (no requantized spine or embedding), DeepSeek's own drafter, and the largest prefill
+/// chunk, because a layer reads the same experts for any long chunk.
+const DEEPSEEK_V41_PUBLISHED_DEFAULTS: &[(&str, &str)] = &[
+    ("ATLAS_H2D_LEGACY_DRAIN", "0"),
+    ("FLUX_MEM_FLOOR_MIB", "4096"),
+    ("ATLAS_MEM_FLOOR_MIB", "4096"),
+    ("ATLAS_DSV41_NVFP4_SPINE", "off"),
+    ("ATLAS_DSV41_FP8_HEAD", "0"),
+    ("ATLAS_DSV41_FP8_EMBED", "0"),
+    ("ATLAS_DSV41_HC_FUSED_V3", "1"),
+    ("ATLAS_DSV41_ATTN_FA", "0"),
+    ("ATLAS_DSV41_SHARED_OVERLAP", "1"),
+    ("ATLAS_DSV41_CHUNK", "8192"),
+    ("ATLAS_DSV41_DSPARK", "1"),
+    ("ATLAS_DSV41_DSPARK_ADAPTIVE", "1"),
+];
+
+/// What a DeepSeek-V4.1 checkpoint directory holds, as far as its defaults differ.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Dsv41Checkpoint {
+    /// A converted expert pack.
+    #[default]
+    Pack,
+    /// A converted expert pack with the drafter's experts packed too.
+    PackWithDrafter,
+    /// The published shards.
+    Published,
+}
+
+impl Dsv41Checkpoint {
+    fn of(model_type: &str, model_dir: Option<&std::path::Path>) -> Self {
+        use spark_model::weight_loader::deepseek_v41::{has_mtp_qtip_apex, native_index};
+        match model_dir.filter(|_| model_type == "deepseek_v41") {
+            Some(dir) if has_mtp_qtip_apex(dir) => Self::PackWithDrafter,
+            Some(dir) if native_index::serves_native_experts(dir) => Self::Published,
+            _ => Self::Pack,
+        }
+    }
+}
+
 /// Additional defaults applied for DeepSeek-V4.1 on Blackwell ONLY when the
 /// checkpoint includes a packed MTP-QTIP-APEX drafter (`fq15-k384/mtp/manifest.json`).
 /// `cycle_break=1` runs inline with DSpark, so `ATLAS_DSV41_CYCLE_BREAK` stays default ON.
@@ -254,7 +296,7 @@ pub(crate) fn compute_auto_profile_defaults(
         model_type,
         is_qwen4_exp,
         sm_arch,
-        false,
+        Dsv41Checkpoint::Pack,
         existing_env,
     )
 }
@@ -267,7 +309,7 @@ pub(crate) fn compute_auto_profile_defaults_for_checkpoint(
     model_type: &str,
     is_qwen4_exp: bool,
     sm_arch: u32,
-    has_mtp_apex: bool,
+    dsv41: Dsv41Checkpoint,
     existing_env: &BTreeMap<String, String>,
 ) -> AutoProfilePlan {
     let opted_out = matches!(
@@ -294,16 +336,23 @@ pub(crate) fn compute_auto_profile_defaults_for_checkpoint(
             &[],
         ))
     } else if model_type == "deepseek_v41" {
-        let extra = if has_mtp_apex {
-            DEEPSEEK_V41_MTP_APEX_DEFAULTS
-        } else {
-            &[]
-        };
-        Some((
-            "deepseek_v41_blackwell",
-            DEEPSEEK_V41_BLACKWELL_DEFAULTS,
-            extra,
-        ))
+        Some(match dsv41 {
+            Dsv41Checkpoint::Pack => (
+                "deepseek_v41_blackwell",
+                DEEPSEEK_V41_BLACKWELL_DEFAULTS,
+                &[],
+            ),
+            Dsv41Checkpoint::PackWithDrafter => (
+                "deepseek_v41_blackwell",
+                DEEPSEEK_V41_BLACKWELL_DEFAULTS,
+                DEEPSEEK_V41_MTP_APEX_DEFAULTS,
+            ),
+            Dsv41Checkpoint::Published => (
+                "deepseek_v41_published",
+                DEEPSEEK_V41_PUBLISHED_DEFAULTS,
+                &[],
+            ),
+        })
     } else if model_type == "glm5_next" {
         Some(("glm5_next_blackwell", GLM53_BLACKWELL_DEFAULTS, &[]))
     } else {
@@ -356,7 +405,7 @@ where
         model_type,
         is_qwen4_exp,
         sm_arch,
-        false,
+        Dsv41Checkpoint::Pack,
         existing_env,
         set_env,
     )
@@ -370,7 +419,7 @@ pub(crate) fn apply_auto_profile_defaults_with_checkpoint<F>(
     model_type: &str,
     is_qwen4_exp: bool,
     sm_arch: u32,
-    has_mtp_apex: bool,
+    dsv41: Dsv41Checkpoint,
     existing_env: &BTreeMap<String, String>,
     mut set_env: F,
 ) -> Result<AutoProfileReport, String>
@@ -392,7 +441,7 @@ where
         model_type,
         is_qwen4_exp,
         sm_arch,
-        has_mtp_apex,
+        dsv41,
         existing_env,
     );
     for &(key, value) in &plan.to_apply {
@@ -750,8 +799,7 @@ fn apply_auto_profile_defaults_inner(
     skip_keys: &[&str],
     emit_log: bool,
 ) -> Result<AutoProfileReport, String> {
-    let has_mtp_apex = model_type == "deepseek_v41"
-        && model_dir.is_some_and(spark_model::weight_loader::deepseek_v41::has_mtp_qtip_apex);
+    let dsv41 = Dsv41Checkpoint::of(model_type, model_dir);
     let mut existing_env: BTreeMap<String, String> = std::env::vars().collect();
     for &key in skip_keys {
         existing_env
@@ -773,7 +821,7 @@ fn apply_auto_profile_defaults_inner(
         model_type,
         is_qwen4_exp,
         sm_arch,
-        has_mtp_apex,
+        dsv41,
         &existing_env,
     );
     let report = if plan.to_apply.is_empty() {
@@ -1184,8 +1232,13 @@ mod tests {
     #[test]
     fn deepseek_v41_blackwell_applies_base_and_optional_mtp_apex_defaults() {
         let env = BTreeMap::new();
-        let base =
-            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 121, false, &env);
+        let base = compute_auto_profile_defaults_for_checkpoint(
+            "deepseek_v41",
+            false,
+            121,
+            Dsv41Checkpoint::Pack,
+            &env,
+        );
         assert_eq!(base.profile_name, Some("deepseek_v41_blackwell"));
         assert_eq!(base.to_apply.len(), DEEPSEEK_V41_BLACKWELL_DEFAULTS.len());
         let base_map: BTreeMap<&str, &str> = base.to_apply.iter().copied().collect();
@@ -1207,7 +1260,7 @@ mod tests {
             "deepseek_v41",
             false,
             121,
-            false,
+            Dsv41Checkpoint::Pack,
             &override_env,
         );
         assert!(
@@ -1227,8 +1280,13 @@ mod tests {
                 .any(|&(k, _)| k == "ATLAS_DSV41_FP8_HEAD" || k == "ATLAS_DSV41_NVFP4_SPINE")
         );
 
-        let with_mtp =
-            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 121, true, &env);
+        let with_mtp = compute_auto_profile_defaults_for_checkpoint(
+            "deepseek_v41",
+            false,
+            121,
+            Dsv41Checkpoint::PackWithDrafter,
+            &env,
+        );
         assert_eq!(with_mtp.profile_name, Some("deepseek_v41_blackwell"));
         assert_eq!(
             with_mtp.to_apply.len(),
@@ -1242,9 +1300,33 @@ mod tests {
             "cycle_break runs inline with DSpark and must stay default ON"
         );
 
+        // The published checkpoint keeps every weight as released.
+        let published = compute_auto_profile_defaults_for_checkpoint(
+            "deepseek_v41",
+            false,
+            121,
+            Dsv41Checkpoint::Published,
+            &env,
+        );
+        assert_eq!(published.profile_name, Some("deepseek_v41_published"));
+        let map: BTreeMap<&str, &str> = published.to_apply.iter().copied().collect();
+        for (key, value) in [
+            ("ATLAS_DSV41_NVFP4_SPINE", "off"),
+            ("ATLAS_DSV41_FP8_EMBED", "0"),
+            ("ATLAS_DSV41_FP8_HEAD", "0"),
+            ("ATLAS_DSV41_DSPARK", "1"),
+        ] {
+            assert_eq!(map.get(key), Some(&value), "{key}");
+        }
+
         // Older SMs stay no-op.
-        let older =
-            compute_auto_profile_defaults_for_checkpoint("deepseek_v41", false, 90, true, &env);
+        let older = compute_auto_profile_defaults_for_checkpoint(
+            "deepseek_v41",
+            false,
+            90,
+            Dsv41Checkpoint::PackWithDrafter,
+            &env,
+        );
         assert_eq!(older.profile_name, None);
         assert!(older.to_apply.is_empty());
     }

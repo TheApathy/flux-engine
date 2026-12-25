@@ -354,6 +354,9 @@ fn match_builtin_single_spark_recipe(
             SingleSparkStrategy::HybridTansBf16SpinePlusQuantExperts => {
                 Some("deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark".to_string())
             }
+            SingleSparkStrategy::ProgressiveNvmeSparseMoE => {
+                Some("deepseek/deepseek-v4.1-flash-1214-single-spark".to_string())
+            }
             _ => None,
         };
     }

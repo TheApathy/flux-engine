@@ -193,6 +193,36 @@ MULTI_MODEL_PROFILES: Dict[str, Dict[str, Any]] = {
     },
 }
 
+# Converted expert packs the engine prefers over a DeepSeek-V4.1 checkpoint's own experts
+# (`serves_native_experts` in the Rust loader applies the same rule).
+DSV41_PACK_SUBDIRS = ("fq15-k384", "fq4-k384", "k154-cb3")
+
+# DeepSeek's published shards, no pack: what differs from the "deepseek-v4.1" pack profile.
+DSV41_PUBLISHED_PROFILE: Dict[str, Any] = {
+    "recipe_file": "flux-dsv41-1214-single-spark.env",
+    "max_prefill_tokens": 8192,
+    # The recipe turns the checkpoint's own drafter on; it needs no drafter path or flag.
+    "internal_drafter": "DSpark",
+    "label": "DeepSeek-V4.1 (published shards)",
+}
+
+
+def _dsv41_serves_published_shards(model_dir: Path) -> bool:
+    """True for a DeepSeek-V4.1 checkpoint that carries its routed experts and no expert pack."""
+    if any(_safe_is_file(model_dir / sub / "manifest.json") for sub in DSV41_PACK_SUBDIRS):
+        return False
+    index = _read_json(model_dir / "model.safetensors.index.json")
+    weight_map = index.get("weight_map")
+    return isinstance(weight_map, dict) and "layers.0.ffn.experts.0.w1.weight" in weight_map
+
+
+def launch_profile(kernel_target: str, model_dir: Any) -> Optional[Dict[str, Any]]:
+    """The MULTI_MODEL_PROFILES entry for a target, adjusted to what the checkpoint holds."""
+    profile = MULTI_MODEL_PROFILES.get(kernel_target)
+    if kernel_target == "deepseek-v4.1" and model_dir and _dsv41_serves_published_shards(Path(str(model_dir))):
+        return {**MULTI_MODEL_PROFILES[kernel_target], **DSV41_PUBLISHED_PROFILE}
+    return profile
+
 
 # Logged when FLUX_MODE=256k engages the native-262K QSA profile (BF16 Q/K/V
 # prefill operands, QSA verify rows 0). Measured ~4-5% slower prefill at
@@ -2626,7 +2656,11 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
             # The kernel dir is kernels/gb10/deepseek-v4.1; "deepseek-v4-flash" matches no
             # compiled target, exact or substring, and the server refuses at load.
             kernel_target = "deepseek-v4.1"
-            family = "DeepSeek-V4.1 Flash-Next (CB3 K124 MoE)"
+            family = (
+                "DeepSeek-V4.1 Flash (published shards)"
+                if _dsv41_serves_published_shards(model_dir)
+                else "DeepSeek-V4.1 Flash-Next (CB3 K124 MoE)"
+            )
             binary_key = "universal"
         elif "deepseek" in mt_l or "deepseek" in arch_l:
             kernel_target = "deepseek-v4-flash"
@@ -2730,7 +2764,7 @@ def inspect_model(raw_model_dir: Path) -> Dict[str, Any]:
     elif kernel_target in ("qwen3.8-flash-next", "qwen4-35b-a3b"):
         requires_qwen4_qsa = True
 
-    profile = MULTI_MODEL_PROFILES.get(kernel_target)
+    profile = launch_profile(kernel_target, model_dir)
     binary_fallback: Optional[Dict[str, str]] = None
     selected_binary = os.environ.get("FLUX_SERVER_BIN", "").strip() or (
         _profile_binary(profile) if profile is not None else BINARIES.get(binary_key, BINARIES["primary"])
@@ -3949,7 +3983,7 @@ def build_launch_plan(
     kt = model_info["kernel_target"]
     bin_path = model_info["selected_binary"]
     bin_name = Path(bin_path).name
-    profile = MULTI_MODEL_PROFILES.get(kt)
+    profile = launch_profile(kt, model_info.get("path"))
     launch_warnings: List[str] = list(model_info.get("launch_warnings") or [])
     if profile is not None and model_info.get("binary_fallback"):
         launch_warnings.append(model_info["binary_fallback"]["error"])
@@ -7928,6 +7962,8 @@ def render_profile_interstitial(model_info: Dict[str, Any], plan: Dict[str, Any]
     if plan.get("speculative_enabled") and spec.get("mode") != "none":
         drafter_name = Path(str(spec.get("drafter_path") or "In-Checkpoint")).name
         spec_str = f"{spec.get('mode')} (drafter={drafter_name})"
+    elif profile.get("internal_drafter"):
+        spec_str = f"{profile['internal_drafter']} (in checkpoint)"
     else:
         spec_str = "disabled (target-only)"
     lines = [
@@ -7946,7 +7982,8 @@ def render_profile_interstitial(model_info: Dict[str, Any], plan: Dict[str, Any]
 
 def profile_mode_summary(profile: Dict[str, Any], speculative: bool) -> str:
     """Execution-mode summary for a MULTI_MODEL_PROFILES model (no Flash-Next mode claims)."""
-    decode = f"{profile['speculation']} speculation" if speculative else "target-only decode"
+    drafter = profile.get("internal_drafter") or (profile["speculation"] if speculative else None)
+    decode = f"{drafter} speculation" if drafter else "target-only decode"
     return (
         f"{profile['label']} launch profile ({profile['recipe_file']}), {decode}; "
         "the FLUX_MODE recipe modes apply to Qwen3.8-Flash-Next only"
@@ -7957,7 +7994,9 @@ def render_startup_interstitial(model_info: Dict[str, Any], plan: Dict[str, Any]
     """Render the signature Flux Engine Blackwell SM121 Startup Interstitial & Self-Guiding Recipe Matrix."""
     if os.environ.get("FLUX_NO_BANNER", "0") == "1":
         return
-    profile = MULTI_MODEL_PROFILES.get(str(plan.get("kernel_target") or model_info.get("kernel_target") or ""))
+    profile = launch_profile(
+        str(plan.get("kernel_target") or model_info.get("kernel_target") or ""), model_info.get("path")
+    )
     if profile is not None:
         render_profile_interstitial(model_info, plan, profile)
         return

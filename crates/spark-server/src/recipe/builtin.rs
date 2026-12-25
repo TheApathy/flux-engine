@@ -127,6 +127,11 @@ pub const BUILTIN_YAML: &[(&str, &str)] = &[
         "deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark",
         include_str!("builtin/deepseek-v4.1-qtip-apex-tans-spine-single-spark.yaml"),
     ),
+    // DeepSeek's own shards, unconverted: experts that do not fit are read from NVMe.
+    (
+        "deepseek/deepseek-v4.1-flash-1214-single-spark",
+        include_str!("builtin/deepseek-v4.1-flash-1214-single-spark.yaml"),
+    ),
 ];
 
 /// Every built-in recipe, parsed. A built-in that fails to parse is a build defect and is

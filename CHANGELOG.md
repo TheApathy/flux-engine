@@ -4,6 +4,18 @@
 
 ---
 
+## [Unreleased]
+
+- **Added — `DeepSeek-V4.1-Flash-1214` straight from DeepSeek's published shards on one DGX Spark (`crates/spark-model/src/weight_loader/deepseek_v41/native_*.rs`, `kernels/gb10/deepseek-v4.1/cb3/native_fp4_moe.cu`):**
+  - Serves all 384 routed experts per layer at released precision with no conversion step. Experts that fit stay page-locked in memory (`4,864` of `15,360` on a 128 GB Spark); the others are read from NVMe with direct I/O when routed to.
+  - DeepSeek's DSpark drafter is on by default, and its draft length follows the measured cost of a step, so a step that must read more experts is not extended for drafts that rarely pay.
+  - New built-in recipe `deepseek-v4.1-flash-1214-single-spark` and launcher recipe `flux-dsv41-1214-single-spark.env`; `spark serve` and `flux serve` pick them when the checkpoint has no converted pack. Existing `fq4-k384`, `fq15-k384` and `k154-cb3` packs load as before.
+  - Transparent huge pages are turned off for the server process on this path only. With most memory page-locked, each huge-page allocation started memory compaction, which held long prompts for up to a minute.
+  - Measured on 1× GB10 (one request, greedy, decode from the first token): `9.5–15.1 tok/s`; first token `2.4–4.0 s` for short prompts, `~47 s` at `34.5K`, `~74 s` at `59K`.
+  - **Known limits:** speed follows the drive, so concurrency adds little (`~10.6 tok/s` total at `C=4`). In one of twelve `8.7K`-token prompts the first token took `31.6 s` instead of `16–19 s`, with GPU power and drive reads both low; the cause is not known. Image input has not been tested on this path.
+
+---
+
 ## [v1.3.8] — 2026-12-24 (Bit-Equal GQA-12 NVFP4 QSA Kernel, NVFP4 Batched-Verify CUDA Graphs & SRPT-Aligned SLO Prefill Planning)
 
 > **What changed from `v1.3.7`:**

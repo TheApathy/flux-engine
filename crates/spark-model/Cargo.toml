@@ -96,6 +96,13 @@ name = "dspark_argmax_add_microtest"
 path = "examples/dspark_argmax_add_microtest.rs"
 required-features = ["cuda"]
 
+# Live oracle for the routed MoE over the published DeepSeek-V4.1 shards. Needs the checkpoint
+# (FLUX_DSV41_MODEL_DIR).
+[[example]]
+name = "dsv41_native_moe_gate"
+path = "examples/dsv41_native_moe_gate.rs"
+required-features = ["cuda", "gpu-examples"]
+
 [[example]]
 name = "dsv41_fq4_layer0_microtest"
 path = "examples/dsv41_fq4_layer0_microtest.rs"

@@ -22,6 +22,7 @@ pub mod gdsf_clock;
 pub mod gpu;
 #[allow(clippy::missing_const_for_thread_local)]
 pub mod gpu_capture_region;
+pub mod huge_pages;
 pub mod kernel_args;
 pub mod kernel_audit;
 pub mod kv_cache;

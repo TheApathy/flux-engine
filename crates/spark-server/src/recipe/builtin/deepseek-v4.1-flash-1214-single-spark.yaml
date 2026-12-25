@@ -1,0 +1,44 @@
+# Built-in recipe: DeepSeek's published DeepSeek-V4.1-Flash-1214 checkpoint on one DGX Spark, with
+# no conversion step. All 384 routed experts per layer are served at released precision: as many as
+# fit stay in memory, the others are read from NVMe when they are routed to.
+recipe_version: "2"
+model: DeepSeek-V4.1-Flash-1214
+runtime: atlas
+container: local
+metadata:
+  maintainer: flux-engine
+  category: agent
+  model_params: 284B
+  quantization: fp4-fp8-mixed
+  kv_dtype: bf16
+  description: |
+    deepseek-ai/DeepSeek-V4.1-Flash-1214 (284B MoE, 384 of 384 routed experts per layer) on 1x DGX
+    Spark, straight from the downloaded shards: FP4 experts, FP8 attention and shared experts, BF16
+    embedding and head, and DeepSeek's DSpark drafter. The checkpoint (~510 GB) must be on the
+    Spark's own NVMe: experts and Engram rows are read from it while serving.
+defaults:
+  port: 8888
+  host: 127.0.0.1
+  max_model_len: 65536
+  max_batch_size: 1
+  max_num_seqs: 1
+  kv_cache_dtype: bf16
+  oom_guard_mb: 4096
+atlas:
+  model_type: deepseek_v41
+  fallback_for_model_type: false
+  resident_gb: 84
+  headroom_gb: 16
+  run_alone: true
+  env:
+    FLUX_MEM_FLOOR_MIB: "4096"
+    ATLAS_MEM_FLOOR_MIB: "4096"
+    ATLAS_H2D_LEGACY_DRAIN: "0"
+    ATLAS_DSV41_NVFP4_SPINE: "off"
+    ATLAS_DSV41_FP8_EMBED: "0"
+    ATLAS_DSV41_FP8_HEAD: "0"
+    ATLAS_DSV41_HC_FUSED_V3: "1"
+    ATLAS_DSV41_SHARED_OVERLAP: "1"
+    ATLAS_DSV41_CHUNK: "8192"
+    ATLAS_DSV41_DSPARK: "1"
+    ATLAS_DSV41_DSPARK_ADAPTIVE: "1"

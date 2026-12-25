@@ -534,6 +534,13 @@ pub(crate) fn recommended_single_spark_recipe_id(entry: &CatalogEntry) -> Option
         {
             Some("deepseek/deepseek-v4.1-qtip-apex-tans-spine-single-spark")
         }
+        "deepseek_v41"
+            if spark_model::weight_loader::deepseek_v41::native_index::serves_native_experts(
+                &entry.path,
+            ) =>
+        {
+            Some("deepseek/deepseek-v4.1-flash-1214-single-spark")
+        }
         "qwen4_moe" | "qwen4_exp" if entry.hidden_size == 2048 => {
             Some("qwen4/qwen4-35b-a3b-tans-bf16-single-spark")
         }

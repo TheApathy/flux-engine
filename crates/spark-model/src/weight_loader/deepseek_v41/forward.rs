@@ -351,6 +351,9 @@ pub struct V41Forward {
     pub vision: Option<super::image_splice::V41ImageSplice>,
     pub ids_dev: DevicePtr,
     pub max_chunk: usize,
+    /// Chunk for prompts under [`LONG_PROMPT`] tokens: [`SHORT_CHUNK`] unless the routed MoE
+    /// [`V41RoutedMoe::wants_whole_prompt`].
+    pub short_chunk: usize,
     pub max_seq: usize,
     /// Every device allocation this forward made (scratch, RoPE tables, ids, the engram
     /// q*k weight products), freed on drop once [`Self::own_allocations`] hands it a backend.
@@ -711,6 +714,7 @@ impl V41Forward {
             engram,
             vision: None,
             max_chunk,
+            short_chunk: SHORT_CHUNK,
             max_seq,
             allocs: super::device_allocs::DeviceAllocs::unowned(),
             dspark_seed: None,
@@ -1699,7 +1703,7 @@ impl V41Forward {
         if n >= LONG_PROMPT {
             self.max_chunk
         } else {
-            self.max_chunk.min(SHORT_CHUNK)
+            self.max_chunk.min(self.short_chunk)
         }
     }
 
