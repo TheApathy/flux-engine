@@ -417,6 +417,15 @@ pub trait V41RoutedMoe {
         out: DevicePtr,
         t: usize,
     ) -> Result<()>;
+    /// Whether prompts of every length should prefill in the largest chunk there is scratch for:
+    /// true for experts read from NVMe, where a layer costs the same I/O for any long chunk.
+    fn wants_whole_prompt(&self) -> bool {
+        false
+    }
+    /// What a DSpark step costs by draft count, where that is learnt while serving.
+    fn step_costs(&self) -> Option<super::dspark_adapt::Costs> {
+        None
+    }
 }
 
 /// A deliberately WRONG wiring, for negative controls only.

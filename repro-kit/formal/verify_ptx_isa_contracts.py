@@ -464,6 +464,15 @@ CRITICAL_KERNELS: tuple[KernelContract, ...] = (
         ),
     ),
     KernelContract(
+        rel_path="kernels/gb10/deepseek-v4.1/cb3/native_fp4_moe.cu",
+        required_ptx_entries=(
+            "dsv41_native_gate_up_gemm",
+            "dsv41_native_down_gemm",
+            "dsv41_native_gate_up_gemm_m32",
+            "dsv41_native_down_gemm_m32",
+        ),
+    ),
+    KernelContract(
         rel_path="kernels/gb10/qwen4-35b-a3b/nvfp4/qwen4_qtip_moe_ext.cu",
         required_ptx_entries=(
             "qwen4_qtip_stage1_varrate_m8",

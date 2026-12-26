@@ -52,6 +52,16 @@ pub mod moe_decode;
 pub mod moe_forward;
 pub mod mtp;
 pub mod mtp_moe_decode;
+pub mod native_arena;
+pub mod native_cache;
+mod native_decode;
+mod native_guess;
+pub mod native_index;
+pub mod native_io;
+pub mod native_moe;
+pub mod native_plan;
+mod native_prefill;
+pub mod native_scratch;
 pub mod ops;
 pub mod routing;
 pub mod seams;
@@ -101,6 +111,7 @@ fn skip_tensor_for_serving_inner(
     skip_mtp_experts: bool,
 ) -> bool {
     name.contains(".engram.embed.")
+        || is_backbone_routed_expert_tensor(name)
         || (name.starts_with("mtp.") && !dspark_on)
         || (skip_mtp_experts && is_mtp_routed_expert_tensor(name))
         || (skip_vision && is_vision_tensor(name))
@@ -111,6 +122,8 @@ fn skip_tensor_for_serving_inner(
 /// - `layers.{1,14}.engram.embed.*`: two ~95 GB tables. They cannot fit next to the expert
 ///   arena on a 119.7 GB box and are row-gathered from NVMe by the engram lane. Uploading them
 ///   would over-allocate unified memory, which takes the HOST down, not the process.
+/// - `layers.*.ffn.experts.*`: 289 GB of routed experts. They are served from a converted pack or,
+///   for the published checkpoint, by [`native_arena`], never from the store.
 /// - `mtp.*`: the three DSpark drafter blocks (~7.9 GB incl. 7.2 GB of FP4 experts), loaded ONLY
 ///   when `ATLAS_DSV41_DSPARK=1` (see `mtp::DsparkWeights`), so the drafter costs nothing when
 ///   speculation is off.
@@ -132,6 +145,12 @@ pub fn skip_tensor_for_serving_with_mtp_apex(name: &str, skip_mtp_experts: bool)
         skip_vision_enabled() || !vision_eager_enabled(),
         skip_mtp_experts,
     )
+}
+
+/// Whether `name` is a routed expert tensor of the 40 backbone layers.
+#[must_use]
+pub fn is_backbone_routed_expert_tensor(name: &str) -> bool {
+    name.starts_with("layers.") && name.contains(".ffn.experts.")
 }
 
 /// Whether `name` is a native FP4 routed expert tensor under `mtp.{0,1,2}.ffn.experts.*`.
@@ -483,7 +502,7 @@ mod tests {
             "mtp.2.norm.weight",
             "mtp.2.markov_head.head.weight",
             "mtp.2.confidence_head.proj.weight",
-            "layers.0.ffn.experts.0.w1.weight",
+            "layers.0.ffn.shared_experts.w1.weight",
             "embed.weight",
         ] {
             assert!(
@@ -496,6 +515,17 @@ mod tests {
             );
         }
 
+        // The backbone's routed experts come from a pack or the arena, never the store.
+        for routed in [
+            "layers.0.ffn.experts.0.w1.weight",
+            "layers.39.ffn.experts.383.w2.scale",
+        ] {
+            assert!(!is_mtp_routed_expert_tensor(routed), "{routed}");
+            assert!(
+                skip_tensor_for_serving_with_mtp_apex(routed, false),
+                "{routed}"
+            );
+        }
         // Engram tables are always skipped regardless of MTP APEX setting.
         assert!(skip_tensor_for_serving_with_mtp_apex(
             "layers.1.engram.embed.weight",

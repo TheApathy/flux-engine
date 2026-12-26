@@ -111,7 +111,7 @@ const FQ4_MIB: u64 = 1024 * 1024;
 /// in bytes, defaulting to `startup_ledger::DEFAULT_SERVE_WATCH_FLOOR_MIB` (`12,288 MiB`).
 /// Explicit `"0"` or `"off"` disables the watch floor (`0` bytes).
 #[must_use]
-fn resolve_fq4_watch_floor_bytes(mut lookup: impl FnMut(&str) -> Option<String>) -> u64 {
+pub(super) fn resolve_fq4_watch_floor_bytes(mut lookup: impl FnMut(&str) -> Option<String>) -> u64 {
     for key in ["FLUX_MEM_FLOOR_MIB", "ATLAS_MEM_FLOOR_MIB"] {
         if let Some(raw) = lookup(key) {
             let trimmed = raw.trim();
@@ -132,7 +132,7 @@ fn resolve_fq4_watch_floor_bytes(mut lookup: impl FnMut(&str) -> Option<String>)
 /// unless `ATLAS_FQ4_MIN_HEADROOM_GB` is explicitly exported (which still respects the
 /// qualification startup floor unless `ATLAS_MEMAVAILABLE_FLOOR_OVERRIDE=1` is set).
 #[must_use]
-fn effective_fq4_uma_headroom_bytes(
+pub(super) fn effective_fq4_uma_headroom_bytes(
     default_headroom_bytes: u64,
     watch_floor_bytes: u64,
     startup_floor_bytes: u64,

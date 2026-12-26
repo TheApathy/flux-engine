@@ -196,7 +196,8 @@ pub fn load_all_layers(
     Ok(layers)
 }
 
-/// Locate the model directory — the CB3 pack and the engram tables both hang off it.
+/// Locate the model directory — the experts and the engram tables both hang off it. The experts
+/// are a converted pack or, in the published checkpoint, the shards themselves.
 ///
 /// The engram tables are ~95 GB each and are never loaded into the `WeightStore`, so the
 /// engram seam takes this path rather than a store. See `seams::Dsv41EngramLoader`.
@@ -204,15 +205,18 @@ pub fn resolve_model_dir() -> Result<PathBuf> {
     let dir = std::env::var(MODEL_DIR_ENV).with_context(|| {
         format!(
             "DeepSeek-V4.1 model directory not configured: set {MODEL_DIR_ENV} to the \
-             checkpoint directory containing `{PACK_SUBDIR}/`"
+             checkpoint directory"
         )
     })?;
     let path = PathBuf::from(dir);
     ensure!(
         path.join(super::fq15_moe::FQ15_PACK_SUBDIR).is_dir()
             || path.join(super::fq4_arena::FQ4_PACK_SUBDIR).is_dir()
-            || path.join(PACK_SUBDIR).is_dir(),
-        "DeepSeek-V4.1 expert pack not found at {}, {}, or {}",
+            || path.join(PACK_SUBDIR).is_dir()
+            || super::native_index::serves_native_experts(&path),
+        "DeepSeek-V4.1 experts not found: {} holds neither the published `layers.*.ffn.experts.*` \
+         shards nor a converted pack at {}, {}, or {}",
+        path.display(),
         path.join(super::fq15_moe::FQ15_PACK_SUBDIR).display(),
         path.join(super::fq4_arena::FQ4_PACK_SUBDIR).display(),
         path.join(PACK_SUBDIR).display()

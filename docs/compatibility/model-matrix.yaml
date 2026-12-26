@@ -775,6 +775,63 @@ models:
       - "crates/spark-server/src/recipe/builtin/deepseek-v4.1-flash-next.yaml"
 
   # ----------------------------------------------------------------------------
+  # 9b. DeepSeek-V4.1-Flash-1214 as published (no conversion), one DGX Spark
+  # ----------------------------------------------------------------------------
+  - model_family: "DeepSeek V4"
+    model_id: "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    revision: "1589ebaad349c28fa53ee02584ff0b48c1728522"
+    model_type: "deepseek_v41"
+    precision: "FP4-E2M1 / FP8-E4M3 / BF16"
+    quantization: "As published: FP4 routed experts (one E8M0 scale per 32 weights), FP8 attention and shared experts, BF16 embedding and head"
+    gpu: "NVIDIA GB10"
+    compute_capability: "sm_121a"
+    source_refs:
+      - "crates/spark-model/src/weight_loader/deepseek_v41/native_arena.rs"
+      - "crates/spark-model/src/weight_loader/deepseek_v41/native_moe.rs"
+      - "crates/spark-model/examples/dsv41_native_moe_gate.rs"
+      - "kernels/gb10/deepseek-v4.1/cb3/native_fp4_moe.cu"
+      - "crates/spark-server/src/recipe/builtin/deepseek-v4.1-flash-1214-single-spark.yaml"
+    first_seen_commit: "unreleased"
+    owner_delta: "Zero-spill sm_121a kernels for DeepSeek's published FP4 layout, a page-locked expert cache filled from NVMe with direct I/O, and DSpark draft lengths chosen from measured step cost."
+    implemented_features:
+      - "384 of 384 routed experts per layer, read from the published shards"
+      - "Expert cache sized from the memory free at start; misses read from NVMe"
+      - "DSpark speculative decoding from the drafter in the checkpoint"
+      - "Several sequences at once (measured at 4)"
+    unsupported_features:
+      - "TP > 1 tensor parallelism"
+      - "Image input is untested on this path"
+    correctness_test: "GPU gate on layers 0, 20 and 39: outputs match an f64 reference (rel_l2 <= 1e-3), do not depend on which experts are in memory, and both negative controls fire."
+    accuracy_tolerance: "rel_l2 <= 1e-3 per MoE layer against the f64 reference; no requantization."
+    prefill_tps: "~550 tok/s at 8.7K; ~745 tok/s at 34.5K; ~800 tok/s at 59K"
+    decode_tps: "9.5-15.1 tok/s with DSpark, one request, measured from the first token; ~10.6 tok/s total for four different requests"
+    ttft_ms: "2400-4000 ms for short prompts; ~16000 ms at 8.7K; ~47000 ms at 34.5K; ~74000 ms at 59K"
+    peak_vram: "91.5 GB page-locked expert cache; lowest MemAvailable seen while serving 7.2 GiB"
+    status: "benchmarked"
+    status_category: "experimental_verified"
+    evidence_hash: "unverified"
+    owner: "TheApathy"
+    visibility: "public-ready"
+    architecture_details:
+      paradigm: "MLA (MQA kv_heads=1) + 384-Expert FP4 MoE (memory + NVMe) + Engram Hash Lookup + Cross-Layer Sparse Attention + DSpark"
+      moe: true
+      gdn_ssm: false
+      qsa_sparse_attention: true
+      mhc_hyper_connections: true
+      ple_per_layer_embedding: true
+      vision_tower: true
+    quantization_formats:
+      weights: ["DeepSeek FP4", "FP8-E4M3", "BF16"]
+      activations: ["BF16", "FP8-E4M3"]
+      kv_cache: ["BF16"]
+    speculative_decode:
+      supported: ["DSpark"]
+      production_mode: "DSpark on by default, draft length adaptive"
+    evidence_references:
+      - "docs/compatibility/model-matrix.yaml"
+      - "crates/spark-server/src/recipe/builtin/deepseek-v4.1-flash-1214-single-spark.yaml"
+
+  # ----------------------------------------------------------------------------
   # 10. GLM-5.3-Flash (320B / 18B Active — KDA + NoPE DSA + mHC + EXL3 / IQ3)
   # ----------------------------------------------------------------------------
   - model_family: "GLM-5.3-Flash"

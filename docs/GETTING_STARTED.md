@@ -194,8 +194,27 @@ All other supported architectures fit directly in unified memory without a PLE o
 | **Qwen3.6-27B / AEON-27B** | [`RedHatAI/Qwen3.6-27B-NVFP4`](https://huggingface.co/RedHatAI/Qwen3.6-27B-NVFP4) | [`z-lab/Qwen3.6-27B-DFlash`](https://huggingface.co/z-lab/Qwen3.6-27B-DFlash) | `block_size=16` -> `gamma=15` | `qwen3.6-27b` |
 | **Qwen3.6 / 3.5 35B-A3B MoE** | [`Qwen/Qwen3.5-35B-A3B-FP8`](https://huggingface.co/Qwen/Qwen3.5-35B-A3B-FP8) | Built-in MTP or [`z-lab/Qwen3.5-35B-A3B-DFlash`](https://huggingface.co/z-lab/Qwen3.5-35B-A3B-DFlash) | `gamma=4` (MTP) / `15` (DFlash) | `qwen3.6-35b-a3b` / `qwen3.5-35b-a3b` |
 | **DeepSeek-V4.1 Flash MoE** | `deepseek-ai/DeepSeek-V4.1-Flash-Next` | Target-only default (optional DSpark) | — | `deepseek-v4.1` |
+| **DeepSeek-V4.1 Flash, as published** | [`deepseek-ai/DeepSeek-V4.1-Flash-1214`](https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash-1214) *(no conversion; 1× DGX Spark, see below)* | Built-in DSpark (in the checkpoint, on by default) | `block_size=5` | `deepseek-v4.1` |
 | **GLM-5.3 Flash MoE** | `GLM-5.3-Flash-exl3-2.05bpw` | None: target-only (the engine refuses DFlash2 for GLM; the launcher never attaches one) | — | `glm5.3-flash` |
 | **Gemma-4 26B-A4B / 31B** | `bg-digitalservices/Gemma-4-26B-A4B-it-NVFP4A16` / `nvidia/Gemma-4-31B-IT-NVFP4` | Target-only | — | `gemma-4-26b-a4b` / `gemma-4-31b` |
+
+#### `DeepSeek-V4.1-Flash-1214` as Published on One DGX Spark
+The engine serves DeepSeek's own shards with no repack step. All 384 routed experts per layer stay at their released precision (FP4), with FP8 attention and shared experts and a BF16 embedding and head. About a third of the experts fit in memory; the others are read from the checkpoint on NVMe when a token is routed to them.
+
+```bash
+hf download deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --local-dir "$MODELS_DIR/DeepSeek-V4.1-Flash-1214"   # ~510 GB
+
+docker run --rm -it --gpus all --ipc=host --ulimit memlock=-1 -p 8899:8899 \
+  -v "$MODELS_DIR":/models:ro \
+  ghcr.io/theapathy/flux-engine:gb10 serve \
+  --model DeepSeek-V4.1-Flash-1214
+```
+
+- **Storage:** keep the checkpoint on the Spark's own NVMe. Decode speed follows drive speed, so a network mount or USB disk will be much slower.
+- **Memory:** it needs the whole Spark. The engine sizes the expert cache from the memory that is free at start, so stop other GPU work first. `--ulimit memlock=-1` is required, because the cache is page-locked.
+- **What to expect** (1× DGX Spark, one request, greedy, DSpark on): **9.5–15.1 tok/s** decode measured from the first token (prose lowest, code and math highest), first token after `2.4–4.0 s` for short prompts, `~47 s` at `34.5K` tokens and `~74 s` at `59K`. Four different requests at once total `~10.6 tok/s`: the drive is the limit, so concurrency shares speed and adds little.
+- **Packs still take precedence:** if a converted pack (`fq4-k384`, `fq15-k384` or `k154-cb3`) sits in the checkpoint directory, it is used as before.
 
 #### Download Example for `Qwen3.8-27B-NVFP4` + Companion `DFlash` / `DFlash2` Drafter
 ```bash

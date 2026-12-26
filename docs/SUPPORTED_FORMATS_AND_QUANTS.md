@@ -18,6 +18,7 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | **ModelOpt NVFP4 (`E2M1` + `E4M3`/16)** | `4.5` | Yes | Dense, attention, GDN, MoE, LM-head | Fast Blackwell Tensor Core prefill (`W4A4` / `W4A8`, up to `16.4K tok/s` on GB10) and high-concurrency decode. |
 | **Native QTIP Hadamard-64 (`bits_x2=4..10`)** | `2.0–5.0` | Yes (`qtip.hyb2048_lut`) | Qwen4-35B-A3B & Qwen3.8-Flash-Next routed MoE (plus dense FFN sidecar) | Standalone HF `.safetensors` (`qtip_{w13,w2}_{q,rs}`) with zero-spill `sm_121a`/`sm_120a` kernels, fused `reduce_slots8_blend_bf16` chunked prefill, EM-fitted `HYB-2048` or per-layer Bennett Lloyd–Max codebooks (`--per-layer-lut bennett3\|bennett4`), optional Block-16 LDLQ/ADMM/2-opt polishing, shared-centroid MoE residual decomposition (`--shared-centroid-moe`), analytical reverse water-filling (`--water-filling`, `--mixed-bpw`), warp-parallel tANS packing (`--entropy-pack tans`), and Shard-1 gauge preconditioning (Bregman softmax shift, Ruiz/SwiGLU balancing, K-FAC/OAS shrinkage, spike/Kronecker peeling) via `scripts/quantize_qwen4_qtip.py`. Also supports dual-resident decode-only sidecar (`ATLAS_QWEN4_QTIP_MOE_DIR`, `ATLAS_QWEN4_QTIP_DECODE_ONLY=1`). |
 | **FluxQuant-4 (`FQ4` / `fq4-e8f16`)** | `2.0–3.25` | Yes | `GLM-5.3-Flash`, `DeepSeek-V4.1-Flash-Next`, Qwen4 sidecar | Gosset $E_8$ lattice quantization (`2.0–3.25 bpw`) with zero pruning; see [`FLUXQUANT4.md`](FLUXQUANT4.md). |
+| **DeepSeek FP4 (`E2M1`, one power-of-two scale per 32 weights)** | `4.25` | Yes | `DeepSeek-V4.1-Flash` routed experts | Read directly from DeepSeek's published shards, with no conversion or requantization. Experts that do not fit in memory are read from NVMe when routed to. |
 | **EXL3 / EXLR8-v4 Trellis (`exl3`, `exlr8-v4`)** | `2.0–6.0` | Yes | `GLM-5.3-Flash` (`45L`) & `GLM-5.3` (`78L`, `256E`) dense + routed MoE | Native Blackwell `mul1` (`cb=2`) & `mul1-f16` trellis kernels covering **`K2–K6` dense GEMM/GEMV/reconstruct** and **multi-width `K2/K3/K4` routed MoE**, plus `Exlr8Manifest` selective shard/width planning (`ATLAS_EXLR8_TARGET_BPW=3.22`) that loads only chosen expert widths into VRAM. |
 | **Compressed-Tensors / AWQ / GPTQ (`W4A16`)** | `4.0–4.5` | Yes | Standard HuggingFace 4-bit checkpoints | Automatic detection and Blackwell W4A16/NVFP4 execution. |
 
@@ -32,6 +33,7 @@ Flux Engine auto-detects checkpoint formats directly from HuggingFace `config.js
 | **Qwen3.8 / Qwen3.6 / Qwen3 Dense** | `Qwen3.8-27B`, `AEON-Q36-27B`, Qwen3/Qwen2.5 dense + VL | `BF16`, `FP8`, `NVFP4`, dense FFN QTIP sidecar | `DFlash2` (`γ=15`), `FP8`/`NVFP4` KV cache, Qwen ViT CUDA vision encoder |
 | **GLM-5.3 MoE** | `GLM-5.3-Flash` (`45L`, `288E`) & full `GLM-5.3` (`78L`, `256E`, `glm53v`, up to `1M` ctx) | `FQ4` (`fq4-e8f16`), `EXL3` (`2.05 bpw`), **`EXLR8-v4` (`K2/K3/K4` routed + `K6` dense)**, `NVFP4`, `FP8` | Hybrid `DFlash2` + `--dflash --ngram`, `FP8`/`BF16` MLA KV cache + host-RAM tier (`--kv-host-tier-gb`), `TP=4` FP8 P2P wire |
 | **DeepSeek-V4.1 MoE** | `DeepSeek-V4.1-Flash-Next` (`MLA` + MoE + vision) | `FQ4`, `NVFP4`, `FP8` | Native MTP, `512K` context, CUDA vision encoder |
+| **DeepSeek-V4.1 MoE, as published** | `DeepSeek-V4.1-Flash-1214` (384 of 384 experts, memory + NVMe) | DeepSeek FP4 experts, `FP8` spine, `BF16` embedding/head | DSpark (in checkpoint), `64K` context in the shipped recipe |
 | **Gemma-4 / Llama / Mistral / MiniMax-M2 / Looped (`ouro`/`varloop`)** | `Gemma-4 26B-A4B`, `Llama-3.x`, `MiniMax-M2`, `Looped-Qwen3.8-Flash-Next`, native `Ouro`/`varloop` | `BF16`, `FP8`, `NVFP4`, `W4A16`, `LoopCD` / adaptive halting | Paged attention, prefix caching, `xgrammar`, PonderNet/Ouro early-exit compaction + speculative rollback |
 
 ---
@@ -109,6 +111,7 @@ All KL numbers below are **exact decode-step `KL(True FP8+BF16 Oracle || Q)`** m
 | **`Qwen3.8-Flash-Next-NVFP4`** | `1× RTX PRO 6000 (SM120)` | `30.9K` W4A8 / `34.3K tok/s` W4A4 | `370` code / `661–678` arith | `3,406 tok/s` (`C=64`) | `1M` YaRN4 verified (`3/3` PASS) |
 | **`GLM-5.3-Flash-FQ4`** (`fq4-e8f16` `2.0–3.25 bpw`) | `1× GB10` | Grouped `FQ4` prefill | Hybrid `DFlash2 + ngram` | Concurrent MLA KV | `glm-5.3-flash-fq4-dflash2-local.yaml`; see [`FLUXQUANT4.md`](FLUXQUANT4.md) |
 | **`DeepSeek-V4.1-Flash-Next`** (`FQ4` / `NVFP4`) | `1× GB10` | `512K` context MLA | Native MTP | `1×` spark run-alone | `deepseek-v4.1-flash-next.yaml` |
+| **`DeepSeek-V4.1-Flash-1214`** (published shards, no conversion) | `1× GB10` | `~550` (`8.7K`) / `~745` (`34.5K`) / `~800 tok/s` (`59K`) | `9.5–15.1 tok/s` (DSpark) | `~10.6 tok/s` (`C=4`) | `deepseek-v4.1-flash-1214-single-spark.yaml`; experts read from local NVMe |
 
 ---
 

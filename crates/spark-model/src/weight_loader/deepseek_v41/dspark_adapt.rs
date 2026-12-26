@@ -11,6 +11,8 @@
 //! Every `PROBE` steps it verifies all B drafts so a position it stopped verifying is re-measured.
 //! Deterministic given the acceptance history.
 
+use std::time::Duration;
+
 use anyhow::{Result, ensure};
 
 use super::dspark::B;
@@ -70,9 +72,72 @@ impl Costs {
     }
 }
 
+/// Learns [`Costs`] from the steps themselves. With routed experts read from NVMe a draft row costs
+/// what its missing experts cost, which depends on the text and on what is in memory: many times
+/// [`Costs::DEFAULT`], and most of the step. A decayed least-squares line of step time over rows.
+#[derive(Clone, Copy, Debug)]
+pub struct StepCostFit {
+    /// Sums of weight, rows, ms, rows^2 and rows * ms.
+    sums: [f64; 5],
+}
+
+impl Default for StepCostFit {
+    /// About what the published experts cost with 31% of them in memory, until there are steps.
+    fn default() -> Self {
+        let mut fit = Self { sums: [0.0; 5] };
+        for (rows, ms) in [(2.0, 120.0), (6.0, 280.0)] {
+            fit.add(Self::PRIOR_WEIGHT, rows, ms);
+        }
+        fit
+    }
+}
+
+impl StepCostFit {
+    const PRIOR_WEIGHT: f64 = 4.0;
+    /// Per-step decay (an effective window of ~100 steps).
+    const DECAY: f64 = 0.99;
+    /// Longer than any step: the engine was idle, or prefilling another request.
+    const NOT_A_STEP: Duration = Duration::from_millis(1500);
+
+    fn add(&mut self, w: f64, rows: f64, ms: f64) {
+        let s = [w, w * rows, w * ms, w * rows * rows, w * rows * ms];
+        self.sums.iter_mut().zip(s).for_each(|(a, b)| *a += b);
+    }
+
+    /// A whole step (draft, verify and commit) that verified `rows` rows took `took`.
+    pub fn observe(&mut self, rows: usize, took: Duration) {
+        if !(2..=B + 1).contains(&rows) || took > Self::NOT_A_STEP {
+            return;
+        }
+        self.sums.iter_mut().for_each(|a| *a *= Self::DECAY);
+        self.add(1.0, rows as f64, took.as_secs_f64() * 1e3);
+    }
+
+    /// The cost of a step by draft count. The drafter's share is in `verify`.
+    pub fn costs(&self) -> Costs {
+        let [w, x, y, xx, xy] = self.sums;
+        let (mean_x, mean_y) = (x / w, y / w);
+        let var = xx / w - mean_x * mean_x;
+        // Steps of one length say nothing about the slope: take the cost as proportional to rows.
+        let slope = if var > 0.05 {
+            (xy / w - mean_x * mean_y) / var
+        } else {
+            mean_y / mean_x
+        };
+        // More rows never cost less, nor more than in proportion.
+        let slope = slope.clamp(0.0, mean_y / mean_x);
+        Costs {
+            draft: 0.0,
+            verify: std::array::from_fn(|i| mean_y + slope * ((i + 2) as f64 - mean_x)),
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct AdaptiveK {
     costs: Costs,
+    /// `costs` are measured while serving ([`Self::use_measured`]).
+    measured: bool,
     fixed: Option<usize>,
     /// Decayed hits and trials of position i at [i-1].
     hits: [f64; B],
@@ -87,6 +152,7 @@ impl AdaptiveK {
         }
         Ok(Self {
             costs,
+            measured: false,
             fixed,
             hits: [0.0; B],
             trials: [0.0; B],
@@ -111,12 +177,22 @@ impl AdaptiveK {
         Self::new(costs, fixed)
     }
 
+    /// Take the costs of the next step from what recent steps cost, unless [`COSTS_ENV`] sets them.
+    pub fn use_measured(&mut self, costs: Costs) {
+        if std::env::var_os(COSTS_ENV).is_none() {
+            self.costs = costs;
+            self.measured = true;
+        }
+    }
+
     /// The verify length for the next step.
     pub fn choose(&self) -> usize {
         if let Some(k) = self.fixed {
             return k;
         }
-        if self.step.is_multiple_of(PROBE) {
+        // Where rows are expensive enough to be measured, so is a probe. Instead, a position that is
+        // not verified is expected to do as well as the others (see `cond`), which tries it again.
+        if self.step.is_multiple_of(PROBE) && !self.measured {
             return B;
         }
         let (mut best_k, mut best_rate) = (B, f64::MIN);
@@ -154,8 +230,17 @@ impl AdaptiveK {
 
     /// The current estimate of c_i at [i-1].
     pub fn cond(&self) -> [f64; B] {
+        let prior = if self.measured {
+            let (hits, trials) = (
+                self.hits.iter().sum::<f64>(),
+                self.trials.iter().sum::<f64>(),
+            );
+            (hits + PRIOR * PRIOR_WEIGHT) / (trials + PRIOR_WEIGHT)
+        } else {
+            PRIOR
+        };
         std::array::from_fn(|i| {
-            (self.hits[i] + PRIOR * PRIOR_WEIGHT) / (self.trials[i] + PRIOR_WEIGHT)
+            (self.hits[i] + prior * PRIOR_WEIGHT) / (self.trials[i] + PRIOR_WEIGHT)
         })
     }
 }
@@ -176,6 +261,44 @@ mod tests {
             ks.push(k);
         }
         (p, ks)
+    }
+
+    #[test]
+    fn measured_costs_follow_the_steps_and_ignore_pauses() {
+        let mut fit = StepCostFit::default();
+        for i in 0..400 {
+            let rows = 2 + i % 5;
+            fit.observe(rows, Duration::from_millis(30 + 40 * rows as u64));
+            fit.observe(rows, Duration::from_secs(9)); // idle between two requests
+        }
+        let c = fit.costs();
+        for (i, ms) in c.verify.iter().enumerate() {
+            let want = (30 + 40 * (i + 2)) as f64;
+            assert!((ms - want).abs() < 2.0, "{:?}", c.verify);
+        }
+        // Steps of one length only: finite, positive and not decreasing.
+        for _ in 0..2000 {
+            fit.observe(3, Duration::from_millis(150));
+        }
+        let c = fit.costs();
+        assert!(c.verify[0] > 0.0 && c.verify.windows(2).all(|w| w[0] <= w[1]));
+        assert!((c.verify[1] - 150.0).abs() < 2.0, "{:?}", c.verify);
+    }
+
+    #[test]
+    fn expensive_rows_shorten_the_verify_unless_drafts_are_good() {
+        let costs = Costs {
+            draft: 0.0,
+            verify: [120.0, 165.0, 210.0, 255.0, 300.0],
+        };
+        let run = |accept: fn(usize) -> usize| {
+            let mut p = AdaptiveK::new(Costs::DEFAULT, None).unwrap();
+            p.use_measured(costs);
+            super::tests::run(p, accept, 200).1
+        };
+        assert!(run(|k| k.min(1))[40..].iter().all(|&k| k <= 2));
+        assert!(run(|_| 0)[40..].iter().all(|&k| k == 1));
+        assert!(run(|k| k)[40..].iter().all(|&k| k >= 3));
     }
 
     #[test]

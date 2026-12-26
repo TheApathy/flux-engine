@@ -980,14 +980,18 @@ fn preflight_switch_model_gates(
 /// `auto_profile` (`ATLAS_DSV41_DSPARK=1`, `ATLAS_DSV41_CHUNK=8192`) rather than the
 /// legacy CB3 K124 built-in env (`ATLAS_DSV41_DSPARK=0`, `ATLAS_DSV41_PACKED_KEEP=124`).
 /// Returning a clean `env`-empty profile preserves run-alone total-memory admission
-/// while letting the re-exec'd process apply its QTIP-APEX auto-profile cleanly.
+/// while letting the re-exec'd process apply its QTIP-APEX auto-profile cleanly. The published
+/// shards are the same case: their auto-profile serves them, the CB3 env does not.
 pub(crate) fn profile_for_switch(
     args: &cli::ServeArgs,
     model_type: &str,
 ) -> Result<Option<super::model_profile::ModelProfile>> {
     if model_type == "deepseek_v41"
         && let Ok(model_dir) = super::serve_phases::resolve_model_dir(args)
-        && model_dir.join("fq15-k384/manifest.json").is_file()
+        && (model_dir.join("fq15-k384/manifest.json").is_file()
+            || spark_model::weight_loader::deepseek_v41::native_index::serves_native_experts(
+                &model_dir,
+            ))
     {
         let name = model_dir
             .file_name()
