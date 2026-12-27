@@ -52,9 +52,99 @@ pub struct OffloadArgs {
     #[arg(long, default_value_t = 8899, value_name = "PORT")]
     pub port: u16,
 
+    /// Unload only this named model on a multi-model server, keeping sibling models live.
+    /// Omit to unload all resident models to 0 GiB idle.
+    #[arg(long, value_name = "NAME")]
+    pub model: Option<String>,
+
     /// Maximum seconds to wait for the server to return in 0 GiB idle mode.
     #[arg(long, default_value_t = 120, value_name = "SECS")]
     pub timeout: u64,
+}
+
+/// CLI arguments for `flux-cli load` (co-load an additional model into a running
+/// native multi-model server via `POST /v1/models/load`).
+#[derive(clap::Args, Debug, Clone, PartialEq)]
+pub struct LoadArgs {
+    /// Local checkpoint directory path or HuggingFace model ID to co-load.
+    #[arg(value_name = "MODEL")]
+    pub path: String,
+
+    /// Public served model name exposed in `/v1/models` (defaults to path basename).
+    #[arg(long, alias = "served-model-name", value_name = "NAME")]
+    pub model_name: Option<String>,
+
+    /// Explicit `--kernel-target` override for the spawned worker.
+    #[arg(long, value_name = "TARGET")]
+    pub kernel_target: Option<String>,
+
+    /// Mark the loaded model as the default fallback model.
+    #[arg(long, default_value_t = false)]
+    pub default: bool,
+
+    /// Enable `--qwen4-qsa` for Qwen4 contexts > 2048.
+    #[arg(long, default_value_t = false)]
+    pub qwen4_qsa: bool,
+
+    /// Maximum sequence length (`--max-seq-len`).
+    #[arg(long, value_name = "N")]
+    pub max_seq_len: Option<usize>,
+
+    /// Maximum prefill tokens per chunk (`--max-prefill-tokens`).
+    #[arg(long, value_name = "N")]
+    pub max_prefill_tokens: Option<usize>,
+
+    /// Maximum concurrent sequences per decode step (`--max-batch-size`).
+    #[arg(long, value_name = "N")]
+    pub max_batch_size: Option<usize>,
+
+    /// Shared KV pool size in tokens (`--kv-pool-tokens`).
+    #[arg(long, value_name = "N")]
+    pub kv_pool_tokens: Option<usize>,
+
+    /// KV cache dtype (`bf16`, `fp8`, `nvfp4`).
+    #[arg(long, value_name = "DTYPE")]
+    pub kv_cache_dtype: Option<String>,
+
+    /// GPU memory utilization fraction (`0.0..=1.0`).
+    #[arg(long, value_name = "FRAC")]
+    pub gpu_memory_utilization: Option<f64>,
+
+    /// Enable `--dflash` speculative decoding.
+    #[arg(long, default_value_t = false)]
+    pub dflash: bool,
+
+    /// Local path or HF ID for the `--draft-model` checkpoint.
+    #[arg(long, value_name = "PATH")]
+    pub draft_model: Option<String>,
+
+    /// Optional `--dflash-gamma` override.
+    #[arg(long, value_name = "N")]
+    pub dflash_gamma: Option<usize>,
+
+    /// Optional `--dflash-quantization` (`bf16` or `nvfp4`).
+    #[arg(long, value_name = "QUANT")]
+    pub dflash_quantization: Option<String>,
+
+    /// Explicit peak UMA footprint estimate (MiB) for pre-load admission.
+    #[arg(long, value_name = "MIB")]
+    pub estimated_footprint_mib: Option<u64>,
+
+    /// Running multi-model server host.
+    #[arg(long, default_value = "127.0.0.1", value_name = "HOST")]
+    pub host: String,
+
+    /// Running multi-model server port.
+    #[arg(long, default_value_t = 8899, value_name = "PORT")]
+    pub port: u16,
+
+    /// Maximum seconds to wait for the model worker to boot and warm up.
+    #[arg(long, default_value_t = 360, value_name = "SECS")]
+    pub timeout: u64,
+
+    /// Emit raw JSON response from `/v1/models/load`.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// CLI arguments for `flux-cli switch`.
@@ -523,6 +613,120 @@ pub(crate) fn format_discovered_delta_packs(packs: &[PathBuf]) -> String {
     out
 }
 
+fn fetch_multi_model_health(
+    agent: &ureq::Agent,
+    host: &str,
+    port: u16,
+) -> Option<serde_json::Value> {
+    let url = format!("http://{}/health", format_host_port(host, port));
+    let mut res = agent.get(&url).call().ok()?;
+    if res.status().as_u16() != 200 {
+        return None;
+    }
+    let body = res.body_mut().read_to_string().ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    (val.get("mode").and_then(serde_json::Value::as_str) == Some("multi-model")).then_some(val)
+}
+
+fn format_multi_model_table(health: &serde_json::Value, host: &str, port: u16) -> String {
+    let mut out = String::with_capacity(512);
+    let addr = format_host_port(host, port);
+    let models = health
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    let avail = health
+        .get("mem_available_mib")
+        .and_then(serde_json::Value::as_u64);
+    let total = health
+        .get("mem_total_mib")
+        .and_then(serde_json::Value::as_u64);
+    let floor = health
+        .get("mem_floor_mib")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(12_288);
+
+    let _ = writeln!(
+        out,
+        "Flux Multi-Model  |  LIVE ({} resident) on {addr}",
+        models.len()
+    );
+    let _ = writeln!(
+        out,
+        "Memory            |  MemAvailable: {}  (floor: {:.1} GiB)",
+        format_mem_gib(avail, total),
+        floor as f64 / 1024.0
+    );
+    let _ = writeln!(out);
+
+    if models.is_empty() {
+        let _ = writeln!(
+            out,
+            "  (0 resident models — use `flux-cli load <PATH> --port {port}`)"
+        );
+        return out;
+    }
+
+    let name_w = models
+        .iter()
+        .filter_map(|m| m.get("name").and_then(serde_json::Value::as_str))
+        .map(|s| s.chars().count())
+        .max()
+        .unwrap_or(8)
+        .clamp(12, 44);
+    let _ = writeln!(
+        out,
+        "{:>3}  {:<7}  {:<name_w$}  {:>6}  {:>8}  {:>6}  {:>6}  Drafter",
+        "#", "Role", "Model", "Port", "MaxSeq", "KV", "DFlash"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(52 + name_w));
+    for (idx, m) in models.iter().enumerate() {
+        let name = m
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-");
+        let is_def = m
+            .get("default")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let wport = m
+            .get("port")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let max_seq = m
+            .get("max_seq_len")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0);
+        let kv = m
+            .get("kv_cache_dtype")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-");
+        let dflash = m
+            .get("dflash")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let draft = m
+            .get("draft_model")
+            .and_then(serde_json::Value::as_str)
+            .map(super::multi_model::config::derive_model_name)
+            .unwrap_or_else(|| "-".to_string());
+        let _ = writeln!(
+            out,
+            "{:>3}  {:<7}  {:<name_w$}  {:>6}  {:>8}  {:>6}  {:>6}  {}",
+            idx + 1,
+            if is_def { "DEFAULT" } else { "CO-RES" },
+            truncate_cell(name, name_w),
+            wport,
+            max_seq,
+            kv,
+            if dflash { "on" } else { "off" },
+            draft,
+        );
+    }
+    out
+}
+
 /// Execute `flux-cli models`.
 ///
 /// # Errors
@@ -530,6 +734,18 @@ pub(crate) fn format_discovered_delta_packs(packs: &[PathBuf]) -> String {
 pub(crate) fn run_models(args: ModelsArgs) -> Result<()> {
     let agent = build_http_agent(HTTP_PROBE_TIMEOUT_SECS);
     let api_key = env_api_key();
+
+    if let Some(multi_health) = fetch_multi_model_health(&agent, &args.host, args.port) {
+        if args.json {
+            println!("{}", serde_json::to_string_pretty(&multi_health)?);
+        } else {
+            print!(
+                "{}",
+                format_multi_model_table(&multi_health, &args.host, args.port)
+            );
+        }
+        return Ok(());
+    }
 
     let (resp, server_reachable) = match fetch_live_catalog(
         &agent,
@@ -560,6 +776,89 @@ pub(crate) fn run_models(args: ModelsArgs) -> Result<()> {
     Ok(())
 }
 
+/// Execute `flux-cli load`: dynamically co-load an additional model into a
+/// running multi-model control plane (`POST /v1/models/load`).
+///
+/// # Errors
+/// Returns an error if `--env` entries are malformed, the server is unreachable,
+/// UMA admission refuses the load, or worker boot fails.
+pub(crate) fn run_load(args: LoadArgs) -> Result<()> {
+    let payload = super::multi_model::config::HttpLoadSlotRequest {
+        name: args.model_name.clone().unwrap_or_default(),
+        path: args.path.clone(),
+        kernel_target: args.kernel_target.clone(),
+        default: args.default,
+        qwen4_qsa: args.qwen4_qsa,
+        max_seq_len: args.max_seq_len,
+        max_prefill_tokens: args.max_prefill_tokens,
+        max_batch_size: args.max_batch_size,
+        max_num_seqs: None,
+        kv_pool_tokens: args.kv_pool_tokens,
+        kv_cache_dtype: args.kv_cache_dtype.clone(),
+        gpu_memory_utilization: args.gpu_memory_utilization,
+        ssm_cache_slots: None,
+        dflash: args.dflash,
+        draft_model: args.draft_model.clone(),
+        dflash_gamma: args.dflash_gamma,
+        dflash_quantization: args.dflash_quantization.clone(),
+        speculative_cuda_headroom_mb: None,
+        mtp_vocab: None,
+        disable_thinking: false,
+        tool_call_parser: None,
+        gpu_ordinal: None,
+        estimated_footprint_mib: args.estimated_footprint_mib,
+    };
+    payload.clone().into_slot_spec().validate()?;
+
+    let addr = format_host_port(&args.host, args.port);
+    let url = format!("http://{addr}/v1/models/load");
+    let api_key = env_api_key();
+    let agent = build_http_agent(args.timeout.max(HTTP_CONTROL_TIMEOUT_SECS));
+    let req = attach_write_auth(
+        agent.post(&url),
+        &args.host,
+        args.port,
+        api_key.as_deref(),
+        None,
+    );
+    let mut res = req
+        .send_json(&payload)
+        .with_context(|| format!("POST {url} (is a Flux multi-model server running on {addr}?)"))?;
+    let status = res.status().as_u16();
+    let body = res
+        .body_mut()
+        .read_to_string()
+        .context("reading load response body")?;
+
+    if status != 200 {
+        bail!("{}", extract_error_message(&body, status));
+    }
+    if args.json {
+        println!("{body}");
+        return Ok(());
+    }
+    let val: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+    let loaded_name = val
+        .get("slot")
+        .and_then(|s| s.get("name"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&payload.path);
+    let load_secs = val
+        .get("load_secs")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(0.0);
+    let resident = val
+        .get("models")
+        .and_then(serde_json::Value::as_array)
+        .map(Vec::len)
+        .unwrap_or(1);
+    println!(
+        "Loaded {loaded_name} on {addr} in {load_secs:.1}s ({resident} resident model{})",
+        if resident == 1 { "" } else { "s" }
+    );
+    Ok(())
+}
+
 fn post_unload_and_wait(
     host: &str,
     port: u16,
@@ -576,6 +875,24 @@ fn post_unload_and_wait_with_admin_token(
     api_key: Option<&str>,
     admin_token_override: Option<&str>,
 ) -> Result<CatalogResponse> {
+    post_unload_model_with_admin_token(
+        host,
+        port,
+        timeout_secs,
+        None,
+        api_key,
+        admin_token_override,
+    )
+}
+
+fn post_unload_model_with_admin_token(
+    host: &str,
+    port: u16,
+    timeout_secs: u64,
+    target_model: Option<&str>,
+    api_key: Option<&str>,
+    admin_token_override: Option<&str>,
+) -> Result<CatalogResponse> {
     let addr = format_host_port(host, port);
     let control_agent = build_http_agent(HTTP_CONTROL_TIMEOUT_SECS);
     let url = format!("http://{addr}/v1/models/unload");
@@ -586,8 +903,12 @@ fn post_unload_and_wait_with_admin_token(
         api_key,
         admin_token_override,
     );
+    let payload = match target_model.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => serde_json::json!({ "model": name }),
+        None => serde_json::json!({}),
+    };
     let mut res = req
-        .send_json(serde_json::json!({}))
+        .send_json(payload)
         .with_context(|| format!("POST {url} (is a Flux server running on {addr}?)"))?;
     let status = res.status().as_u16();
     let body = res
@@ -596,6 +917,36 @@ fn post_unload_and_wait_with_admin_token(
         .context("reading unload response body")?;
 
     if status == 200 {
+        let parsed: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+        let resp_status = parsed
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if resp_status == "unloaded" || resp_status == "idle" {
+            let mem_avail = parsed
+                .get("mem_available_mib")
+                .and_then(serde_json::Value::as_u64);
+            let remaining = parsed
+                .get("remaining_models")
+                .and_then(serde_json::Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.get("name").and_then(serde_json::Value::as_str))
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mem = format_mem_gib(mem_avail, None);
+            if let Some(name) = target_model {
+                println!(
+                    "Unloaded {name} | remaining: [{}] | MemAvailable: {mem}",
+                    remaining.join(", ")
+                );
+            } else {
+                println!("Offloaded all models -> idle (0 GiB GPU) | MemAvailable: {mem}");
+            }
+            return Ok(local_catalog_fallback(None));
+        }
+
         let probe = build_http_agent(HTTP_PROBE_TIMEOUT_SECS);
         let catalog = fetch_live_catalog(&probe, host, port, None, api_key)
             .transpose()?
@@ -644,7 +995,14 @@ fn post_unload_and_wait_with_admin_token(
 /// Returns an error if the server is unreachable, rejects offload, or times out.
 pub(crate) fn run_offload(args: OffloadArgs) -> Result<()> {
     let api_key = env_api_key();
-    let _ = post_unload_and_wait(&args.host, args.port, args.timeout, api_key.as_deref())?;
+    let _ = post_unload_model_with_admin_token(
+        &args.host,
+        args.port,
+        args.timeout,
+        args.model.as_deref(),
+        api_key.as_deref(),
+        None,
+    )?;
     Ok(())
 }
 
@@ -1247,6 +1605,53 @@ mod tests {
         assert_eq!(o_args.host, "127.0.0.1");
         assert_eq!(o_args.port, 8899);
         assert_eq!(o_args.timeout, 90);
+        assert_eq!(o_args.model, None);
+
+        let selective = EntryCli::try_parse_from([
+            "flux-cli",
+            "offload",
+            "--port",
+            "8888",
+            "--model",
+            "muse-glimmer-30b-uncensored",
+        ])
+        .expect("parse selective offload");
+        let EntryCommand::Offload(sel_args) = selective.command else {
+            panic!("expected Offload");
+        };
+        assert_eq!(
+            sel_args.model.as_deref(),
+            Some("muse-glimmer-30b-uncensored")
+        );
+
+        let load = EntryCli::try_parse_from([
+            "flux-cli",
+            "load",
+            "/models/Muse-Glimmer-1.5-30B-Uncensored-NVFP4",
+            "--model-name",
+            "muse-glimmer-30b-uncensored",
+            "--kernel-target",
+            "muse-glimmer-1.5-30b",
+            "--dflash",
+            "--draft-model",
+            "/models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+            "--kv-cache-dtype",
+            "fp8",
+            "--estimated-footprint-mib",
+            "37000",
+            "--port",
+            "8888",
+        ])
+        .expect("parse load");
+        let EntryCommand::Load(l_args) = load.command else {
+            panic!("expected Load");
+        };
+        assert_eq!(
+            l_args.model_name.as_deref(),
+            Some("muse-glimmer-30b-uncensored")
+        );
+        assert!(l_args.dflash);
+        assert_eq!(l_args.estimated_footprint_mib, Some(37_000));
 
         let s = EntryCli::try_parse_from([
             "flux-cli",

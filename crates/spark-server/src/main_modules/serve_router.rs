@@ -94,7 +94,7 @@ fn is_loopback_origin(origin: &str) -> bool {
 /// in a local user's browser cannot send cross-origin requests to a keyless
 /// localhost server. Set `FLUX_CORS_ALLOW_ORIGINS` (comma-separated origins,
 /// or `*` for wildcard without credentials) to explicitly widen access.
-fn build_cors_layer() -> tower_http::cors::CorsLayer {
+pub(super) fn build_cors_layer() -> tower_http::cors::CorsLayer {
     let configured = std::env::var(CORS_ALLOW_ORIGINS_ENV)
         .or_else(|_| std::env::var(LEGACY_CORS_ALLOW_ORIGINS_ENV))
         .ok()

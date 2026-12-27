@@ -20,6 +20,7 @@ pub(crate) mod model_host;
 pub(crate) mod model_profile;
 pub(crate) mod model_swap;
 mod mtp_source;
+pub(crate) mod multi_model;
 mod qwen4_concurrency;
 mod scheduler_retire;
 mod scheduler_supervisor;

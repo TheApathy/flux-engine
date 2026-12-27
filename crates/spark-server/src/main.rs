@@ -90,7 +90,7 @@ mod tscg;
 pub mod tui;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches};
 use std::ffi::{OsStr, OsString};
 
 use crate::cli::{Cli, Command, EntryCli, EntryCommand};
@@ -201,34 +201,45 @@ fn main() -> Result<()> {
     sync_dflash_lookup_controls();
     // Parse CLI before starting the Tokio runtime so process-wide env setup
     // (`--profile`, FlashInfer non-aarch64 gate bypass) runs while single-threaded.
-    let mut entry = EntryCli::parse();
+    // Retain explicit `serve` arg IDs so multi-model mode can enforce a strict
+    // allowlist instead of silently ignoring unforwarded flags.
+    let matches = EntryCli::command().get_matches();
+    if let Some(serve_matches) = matches.subcommand_matches("serve") {
+        main_modules::multi_model::config::record_explicit_serve_arg_ids(
+            main_modules::multi_model::config::collect_explicit_serve_arg_ids(serve_matches),
+        );
+    }
+    let mut entry = EntryCli::from_arg_matches(&matches).unwrap_or_else(|err| err.exit());
     // Control subcommands do not initialize CUDA or require a Tokio runtime;
     // dispatching here keeps `flux-cli switch` single-threaded before any POSIX `exec`.
     match entry.command {
         EntryCommand::Models(args) => return main_modules::switch_cmd::run_models(args),
         EntryCommand::Switch(args) => return main_modules::switch_cmd::run_switch(args),
+        EntryCommand::Load(args) => return main_modules::switch_cmd::run_load(args),
         EntryCommand::Offload(args) => return main_modules::switch_cmd::run_offload(args),
         EntryCommand::VerifyWeights(args) => return main_modules::verify_weights::run(args),
         EntryCommand::VerifyReceipt(args) => {
             return main_modules::verify_weights::run_verify_receipt(args);
         }
         EntryCommand::Serve(ref mut args) => {
-            if args.profile {
-                let was_absent = std::env::var_os("ATLAS_PROFILE").is_none();
-                // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
-                unsafe {
-                    std::env::set_var("ATLAS_PROFILE", "1");
-                }
-                if was_absent {
-                    main_modules::swap_env::record_profile_set("ATLAS_PROFILE", "1");
-                }
-            }
             // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
             unsafe {
                 main_modules::flashinfer_artifact::disable_on_unsupported_arch();
             }
-            main_modules::auto_profile::apply_pre_tokio_auto_profile(args)
-                .map_err(anyhow::Error::msg)?;
+            if !main_modules::multi_model::is_multi_model_request(args) {
+                if args.profile {
+                    let was_absent = std::env::var_os("ATLAS_PROFILE").is_none();
+                    // SAFETY: synchronous `main` calls this before Tokio or any worker threads start.
+                    unsafe {
+                        std::env::set_var("ATLAS_PROFILE", "1");
+                    }
+                    if was_absent {
+                        main_modules::swap_env::record_profile_set("ATLAS_PROFILE", "1");
+                    }
+                }
+                main_modules::auto_profile::apply_pre_tokio_auto_profile(args)
+                    .map_err(anyhow::Error::msg)?;
+            }
         }
         EntryCommand::DisplayCarveout(_) | EntryCommand::Doctor(_) | EntryCommand::Bench(_) => {}
     }
@@ -253,6 +264,7 @@ async fn run_application(entry: EntryCli) -> Result<()> {
         EntryCommand::Bench(args) => return main_modules::bench_cmd::run(args),
         EntryCommand::Models(_)
         | EntryCommand::Switch(_)
+        | EntryCommand::Load(_)
         | EntryCommand::Offload(_)
         | EntryCommand::VerifyWeights(_)
         | EntryCommand::VerifyReceipt(_) => {
@@ -265,7 +277,10 @@ async fn run_application(entry: EntryCli) -> Result<()> {
         },
     };
     let (no_tui, rank) = match &cli.command {
-        Command::Serve(args) => (args.no_tui || args.rank > 0, args.rank),
+        Command::Serve(args) => (
+            args.no_tui || args.rank > 0 || main_modules::multi_model::is_multi_model_request(args),
+            args.rank,
+        ),
     };
 
     let plain_mode = tui::plain_mode(no_tui);

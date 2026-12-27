@@ -336,6 +336,39 @@ pub(crate) fn validate_serve_args(args: &ServeArgs) -> Result<(), String> {
         }
     }
 
+    if args.models_config.is_some() {
+        if args.model.is_some() || args.model_from_path.is_some() {
+            problems.push(
+                "--models-config cannot be combined with a positional MODEL or --model-from-path"
+                    .to_string(),
+            );
+        }
+        if !args.co_model.is_empty() {
+            problems.push(
+                "--models-config cannot be combined with --co-model (declare all models inside the TOML manifest)"
+                    .to_string(),
+            );
+        }
+        if args.check_kernels {
+            problems.push("--models-config cannot be combined with --check-kernels".to_string());
+        }
+    }
+    if !args.co_model.is_empty() {
+        if args.model.is_none() && args.model_from_path.is_none() {
+            problems.push(
+                "--co-model requires a primary positional MODEL or --model-from-path".to_string(),
+            );
+        }
+        if args.check_kernels {
+            problems.push("--co-model cannot be combined with --check-kernels".to_string());
+        }
+        for spec in &args.co_model {
+            if let Err(err) = crate::main_modules::multi_model::config::parse_co_model_spec(spec) {
+                problems.push(format!("{err}"));
+            }
+        }
+    }
+
     if problems.is_empty() {
         Ok(())
     } else {
@@ -426,7 +459,9 @@ pub enum EntryCommand {
     Models(crate::main_modules::switch_cmd::ModelsArgs),
     /// Switch the running server to another model (or launch interactively).
     Switch(crate::main_modules::switch_cmd::SwitchArgs),
-    /// Offload the currently loaded model to 0 GiB idle while keeping the server alive.
+    /// Dynamically co-load an additional model into a running multi-model server.
+    Load(crate::main_modules::switch_cmd::LoadArgs),
+    /// Offload the currently loaded model (or one `--model` on a multi-model server).
     Offload(crate::main_modules::switch_cmd::OffloadArgs),
     /// Exhaustively verify checkpoint weights, emit a SHA-256 Merkle certificate, or verify offline.
     VerifyWeights(crate::main_modules::verify_weights::VerifyWeightsArgs),
@@ -446,6 +481,16 @@ pub struct ServeArgs {
     /// Load model directly from this filesystem path (skips HF cache resolution).
     #[arg(long, value_name = "PATH")]
     pub model_from_path: Option<PathBuf>,
+
+    /// Native multi-model TOML manifest hosting 2+ co-resident models behind one
+    /// single HTTP port with isolated per-model workers and coordinated UMA admission.
+    #[arg(long, value_name = "PATH")]
+    pub models_config: Option<PathBuf>,
+
+    /// Additional co-resident model(s) to host alongside the primary MODEL behind
+    /// one single HTTP port (`<PATH>` or `<NAME>=<PATH>`; repeatable).
+    #[arg(long, value_name = "SPEC")]
+    pub co_model: Vec<String>,
 
     /// Fail-closed recipe contract (`recipe.toml`). Startup refuses when the
     /// checkpoint, env gates or serve flags differ from it, and logs one
@@ -1407,5 +1452,46 @@ mod tests {
         let mut nan_tier = with_tier;
         nan_tier.kv_host_tier_gb = Some(f64::NAN);
         assert!(super::validate_serve_args(&nan_tier).is_err());
+    }
+
+    #[test]
+    fn multi_model_cli_flags_parse_and_reject_conflicts() {
+        let manifest = ServeArgs::parse_from([
+            "spark",
+            "--models-config",
+            "recipes/multi-model-dual-uncensored-spark.toml",
+            "--port",
+            "8888",
+            "--oom-guard-mb",
+            "12288",
+        ]);
+        assert_eq!(
+            manifest.models_config.as_deref(),
+            Some(std::path::Path::new(
+                "recipes/multi-model-dual-uncensored-spark.toml"
+            ))
+        );
+        assert!(super::validate_serve_args(&manifest).is_ok());
+
+        // --models-config + positional MODEL must fail closed.
+        let conflict =
+            ServeArgs::parse_from(["spark", "org/model", "--models-config", "manifest.toml"]);
+        let err = super::validate_serve_args(&conflict).unwrap_err();
+        assert!(err.contains("--models-config"), "{err}");
+
+        // --co-model with primary MODEL passes validation.
+        let co = ServeArgs::parse_from([
+            "spark",
+            "/models/qwen4",
+            "--co-model",
+            "glimmer=/models/glimmer",
+        ]);
+        assert_eq!(co.co_model, vec!["glimmer=/models/glimmer"]);
+        assert!(super::validate_serve_args(&co).is_ok());
+
+        // --co-model without primary MODEL fails closed.
+        let orphan_co = ServeArgs::parse_from(["spark", "--co-model", "glimmer=/models/glimmer"]);
+        let err = super::validate_serve_args(&orphan_co).unwrap_err();
+        assert!(err.contains("--co-model requires a primary"), "{err}");
     }
 }
