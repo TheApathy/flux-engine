@@ -236,7 +236,7 @@ pub fn truncate_to_fit(
 
 /// OpenAI-compatible JSON error response.
 /// Coding agents (OpenCode, Cline, nanobot) expect this exact structure.
-pub(super) fn openai_error_response(status: StatusCode, message: String) -> Response {
+pub(crate) fn openai_error_response(status: StatusCode, message: String) -> Response {
     openai_error_response_with_param(status, message, None, None)
 }
 

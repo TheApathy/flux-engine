@@ -39,6 +39,9 @@ pub(crate) async fn serve(
     // must precede process setup and weight loading so an invalid speculative
     // configuration fails closed and cheaply.
     cli::validate_serve_args(&args).map_err(anyhow::Error::msg)?;
+    if super::multi_model::is_multi_model_request(&args) {
+        return super::multi_model::serve_multi_model(args).await;
+    }
     cli::validate_dflash_runtime_environment(&args).map_err(anyhow::Error::msg)?;
     // Recipe contract: refuses before any weight load; a no-op without
     // `--recipe`/`FLUX_RECIPE` beyond one RECIPE_LEGACY_MODE line.

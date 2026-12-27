@@ -13,7 +13,8 @@
 
 ## APIs & Coding Agent Integration
 
-- [docs/API.md](docs/API.md): Verified HTTP endpoint & compatibility matrix (OpenAI `/v1/chat/completions` & `/v1/responses`, Anthropic `/v1/messages`, Ollama discovery, auth, CORS, `xgrammar`, telemetry).
+- [docs/API.md](docs/API.md): Verified HTTP endpoint & compatibility matrix (OpenAI `/v1/chat/completions` & `/v1/responses`, Anthropic `/v1/messages`, Ollama discovery, multi-model control plane, auth, CORS, `xgrammar`, telemetry).
+- [docs/MULTI_MODEL.md](docs/MULTI_MODEL.md): Native multi-model serving (`2+` co-resident models behind one port via `--models-config` or `--co-model`, live `load`/`offload`, coordinated UMA admission proved by Z3 `K40`, and verified GB10 dual-model recipe).
 - [docs/CLAUDE_CODE.md](docs/CLAUDE_CODE.md): Connecting Claude Code, OpenCode, Cursor, Continue, Cline, and OpenAI/Anthropic SDKs directly to Flux Engine.
 
 ## Architecture, Kernels & Models

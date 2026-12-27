@@ -3461,6 +3461,99 @@ def build_k39_wave8_interior_qkvz_and_segmented_l2_soa(
     ]
 
 
+def build_k40_multi_model_uma_admission_and_lifo_shedding(
+    mutated: bool = False,
+) -> tuple[list[z3.BoolRef], list[z3.BoolRef]]:
+    """K40: `multi_model/admission.rs` floor clamp, overflow-free UMA admission & primary-preserving LIFO shedding.
+
+    Source-coupled to `crates/spark-server/src/main_modules/multi_model/admission.rs`
+    (`HARD_MIN_FLOOR_MIB`, `UMA_ADMISSION_HEADROOM_MIB`, `effective_floor_mib`,
+    `admit_co_resident_load`, `select_shed_victim`).
+    """
+    BV64 = z3.BitVecVal
+    BV66 = z3.BitVecVal
+    HARD_MIN = BV64(4096, 64)
+    HEADROOM = BV64(1024, 64)
+    U64_MAX_66 = BV66((1 << 64) - 1, 66)
+
+    mem_avail = z3.BitVec("k40_mem_avail", 64)
+    need = z3.BitVec("k40_need", 64)
+    req_floor = z3.BitVec("k40_req_floor", 64)
+    live_avail = z3.BitVec("k40_live_avail", 64)
+    o0, o1, o2 = z3.BitVecs("k40_o0 k40_o1 k40_o2", 64)
+
+    # Distinct load orders for two non-primary resident slots (slot 1 and slot 2);
+    # slot 0 is the designated primary/default slot with arbitrary load_order `o0`.
+    premises: list[z3.BoolRef] = [
+        o1 != o2,
+    ]
+
+    # 1. `effective_floor_mib(req_floor)` clamps below `HARD_MIN_FLOOR_MIB` (4096 MiB).
+    # Mutation bug A: omit clamp, letting a 0 MiB floor slip through.
+    if mutated:
+        floor = req_floor
+    else:
+        floor = z3.If(z3.ULT(req_floor, HARD_MIN), HARD_MIN, req_floor)
+
+    # 2. `admit_co_resident_load(mem_avail, need, req_floor)` uses 64-bit `checked_add`.
+    exact_req_66 = z3.ZeroExt(2, need) + z3.ZeroExt(2, floor) + z3.ZeroExt(2, HEADROOM)
+    no_ovf = z3.ULE(exact_req_66, U64_MAX_66)
+    wrap_req = need + floor + HEADROOM
+    # Mutation bug B: omit checked_add overflow check so wrapping `need` bypasses admission.
+    if mutated:
+        admitted = z3.UGE(mem_avail, wrap_req)
+    else:
+        admitted = z3.And(no_ovf, z3.UGE(mem_avail, wrap_req))
+
+    # 3. `select_shed_victim([primary(o0), sec1(o1), sec2(o2)], live_avail, req_floor)`.
+    # Encoding: -1 = None, 0 = slot 0 (primary), 1 = slot 1, 2 = slot 2.
+    NONE = z3.IntVal(-1)
+    S0 = z3.IntVal(0)
+    S1 = z3.IntVal(1)
+    S2 = z3.IntVal(2)
+
+    breach = z3.ULT(live_avail, floor)
+    if mutated:
+        # Mutation bug C: forget `!c.is_primary` filter, allowing primary slot 0 to be shed!
+        max_all = z3.If(
+            z3.And(z3.UGE(o0, o1), z3.UGE(o0, o2)),
+            S0,
+            z3.If(z3.UGT(o2, o1), S2, S1),
+        )
+        victim = z3.If(breach, max_all, NONE)
+    else:
+        max_sec = z3.If(z3.UGT(o2, o1), S2, S1)
+        victim = z3.If(breach, max_sec, NONE)
+
+    post_avail = mem_avail - need
+    prop_floor = z3.UGE(floor, HARD_MIN)
+    prop_admission = z3.Implies(
+        admitted,
+        z3.And(
+            no_ovf,
+            z3.UGE(z3.ZeroExt(2, mem_avail), exact_req_66),
+            z3.UGE(mem_avail, need),
+            z3.UGE(
+                z3.ZeroExt(2, post_avail),
+                z3.ZeroExt(2, floor) + z3.ZeroExt(2, HEADROOM),
+            ),
+            z3.UGT(post_avail, floor),
+        ),
+    )
+    prop_shed = z3.And(
+        z3.Implies(z3.Not(breach), victim == NONE),
+        z3.Implies(
+            breach,
+            z3.And(
+                victim != S0,
+                victim == z3.If(z3.UGT(o2, o1), S2, S1),
+            ),
+        ),
+    )
+
+    return premises, [z3.Not(z3.And(prop_floor, prop_admission, prop_shed))]
+
+
 THEOREM_SPECS: tuple[
     tuple[str, str, tuple[str, ...], Callable[[bool], tuple[list[z3.BoolRef], list[z3.BoolRef]]]],
     ...,
@@ -3822,6 +3915,12 @@ THEOREM_SPECS: tuple[
             "kernels/gb10/common/voronoi_lmhead_refine.cu",
         ),
         build_k39_wave8_interior_qkvz_and_segmented_l2_soa,
+    ),
+    (
+        "K40_MultiModelUmaAdmissionAndLifoShedding",
+        "forall u64 mem_avail, projected_need, req_floor, live_avail & resident slot orders (o1!=o2): effective_floor_mib>=HARD_MIN_FLOOR_MIB(4096), admitted loads guarantee zero u64 wrap & mem_avail-need>=floor+1024>floor, and select_shed_victim never sheds at/above floor and under breach strictly sheds the highest-load_order non-primary slot while protecting primary",
+        ("crates/spark-server/src/main_modules/multi_model/admission.rs",),
+        build_k40_multi_model_uma_admission_and_lifo_shedding,
     ),
 )
 
@@ -4578,6 +4677,21 @@ SOURCE_COUPLING_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
         (
             r"fn\s+assign_active_rejection_q_sinks\(",
             r"configured_lanes\s*<=\s*1",
+        ),
+    ),
+    (
+        "crates/spark-server/src/main_modules/multi_model/admission.rs",
+        (
+            r"pub\(crate\)\s+const\s+DEFAULT_MULTI_MODEL_FLOOR_MIB:\s*u64\s*=\s*12_288",
+            r"pub\(crate\)\s+const\s+HARD_MIN_FLOOR_MIB:\s*u64\s*=\s*4_096",
+            r"pub\(crate\)\s+const\s+UMA_ADMISSION_HEADROOM_MIB:\s*u64\s*=\s*1_024",
+            r"pub\(crate\)\s+const\s+fn\s+effective_floor_mib\(requested_floor_mib:\s*u64\)\s*->\s*u64",
+            r"pub\(crate\)\s+fn\s+admit_co_resident_load\(",
+            r"\.checked_add\(floor\)",
+            r"\.checked_add\(UMA_ADMISSION_HEADROOM_MIB\)",
+            r"pub\(crate\)\s+fn\s+select_shed_victim\(",
+            r"\.filter\(\|\(_, c\)\|\s*!c\.is_primary\)",
+            r"\.max_by_key\(\|\(_, c\)\|\s*c\.load_order\)",
         ),
     ),
 )

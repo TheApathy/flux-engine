@@ -60,7 +60,11 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 clap = { version = "4", features = ["derive", "env"] }
 axum = { version = "0.8", features = ["json"] }
+bytes = "1"
 http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["client", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
 tokio = { version = "1", features = ["full", "parking_lot"] }
 # ── Atlas TUI (crates/spark-server/src/tui/) ──
 # ratatui pins its own crossterm; the version here MUST match ratatui 0.29's
