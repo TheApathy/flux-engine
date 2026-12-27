@@ -32,7 +32,10 @@ and `crates/spark-server/src/{anthropic,openai}/`.
 | `GET / POST / DELETE /v1/conversations/{id}` | No | Read, update, or delete a conversation. |
 | `POST / GET /v1/conversations/{id}/items` | No | Append or list conversation items. |
 | `GET / DELETE /v1/conversations/{id}/items/{item_id}` | No | Read or delete a single conversation item. |
-| `GET /v1/models` | No | List active served model metadata. |
+| `GET /v1/models` | No | List active served model metadata (lists all co-resident models in multi-model mode). |
+| `GET /v1/models/catalog` | No | Inspect active model catalog (`resident_models` array and host `mem_available_mib` in multi-model mode). |
+| `POST /v1/models/load` | No | *(Multi-model mode, `admin` / `WriteGate`)* Dynamically co-load an additional model slot with coordinated UMA admission (`507` on insufficient memory, siblings untouched). See [`docs/MULTI_MODEL.md`](MULTI_MODEL.md). |
+| `POST /v1/models/unload` · `POST /v1/models/offload` | No | *(Multi-model mode, `admin` / `WriteGate`)* Selectively unload one model (`{"model": "<name>"}`) while keeping siblings live, or unload all models (`{}` / `{"all": true}`) to `0 GiB` idle. |
 | `GET /v1/models/{*model_id}` | No | Fetch metadata for a specific model ID. |
 
 ### 1.2 Anthropic Messages API
@@ -46,8 +49,9 @@ and `crates/spark-server/src/{anthropic,openai}/`.
 
 | Method & Path | Description |
 |---|---|
-| `GET /api/tags` | Returns the loaded model in Ollama's `/api/tags` JSON schema for IDE/client auto-discovery. |
-| `POST /api/show` | Returns model capabilities and context metadata in Ollama's `/api/show` format. |
+| `GET /api/tags` | Returns the loaded model(s) in Ollama's `/api/tags` JSON schema for IDE/client auto-discovery. |
+| `POST /api/show` | Returns model capabilities and context metadata in Ollama's `/api/show` format (routed by `"name"` / `"model"` in multi-model mode). |
+| `POST /api/chat` | *(Multi-model mode)* Model-routed proxy pass-through to the matching resident worker. |
 
 *(Only `/api/tags` and `/api/show` are exposed for discovery; inference uses OpenAI `/v1/*` or Anthropic `/v1/messages`.)*
 
@@ -98,7 +102,7 @@ any token is configured, or explicitly via `--require-auth`:
   - `Authorization: Bearer <token>` (OpenAI SDKs)
   - `x-api-key: <token>` (Anthropic SDKs / Claude Code)
 - **Protected routes:** `/v1/*` (including `/v1/flux/modes`, `/v1/flux/settings`, `/v1/disagg/*`), `/tokenize`, `/detokenize`, `/api/tags`, `/api/show`.
-- **Scoped tokens (optional):** Tokens in `--auth-tokens-file` or `--auth-token` may carry optional scope prefixes (`read:`, `inference:`, `admin:`); unprefixed tokens grant full access. Insufficient scope returns `403 Forbidden` (`insufficient_scope`). `PATCH /v1/flux/settings` and `POST /v1/disagg/*` require `admin` scope.
+- **Scoped tokens (optional):** Tokens in `--auth-tokens-file` or `--auth-token` may carry optional scope prefixes (`read:`, `inference:`, `admin:`); unprefixed tokens grant full access. Insufficient scope returns `403 Forbidden` (`insufficient_scope`). `PATCH /v1/flux/settings`, `POST /v1/disagg/*`, and multi-model `POST /v1/models/{load,unload,offload}` require `admin` scope.
 - **Open probe/UI routes:** `/`, `/flux/modes`, `/recipes`, `/health`, `/ready`, `/health/live`, `/metrics`.
 - **Reverse-proxy client IP:** Rate limiting uses the socket peer address by default; set `FLUX_TRUST_PROXY=1` only behind a trusted reverse proxy to read `X-Forwarded-For`.
 

@@ -387,6 +387,28 @@ curl -s http://localhost:8899/v1/chat/completions \
 > [!NOTE]
 > **Qwen3.8-Flash-Next sampling defaults (since `9.15.3.1`):** the thinking-off `MODEL.toml` presets (`non_thinking`, `tools`) use `temperature 0.0` and `presence_penalty 0.0`, and `thinking_default = false`. A request with no sampling fields is greedy and identical to an explicit `"temperature": 0`. Since `9.15.6`, a request that turns thinking on and sends no sampling fields uses the checkpoint's `generation_config.json` (`temperature 1.0`, `top_p 0.95`, `top_k 20`); greedy long reasoning tends to loop. Explicit request fields override the preset, so the 9.15.3 behaviour is one request away: `"chat_template_kwargs": {"enable_thinking": true}` for reasoning, and an explicit `"temperature"` (9.15.3 used `1.0` with thinking, and `0.7` with `presence_penalty 1.5` without thinking). Thinking and `temperature > 0` lower MTP acceptance, so decode is slower. On a GB10 with the QAD5500 Hybrid (`FLUX_MODE=256k`, 1024 tokens, code / prose / user question), 9.15.3.1 measured `90.8 / 65.0 / 63.7 tok/s` with no sampling fields. 9.15.3 measured `38.4 / 37.0 / 30.1 tok/s` with its old defaults.
 
+### E. Serve Two Models Simultaneously on One Port (Native Multi-Model)
+
+To co-host two (or more) full models simultaneously behind **one** HTTP port — each keeping its own `sm_121a` fast path, speculative drafter, isolated environment, and lossless KV cache — build a unified dual-target binary and pass `--models-config`:
+
+```bash
+# 1. Build a unified binary containing both target architectures:
+export PATH=/usr/local/cuda/bin:$PATH
+ATLAS_TARGET_MODEL=qwen4-35b-a3b,muse-glimmer-1.5-30b \
+  cargo build --release -p spark-server --bin flux-cli
+
+# 2. Launch BOTH models behind one port (:8888) with coordinated 12 GiB UMA admission:
+./target/release/flux-cli serve \
+  --models-config recipes/multi-model-dual-uncensored-spark.toml \
+  --port 8888 --oom-guard-mb 12288
+
+# 3. Inspect or selectively unload individual models without interrupting siblings:
+./target/release/flux-cli models --port 8888
+./target/release/flux-cli offload --port 8888 --model muse-glimmer-30b-uncensored
+```
+
+Requests route automatically by JSON `"model"` over OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and Ollama discovery (`/api/tags`, `/api/show`) endpoints. See [`docs/MULTI_MODEL.md`](MULTI_MODEL.md) for the full manifest schema, `--co-model` shorthand, security model, and GB10 UMA sizing rules.
+
 ---
 
 ## 3.5. Web Recipe Studio (`GET /`), Interactive Ratatui TUI & CLI Mode Wizard

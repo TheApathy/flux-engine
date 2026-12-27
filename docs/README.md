@@ -12,7 +12,8 @@ Architecture guides, operator runbooks, kernel profiles, and per-model performan
 |---|---|
 | [`SUPPORTED_FORMATS_AND_QUANTS.md`](SUPPORTED_FORMATS_AND_QUANTS.md) | **Supported Checkpoints, Quant Formats, Options & Expected Performance**: complete guide to `BF16`, `FP8`, `MXFP8`, `NVFP4`, native `QTIP` (`2.0–5.0 bpw`), `FQ4`, `EXL3`, BF16-dense serving, and verified prefill/decode/KL tables. |
 | [`verification/`](verification/README.md) | **Benchmark Methodology & Verification**: [`BENCHMARK_VERIFICATION.md`](verification/BENCHMARK_VERIFICATION.md) — roofline physics, prefix-cache controls, speculative-decode token accounting, and quality-gate proofs. |
-| [`API.md`](API.md) | Verified HTTP API & compatibility matrix (`OpenAI` `/v1/chat/completions` & `/v1/responses`, `Anthropic` `/v1/messages`, `Ollama` discovery, auth, CORS, `xgrammar`, telemetry). |
+| [`API.md`](API.md) | Verified HTTP API & compatibility matrix (`OpenAI` `/v1/chat/completions` & `/v1/responses`, `Anthropic` `/v1/messages`, `Ollama` discovery, multi-model control plane, auth, CORS, `xgrammar`, telemetry). |
+| [`MULTI_MODEL.md`](MULTI_MODEL.md) | **Native Multi-Model Serving (`2+` co-resident models behind one port)**: architecture, `--models-config` TOML manifest & `--co-model` CLI reference, live `load`/`offload`, coordinated UMA admission (`K40`), security model, and verified GB10 dual-model setup. |
 | [`CLAUDE_CODE.md`](CLAUDE_CODE.md) | Connecting Claude Code, OpenCode, Cursor, Continue, Cline, and OpenAI/Anthropic SDKs directly to Flux Engine. |
 | [`OPERATOR-GUIDE.md`](OPERATOR-GUIDE.md) | One-command serving (container & host), checkpoint layout, build commands (`-p spark-server`), OpenAI query examples, `<think>` controls, and GB10 UMA rules. |
 | [`CONTAINER_GUIDE.md`](CONTAINER_GUIDE.md) | Production container guide (`ghcr.io/theapathy/flux-engine:v1.0.3`), building from source, `flux serve / inspect / list-models`, and AGPL-3.0 provenance. |
