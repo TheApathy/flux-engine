@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1
-FROM haproxy:3.1@sha256:e17b7c578bdec8f289d5549b64de15b2f335c67f5dc687c949b59acac4edb9e4
+FROM haproxy:3.5@sha256:8d60bbe05933ed78b6608369fdb425d5344a486b2ecdda10bf407cf67b80c65a
 
 ARG FLUX_ENGINE_VERSION="1.0.2"
 ARG FLUX_SOURCE_REVISION="unknown"
