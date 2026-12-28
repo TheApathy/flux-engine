@@ -313,6 +313,69 @@ fn compute_kgamma_splitk_splits(nq: u32, max_seq_len_host: u32, sm_count: u32) -
     occupancy_target.min(seq_target.max(1)).min(MAX_SPLITS_CAP)
 }
 
+/// Geometry eligibility for the HDIM=128 Tensor-Core FlashDecoding-TC Split-K
+/// path (NVFP4 and BF16 KV caches, with full sliding-window support).
+///
+/// Requires `shared_block_table` (every verify row shares row 0's block table),
+/// flat chain (`!has_kv_indir`; linear-chain dummy `ddtree_parent_ids_dev` used
+/// for CUDA graph capture is allowed), non-deterministic batching (split-K
+/// reassociates reductions), and even `q_stride` for 32-bit BF16 pair loads.
+const fn kgamma_tc_splitk_geometry(
+    rows: usize,
+    hd: u32,
+    nq: u32,
+    nkv: u32,
+    q_stride: u32,
+    shared_block_table: bool,
+    has_kv_indir: bool,
+    det_batch_enabled: bool,
+) -> bool {
+    rows >= 2
+        && rows <= 32
+        && hd == 128
+        && shared_block_table
+        && !has_kv_indir
+        && !det_batch_enabled
+        && nkv > 0
+        && nq > 0
+        && nq.is_multiple_of(nkv)
+        && q_stride.is_multiple_of(2)
+}
+
+/// CUDA-graph-invariant Split-K partition count for the HDIM=128 Tensor-Core
+/// FlashDecoding-TC kernel pair.
+///
+/// Intentionally depends ONLY on static shape/device properties (`nq`, `nkv`,
+/// `rows`, `sm_count`, workspace cap) and NEVER on dynamic `seq_len`, so a
+/// CUDA graph captured at short context (with `ATLAS_VERIFY_GRAPH_RETAIN_ACROSS_REQS=1`)
+/// replays with full 1-CTA/SM occupancy at 130K–1M context while empty splits
+/// at short context exit cleanly.
+const fn compute_kgamma_tc_splits(
+    nq: u32,
+    nkv: u32,
+    rows: u32,
+    sm_count: u32,
+    max_splits_cap: u32,
+) -> u32 {
+    if max_splits_cap == 0 || nkv == 0 || nq == 0 || rows == 0 {
+        return 0;
+    }
+    let gqa = nq / nkv;
+    let total_m = gqa.saturating_mul(rows);
+    let m_tiles = total_m.div_ceil(128);
+    let grid_x = nkv.saturating_mul(m_tiles);
+    if grid_x == 0 {
+        return 0;
+    }
+    let raw = sm_count / grid_x;
+    let target = if raw < 2 { 2 } else { raw };
+    if target < max_splits_cap {
+        target
+    } else {
+        max_splits_cap
+    }
+}
+
 const fn bf16_kgamma_geometry(rows: usize, head_dim: u32, flat: bool, symbol: bool) -> bool {
     rows >= 8 && rows <= 32 && head_dim == 256 && flat && symbol
 }
@@ -1213,6 +1276,119 @@ impl Qwen3AttentionLayer {
                 max_seq_len_host,
                 stream,
             );
+        }
+
+        // HDIM=128 Tensor-Core FlashDecoding-TC (`m16n8k16`) + Split-K path for
+        // NVFP4 and BF16 KV caches (with full sliding-window support). Eliminates
+        // both the up-to-256x KV re-read and the FP32 CUDA-core compute ceiling on
+        // high-GQA HDIM=128 models (such as Muse-Glimmer 1.5 30B: 32 Q heads, 2 KV
+        // heads, GQA=16, 13 global + 39 SWA-2048 layers) across both NVFP4 layers
+        // and BF16 boundary layers (including global Layer 51). Gated by
+        // `ATLAS_FLASH_ATTN_KGAMMA_SPLITK=1` (enabled by `muse_glimmer_blackwell`
+        // auto-profile; set `=0` to opt out) and bounded by `splitk_workspace`.
+        if crate::layers::flash_attn_kgamma_splitk_enabled()
+            && kgamma_tc_splitk_geometry(
+                n,
+                hd,
+                nq,
+                nkv,
+                q_stride_elems,
+                c.shared_block_table,
+                kv_indir != spark_runtime::gpu::DevicePtr::NULL,
+                crate::layers::deterministic_batch::deterministic_batch_enabled(),
+            )
+            && matches!(self.kv_dtype, KvCacheDtype::Nvfp4 | KvCacheDtype::Bf16)
+            && let Some((splitk_k, reduce_k)) = self.paged_decode_kgamma_tc_splitk_k
+        {
+            let workspace = fwd.buffers.splitk_workspace();
+            let slot_bytes = n
+                .saturating_mul(nq as usize)
+                .saturating_mul(hd as usize + 2)
+                .saturating_mul(std::mem::size_of::<f32>());
+            let max_splits_cap =
+                if workspace == spark_runtime::gpu::DevicePtr::NULL || slot_bytes == 0 {
+                    0
+                } else {
+                    (fwd.buffers.sizes().splitk_workspace / slot_bytes).min(64) as u32
+                };
+            let num_splits = compute_kgamma_tc_splits(
+                nq,
+                nkv,
+                n as u32,
+                atlas_core::device::active_sm_count(),
+                max_splits_cap,
+            );
+            if num_splits >= 1 {
+                let sliding = self.sliding_window.unwrap_or(0);
+                match self.kv_dtype {
+                    KvCacheDtype::Nvfp4 => {
+                        static LOGGED_NVFP4: std::sync::Once = std::sync::Once::new();
+                        LOGGED_NVFP4.call_once(|| {
+                            tracing::info!(
+                                "KGAMMA_TC_SPLITK_ENGAGED dtype=nvfp4 n={n} nq={nq} nkv={nkv} hd={hd} num_splits={num_splits} sliding_window={sliding}"
+                            );
+                        });
+                        ops::paged_decode_attn_kgamma_tc_splitk_nvfp4(
+                            fwd.gpu,
+                            splitk_k,
+                            q_contiguous,
+                            kv_cache.k_pool_ptr(self.attn_layer_idx),
+                            kv_cache.v_pool_ptr(self.attn_layer_idx),
+                            workspace,
+                            meta.block_table,
+                            meta.seq_len,
+                            meta.max_blocks_per_seq,
+                            nq,
+                            nkv,
+                            hd,
+                            bs,
+                            inv_sqrt_d,
+                            num_splits,
+                            q_stride_elems,
+                            kv_cache.block_stride_bytes_for_layer(self.attn_layer_idx) as u64,
+                            kv_cache.nvfp4_data_bytes() as u64,
+                            n as u32,
+                            sliding,
+                            stream,
+                        )?;
+                    }
+                    KvCacheDtype::Bf16 => {
+                        static LOGGED_BF16: std::sync::Once = std::sync::Once::new();
+                        LOGGED_BF16.call_once(|| {
+                            tracing::info!(
+                                "KGAMMA_TC_SPLITK_ENGAGED dtype=bf16 n={n} nq={nq} nkv={nkv} hd={hd} num_splits={num_splits} sliding_window={sliding}"
+                            );
+                        });
+                        ops::paged_decode_attn_kgamma_tc_splitk_bf16(
+                            fwd.gpu,
+                            splitk_k,
+                            q_contiguous,
+                            kv_cache.k_pool_ptr(self.attn_layer_idx),
+                            kv_cache.v_pool_ptr(self.attn_layer_idx),
+                            workspace,
+                            meta.block_table,
+                            meta.seq_len,
+                            meta.max_blocks_per_seq,
+                            nq,
+                            nkv,
+                            hd,
+                            bs,
+                            inv_sqrt_d,
+                            num_splits,
+                            q_stride_elems,
+                            kv_cache.cache_stride() as u64,
+                            n as u32,
+                            sliding,
+                            stream,
+                        )?;
+                    }
+                    _ => unreachable!(),
+                }
+                ops::paged_decode_attn_kgamma_reduce_nvfp4(
+                    fwd.gpu, reduce_k, workspace, attn_out, nq, num_splits, n as u32, stream,
+                )?;
+                return Ok(());
+            }
         }
 
         // FlashAttention-v2 inspired K=γ-fused path. Active when:
@@ -2670,5 +2846,56 @@ mod sm120_multiseq_attn_tests {
             AttnProjTcOverride::Enabled
         );
         assert_eq!(parse_attn_proj_tc_override(None), AttnProjTcOverride::Auto);
+    }
+
+    #[test]
+    fn kgamma_tc_splitk_geometry_and_splits_contract() {
+        use super::{compute_kgamma_tc_splits, kgamma_tc_splitk_geometry};
+
+        // Muse-Glimmer 1.5 30B: K=16, K=8, K=32, HDIM=128, nq=32, nkv=2 (GQA=16), flat shared table.
+        assert!(kgamma_tc_splitk_geometry(
+            16, 128, 32, 2, 4608, true, false, false
+        ));
+        assert!(kgamma_tc_splitk_geometry(
+            8, 128, 32, 2, 4096, true, false, false
+        ));
+        assert!(kgamma_tc_splitk_geometry(
+            32, 128, 32, 2, 4096, true, false, false
+        ));
+        // Works for any GQA ratio (even GQA=2).
+        assert!(kgamma_tc_splitk_geometry(
+            16, 128, 16, 8, 2048, true, false, false
+        ));
+        // Reject K=1, K>32, HDIM!=128, odd q_stride, non-shared block table, tree indir, det batch.
+        assert!(!kgamma_tc_splitk_geometry(
+            1, 128, 32, 2, 4096, true, false, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            33, 128, 32, 2, 4096, true, false, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            16, 256, 32, 2, 8192, true, false, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            16, 128, 32, 2, 4097, true, false, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            16, 128, 32, 2, 4096, false, false, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            16, 128, 32, 2, 4096, true, true, false
+        ));
+        assert!(!kgamma_tc_splitk_geometry(
+            16, 128, 32, 2, 4096, true, false, true
+        ));
+
+        // GB10 (48 SMs, nq=32, nkv=2): K=16 -> grid_x=4 -> 12 splits (48 CTAs = 1/SM).
+        assert_eq!(compute_kgamma_tc_splits(32, 2, 16, 48, 64), 12);
+        // K=8 -> grid_x=2 -> 24 splits (48 CTAs = 1/SM).
+        assert_eq!(compute_kgamma_tc_splits(32, 2, 8, 48, 64), 24);
+        // Workspace cap clamps safely (never overflows).
+        assert_eq!(compute_kgamma_tc_splits(32, 2, 16, 48, 4), 4);
+        assert_eq!(compute_kgamma_tc_splits(32, 2, 16, 48, 1), 1);
+        assert_eq!(compute_kgamma_tc_splits(32, 2, 16, 48, 0), 0);
     }
 }

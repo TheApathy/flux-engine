@@ -628,6 +628,43 @@ impl Qwen3AttentionLayer {
                 }
                 _ => None,
             },
+            paged_decode_kgamma_tc_splitk_k: match kv_dtype {
+                KvCacheDtype::Nvfp4 if config.head_dim == 128 => {
+                    let main_k = super::super::try_kernel(
+                        gpu,
+                        "paged_decode_kgamma_nvfp4",
+                        "paged_decode_attn_kgamma_tc_splitk_nvfp4",
+                    );
+                    let red_k = super::super::try_kernel(
+                        gpu,
+                        "paged_decode_kgamma_nvfp4",
+                        "paged_decode_attn_kgamma_reduce_nvfp4",
+                    );
+                    if main_k.0 != 0 && red_k.0 != 0 {
+                        Some((main_k, red_k))
+                    } else {
+                        None
+                    }
+                }
+                KvCacheDtype::Bf16 if config.head_dim == 128 => {
+                    let main_k = super::super::try_kernel(
+                        gpu,
+                        "paged_decode_kgamma_bf16",
+                        "paged_decode_attn_kgamma_tc_splitk_bf16",
+                    );
+                    let red_k = super::super::try_kernel(
+                        gpu,
+                        "paged_decode_kgamma_bf16",
+                        "paged_decode_attn_kgamma_reduce_bf16",
+                    );
+                    if main_k.0 != 0 && red_k.0 != 0 {
+                        Some((main_k, red_k))
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
+            },
             paged_decode_gqa12_ragged_k: match kv_dtype {
                 KvCacheDtype::Fp8 if config.head_dim == 256 => {
                     let main_k = super::super::try_kernel(
