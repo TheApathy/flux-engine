@@ -443,6 +443,152 @@ pub fn paged_decode_attn_kgamma_reduce_nvfp4(
         .launch(stream)
 }
 
+/// Tensor-Core FlashDecoding-TC (`m16n8k16`) + Split-K paged-decode attention
+/// for NVFP4 KV (`HDIM=128`, `num_qtile` in `1..=32`, with full `sliding_window`
+/// support).
+///
+/// Each CTA processes up to 128 `(qtile, q_head)` queries sharing 1 KV head
+/// for one KV split partition, writing F32 partials
+/// `[num_qtile, num_q_heads, num_splits, 130]` into `workspace`. Follow with
+/// [`paged_decode_attn_kgamma_reduce_nvfp4`].
+///
+/// Grid: `(num_kv_heads * ceil(gqa_ratio * num_qtile / 128), num_splits, 1)`
+/// Block: `(256, 1, 1)`
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attn_kgamma_tc_splitk_nvfp4(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    k_cache: DevicePtr,
+    v_cache: DevicePtr,
+    workspace: DevicePtr,
+    block_tables: DevicePtr,
+    seq_lens: DevicePtr,
+    max_blocks_per_seq: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    inv_sqrt_d: f32,
+    num_splits: u32,
+    q_stride: u32,
+    block_stride_bytes: u64,
+    data_section_bytes: u64,
+    num_qtile: u32,
+    sliding_window: u32,
+    stream: u64,
+) -> Result<()> {
+    anyhow::ensure!(head_dim == 128, "TC NVFP4 kgamma requires HDIM=128");
+    anyhow::ensure!(
+        (1..=32).contains(&num_qtile),
+        "TC NVFP4 kgamma requires num_qtile in 1..=32, got {num_qtile}"
+    );
+    anyhow::ensure!(num_splits >= 1, "TC NVFP4 kgamma requires num_splits >= 1");
+    anyhow::ensure!(
+        q_stride.is_multiple_of(2),
+        "TC NVFP4 kgamma requires even q_stride for 32-bit BF16 pair loads (got {q_stride})"
+    );
+    anyhow::ensure!(
+        num_kv_heads > 0 && num_q_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads),
+        "TC NVFP4 kgamma requires num_q_heads divisible by num_kv_heads (nq={num_q_heads}, nkv={num_kv_heads})"
+    );
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let grid_x = num_kv_heads * (gqa_ratio * num_qtile).div_ceil(128);
+    KernelLaunch::new(gpu, kernel)
+        .grid([grid_x, num_splits, 1])
+        .block([256, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k_cache)
+        .arg_ptr(v_cache)
+        .arg_ptr(workspace)
+        .arg_ptr(block_tables)
+        .arg_ptr(seq_lens)
+        .arg_u32(max_blocks_per_seq)
+        .arg_u32(num_q_heads)
+        .arg_u32(num_kv_heads)
+        .arg_u32(head_dim)
+        .arg_u32(block_size)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(num_splits)
+        .arg_u32(q_stride)
+        .arg_u64(block_stride_bytes)
+        .arg_u64(data_section_bytes)
+        .arg_u32(num_qtile)
+        .arg_u32(sliding_window)
+        .launch(stream)
+}
+
+/// Tensor-Core FlashDecoding-TC (`m16n8k16`) + Split-K paged-decode attention
+/// for BF16 KV (`HDIM=128`, `num_qtile` in `1..=32`, with full `sliding_window`
+/// support).
+///
+/// Paired with `paged_decode_attn_kgamma_reduce_bf16` (identical ABI to
+/// [`paged_decode_attn_kgamma_reduce_nvfp4`]).
+///
+/// Grid: `(num_kv_heads * ceil(gqa_ratio * num_qtile / 128), num_splits, 1)`
+/// Block: `(256, 1, 1)`
+#[allow(clippy::too_many_arguments)]
+pub fn paged_decode_attn_kgamma_tc_splitk_bf16(
+    gpu: &dyn GpuBackend,
+    kernel: KernelHandle,
+    q: DevicePtr,
+    k_cache: DevicePtr,
+    v_cache: DevicePtr,
+    workspace: DevicePtr,
+    block_tables: DevicePtr,
+    seq_lens: DevicePtr,
+    max_blocks_per_seq: u32,
+    num_q_heads: u32,
+    num_kv_heads: u32,
+    head_dim: u32,
+    block_size: u32,
+    inv_sqrt_d: f32,
+    num_splits: u32,
+    q_stride: u32,
+    cache_stride: u64,
+    num_qtile: u32,
+    sliding_window: u32,
+    stream: u64,
+) -> Result<()> {
+    anyhow::ensure!(head_dim == 128, "TC BF16 kgamma requires HDIM=128");
+    anyhow::ensure!(
+        (1..=32).contains(&num_qtile),
+        "TC BF16 kgamma requires num_qtile in 1..=32, got {num_qtile}"
+    );
+    anyhow::ensure!(num_splits >= 1, "TC BF16 kgamma requires num_splits >= 1");
+    anyhow::ensure!(
+        q_stride.is_multiple_of(2),
+        "TC BF16 kgamma requires even q_stride for 32-bit BF16 pair loads (got {q_stride})"
+    );
+    anyhow::ensure!(
+        num_kv_heads > 0 && num_q_heads > 0 && num_q_heads.is_multiple_of(num_kv_heads),
+        "TC BF16 kgamma requires num_q_heads divisible by num_kv_heads (nq={num_q_heads}, nkv={num_kv_heads})"
+    );
+    let gqa_ratio = num_q_heads / num_kv_heads;
+    let grid_x = num_kv_heads * (gqa_ratio * num_qtile).div_ceil(128);
+    KernelLaunch::new(gpu, kernel)
+        .grid([grid_x, num_splits, 1])
+        .block([256, 1, 1])
+        .arg_ptr(q)
+        .arg_ptr(k_cache)
+        .arg_ptr(v_cache)
+        .arg_ptr(workspace)
+        .arg_ptr(block_tables)
+        .arg_ptr(seq_lens)
+        .arg_u32(max_blocks_per_seq)
+        .arg_u32(num_q_heads)
+        .arg_u32(num_kv_heads)
+        .arg_u32(head_dim)
+        .arg_u32(block_size)
+        .arg_f32(inv_sqrt_d)
+        .arg_u32(num_splits)
+        .arg_u32(q_stride)
+        .arg_u64(cache_stride)
+        .arg_u32(num_qtile)
+        .arg_u32(sliding_window)
+        .launch(stream)
+}
+
 /// Paged decode attention (NVFP4 KV cache, single/multi sequence).
 ///
 /// Kernel: `paged_decode_attn_nvfp4(Q, K_cache, V_cache, O, block_tables,

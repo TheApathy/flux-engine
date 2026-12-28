@@ -283,6 +283,9 @@ pub struct Qwen3AttentionLayer {
     /// Gated by `ATLAS_FA2_KGAMMA=1`; falls back to the VEC / baseline kgamma
     /// kernels when unavailable or gate is off.
     pub(super) paged_decode_kgamma_fa2_k: Option<KernelHandle>,
+    /// Tensor-Core FlashDecoding-TC (`m16n8k16`) + Split-K `(main_kernel, reduce_kernel)`
+    /// pair for HDIM=128 NVFP4 and BF16 KV caches (with sliding-window support).
+    pub(super) paged_decode_kgamma_tc_splitk_k: Option<(KernelHandle, KernelHandle)>,
     /// GQA-grouped (up to 12 Q / 1 KV head, SK=32) + Warp-0 ragged partitioner
     /// `(main_kernel, reduce_kernel)` pair for HDIM=256 BF16 and FP8 KV caches.
     pub(super) paged_decode_gqa12_ragged_k: Option<(KernelHandle, KernelHandle)>,

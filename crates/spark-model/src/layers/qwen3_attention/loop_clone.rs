@@ -169,6 +169,7 @@ impl Qwen3AttentionLayer {
             paged_decode_kgamma_splitk_k: self.paged_decode_kgamma_splitk_k,
             paged_decode_kgamma_reduce_k: self.paged_decode_kgamma_reduce_k,
             paged_decode_kgamma_fa2_k: self.paged_decode_kgamma_fa2_k,
+            paged_decode_kgamma_tc_splitk_k: self.paged_decode_kgamma_tc_splitk_k,
             paged_decode_gqa12_ragged_k: self.paged_decode_gqa12_ragged_k,
             bitfp4_kv_kernels: self.bitfp4_kv_kernels,
             sphere_sparse: None,
