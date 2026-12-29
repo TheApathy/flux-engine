@@ -79,6 +79,7 @@ pub(crate) async fn chat_completions_stream(
     logit_bias: Vec<(u32, f32)>,
     enable_thinking: bool,
     thinking_budget: Option<u32>,
+    prefilled_user_channel: bool,
     tools_active: bool,
     tool_choice_required: bool,
     suppress_tool_call: bool,
@@ -411,7 +412,6 @@ pub(crate) async fn chat_completions_stream(
     }
 
     if state.muse_glimmer {
-        let prefilled_user_channel = state.muse_glimmer && !enable_thinking && !tools_active;
         let mut continuous_usage = ContinuousUsageTracker::new(
             req_stream_include_usage,
             req_stream_continuous_usage,
