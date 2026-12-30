@@ -501,3 +501,62 @@ fn blocking_gemma4_with_json_args_does_not_leak_delimiters() {
     assert_eq!(bare_calls.len(), 1);
     assert_eq!(bare_calls[0].function.name, "get_weather");
 }
+
+#[test]
+fn read_allows_virtual_uri_roots_and_directory_trailing_slashes() {
+    let read_def = ToolDefinition {
+        tool_type: "function".into(),
+        function: FunctionDefinition {
+            name: "read".into(),
+            description: None,
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "required": ["path"]
+            })),
+        },
+    };
+    for path in ["ssh://", "cfg://", "local://", "skill://", "src/", "/tmp/"] {
+        let args = serde_json::json!({ "path": path }).to_string();
+        let validated =
+            validate_tool_calls(vec![call("read", &args)], std::slice::from_ref(&read_def));
+        assert_eq!(
+            validated.valid.len(),
+            1,
+            "read({path:?}) must not be withheld: {:?}",
+            validated.errors
+        );
+        assert!(
+            validated.errors.is_empty(),
+            "unexpected validation errors for read({path:?}): {:?}",
+            validated.errors
+        );
+    }
+}
+
+#[test]
+fn write_trailing_slash_not_withheld_when_agent_guards_disabled() {
+    let write_def = ToolDefinition {
+        tool_type: "function".into(),
+        function: FunctionDefinition {
+            name: "write".into(),
+            description: None,
+            parameters: Some(serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["path", "content"]
+            })),
+        },
+    };
+    // Default test env has FLUX_AGENT_GUARDS unset (false), so clients receive
+    // the call and return their own actionable error rather than silent drop.
+    let validated = validate_tool_calls(
+        vec![call("write", r#"{"path":"src/","content":"hi"}"#)],
+        std::slice::from_ref(&write_def),
+    );
+    assert_eq!(validated.valid.len(), 1);
+    assert!(validated.errors.is_empty());
+}
