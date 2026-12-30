@@ -442,6 +442,7 @@ pub(crate) async fn chat_completions_inner(
         auto_compacted,
         overflow_truncated_count,
         template_forced_thinking,
+        jinja_tools_rendered,
     } = match template::render_template(
         &state,
         &req,
@@ -479,7 +480,9 @@ pub(crate) async fn chat_completions_inner(
         prompt_tokens,
         enable_thinking,
         thinking_budget,
-        prefilled_user_channel: state.muse_glimmer && !enable_thinking && !tools_active,
+        // Must match `ChatTokenizer`: ` to=user<|message|>` is prefilled iff
+        // Muse Glimmer has thinking disabled AND no tools were passed to Jinja.
+        prefilled_user_channel: state.muse_glimmer && !enable_thinking && !jinja_tools_rendered,
     };
     sample_and_dispatch(
         state,
@@ -836,6 +839,7 @@ async fn sample_and_dispatch(
             logit_bias.clone(),
             enable_thinking,
             thinking_budget,
+            prefilled_user_channel,
             tools_active,
             tool_choice_required,
             suppress_tool_call,

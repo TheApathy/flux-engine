@@ -531,7 +531,6 @@ pub fn normalize_paths(calls: &mut [ToolCall], cwd: &str) -> usize {
 
 // ── Tool call validation ──
 
-const FILE_TOOLS: &[&str] = &["Write", "write", "Edit", "edit", "Read", "read"];
 const PATH_KEYS: &[&str] = &["file_path", "filePath", "path"];
 const WRITE_FAMILY: &[&str] = &[
     "Write",
@@ -596,7 +595,7 @@ impl ToolCallIssue {
 /// 1. Tool name exists in definitions
 /// 2. Arguments are valid JSON
 /// 3. Required params are present, with family-specific attachment policy
-/// 4. file_path params don't look like directories (end with `/`)
+/// 4. Under opt-in agent guards, write/edit file paths don't look like directories
 pub fn validate_tool_calls(
     mut calls: Vec<ToolCall>,
     tools: &[ToolDefinition],
@@ -728,10 +727,16 @@ pub fn assess_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> Result<(),
             }
         }
     }
-    if FILE_TOOLS.contains(&name.as_str()) {
+    // Opt-in directory-path guards for file mutation tools only.
+    // Read tools legitimately accept directories (`src/`, `/tmp/`) and virtual
+    // URI roots (`ssh://`, `cfg://`, `local://`, `skill://`, `memory://`), and
+    // raw OpenAI clients with `FLUX_AGENT_GUARDS=0` (default) should receive
+    // every parsed tool call so the client can execute or report actionable
+    // tool errors directly to the model.
+    if crate::api::chat_phases::agent_guards_enabled() && WRITE_FAMILY.contains(&name.as_str()) {
         for key in PATH_KEYS {
             if let Some(serde_json::Value::String(path)) = args.get(*key) {
-                if path.ends_with('/') {
+                if path.ends_with('/') && !path.contains("://") {
                     return Err(ToolCallIssue::Hard(format!(
                         "Error: {} file_path must be a FILE, not a directory. Got '{}'. Use e.g. '{}/index.ts'",
                         name,
@@ -742,8 +747,7 @@ pub fn assess_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> Result<(),
                 // Check if it looks like just a directory name (no extension, no dots, no uppercase).
                 // Only reject under opt-in agent guards — valid POSIX files like `hosts`,
                 // `justfile`, `notes`, or `passwd` are lowercase and extensionless.
-                if crate::api::chat_phases::agent_guards_enabled()
-                    && !path.is_empty()
+                if !path.is_empty()
                     && !path.contains('.')
                     && !path.contains('/')
                     && path

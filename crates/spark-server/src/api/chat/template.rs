@@ -138,6 +138,11 @@ pub(super) struct TemplateOut {
     pub(super) overflow_truncated_count: u32,
     /// Whether the rendered template overrode a disabled thinking request.
     pub(super) template_forced_thinking: bool,
+    /// Whether non-empty tool definitions were passed to the Jinja template.
+    /// Drives Muse Glimmer's `prefilled_user_channel` check so `tool_choice="none"`
+    /// requests that keep `tools` in the Jinja prompt for KV prefix-cache reuse
+    /// stay in exact lockstep with `ChatTokenizer` (`tools.is_none_or(is_empty)`).
+    pub(super) jinja_tools_rendered: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,12 +232,21 @@ pub(super) fn render_template(
     // re-render the template's native tool block and defeat compaction or
     // inject contradictory tool instructions. Pass `None` so the template's
     // `{% if tools %}` branch falls through.
+    // Keep declared `req.tools` in the Jinja prompt even on `tool_choice="none"`
+    // when a parser is active and Jinja owns tool rendering. OpenAI-compatible
+    // clients (e.g. background handoff/compaction) intentionally send the active
+    // session's `tools` list with `tool_choice="none"` to reuse the radix KV
+    // prefix cache; dropping `tools` from Jinja shifts the system prompt at
+    // token ~4K and triggers a full cold prefill. `tools_active` remains `false`
+    // so grammar, stream tool-call parsing, and tool-loop guards stay disabled.
+    let tools_declared_for_jinja =
+        state.tool_call_parser.is_some() && req.tools.as_ref().is_some_and(|t| !t.is_empty());
     let parser_suppresses = state
         .tool_call_parser
         .as_ref()
         .is_some_and(|parser| parser.suppresses_jinja_tools());
     let jinja_tools: Option<Vec<serde_json::Value>> = if should_pass_tools_to_jinja_with_suppression(
-        tools_active,
+        tools_declared_for_jinja,
         crate::tscg::tscg_enabled(),
         state.tokenizer.native_qwen_xml_tools(),
         state.tool_call_parser.as_ref().map(|parser| parser.name()),
@@ -255,6 +269,7 @@ pub(super) fn render_template(
     } else {
         None
     };
+    let jinja_tools_rendered = jinja_tools.as_ref().is_some_and(|t| !t.is_empty());
 
     let effective_preserve_thinking = resolve_effective_preserve_thinking(
         req.chat_template_kwargs
@@ -485,6 +500,7 @@ pub(super) fn render_template(
         auto_compacted,
         overflow_truncated_count,
         template_forced_thinking,
+        jinja_tools_rendered,
     })
 }
 
@@ -620,6 +636,33 @@ mod native_qwen_tool_render_tests {
                 })),
             },
         }
+    }
+
+    #[test]
+    fn tool_choice_none_with_declared_tools_preserves_jinja_prefix_for_native_parsers() {
+        // When a client sends `tools=[...]` with `tool_choice="none"` (e.g.
+        // warm-prefix handoff/compaction), `tools_active` is false (grammar and
+        // tool parsing disabled) while `tools_declared_for_jinja` stays true so
+        // native Jinja templates preserve the cached `<tools>` system prefix.
+        assert!(should_pass_tools_to_jinja(
+            true,
+            false,
+            false,
+            Some("muse_glimmer"),
+        ));
+        assert!(should_pass_tools_to_jinja(
+            true,
+            false,
+            true,
+            Some("qwen3_coder"),
+        ));
+        // Empty/absent tools (`tools_declared_for_jinja=false`) still omit tools.
+        assert!(!should_pass_tools_to_jinja(
+            false,
+            false,
+            false,
+            Some("muse_glimmer"),
+        ));
     }
 
     #[test]
